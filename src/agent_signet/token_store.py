@@ -115,7 +115,10 @@ def _systemd_creds_load(account: str, service: str, env: Mapping[str, str] | Non
     candidates = [base] if base.startswith("signet-") else [base, f"signet-{base}"]
     for cand in candidates:
         cred_path = store_dir / f"{cand}.cred"
-        if not cred_path.is_file():
+        try:
+            if not cred_path.is_file():
+                continue
+        except PermissionError:
             continue
         proc = subprocess.run(
             [cred_bin, "decrypt", f"--name={cand}", str(cred_path), "-"],
@@ -139,9 +142,12 @@ def _systemd_creds_delete(account: str, service: str) -> bool:
     removed = False
     for cand in ([base] if base.startswith("signet-") else [base, f"signet-{base}"]):
         p = store_dir / f"{cand}.cred"
-        if p.is_file():
-            p.unlink()
-            removed = True
+        try:
+            if p.is_file():
+                p.unlink()
+                removed = True
+        except PermissionError:
+            continue
     return removed
 
 
@@ -166,7 +172,9 @@ def detect_backend(platform: str | None = None) -> str:
     if plat.startswith("linux"):
         if shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
             return "linux-secret-tool"
-        if os.environ.get("CREDENTIALS_DIRECTORY") or shutil.which("systemd-creds"):
+        if os.environ.get("CREDENTIALS_DIRECTORY"):
+            return "linux-systemd-creds"
+        if shutil.which("systemd-creds") and (not hasattr(os, "geteuid") or os.geteuid() == 0):
             return "linux-systemd-creds"
         return "none"
     return "none"

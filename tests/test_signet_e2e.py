@@ -1596,9 +1596,12 @@ for line in sys.stdin:
             self.assertEqual(token_store.resolve_agent_token({"SIGNET_TOKEN_KEYCHAIN": "a1"}), "kc_a1")
             self.assertEqual(token_store.resolve_agent_token({"SIGNET_TOKEN_FILE": "keychain:a2"}), "kc_a2")
 
-        # 2. Real OS backend roundtrip when available (e.g. macOS Keychain), using isolated test service
+        # 2. Real OS backend roundtrip when writable (e.g. macOS Keychain, root Linux systemd-creds), using isolated test service
         backend = token_store.detect_backend()
-        if backend != "none":
+        can_write_backend = backend != "none" and (
+            backend != "linux-systemd-creds" or (hasattr(os, "geteuid") and os.geteuid() == 0)
+        )
+        if can_write_backend:
             svc = "agent-signet-e2e-test"
             acct = f"test-{os.getpid()}"
             try:
