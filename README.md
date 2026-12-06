@@ -13,7 +13,9 @@
 
 Connect your accounts once, keep every agent sandbox secretless, and judge every write against what you actually said. Works across Antigravity, Codex, Claude Code, Hermes, OpenClaw, and T3 Code.
 
-[Quickstart](#quickstart) · [Pillars](#the-three-pillars) · [Architecture](#architecture) · [Control Plane](#web-control-plane) · [Tests](#running-tests)
+[Demo](https://youtu.be/p3QSWl3HXeA) · [Quickstart](#quickstart) · [Pillars](#the-three-pillars) · [Architecture](#architecture) · [Control Plane](#web-control-plane) · [Tests](#running-tests)
+
+[![Watch the 42-second Agent Signet demo](assets/demo-video.png)](https://youtu.be/p3QSWl3HXeA)
 
 ---
 
