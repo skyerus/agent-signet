@@ -1377,6 +1377,64 @@ for line in sys.stdin:
         self.assertTrue(dl_res["result"].get("isError"))
         self.assertIn("googleapis.com", dl_res["result"]["content"][0]["text"])
 
+    def test_20_elevenlabs_manifest_stdio_onboarding_and_cache_guard(self) -> None:
+        status, acc_res = http_json(
+            f"{self.base_url}/admin/api/accounts",
+            {
+                "id": "elevenlabs-test",
+                "provider": "elevenlabs",
+                "label": "Test ElevenLabs",
+                "auth_type": "api_key",
+                "secrets": {"api_key": "sk_fake_test_key", "env_var": "ELEVENLABS_API_KEY"},
+            },
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(acc_res["account"]["id"], "elevenlabs-test")
+
+        status, up_res = http_json(
+            f"{self.base_url}/admin/api/upstreams",
+            {"integration_id": "elevenlabs", "instance_id": "default", "account_id": "elevenlabs-test"},
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(up_res["upstream"]["transport"], "stdio")
+        self.assertEqual(up_res["upstream"]["config"]["args"], ["-m", "agent_signet.servers.elevenlabs_mcp"])
+
+        _, el_tok = self.ctx.store.create_agent(
+            agent_id="el-agent",
+            name="ElevenLabs Test Agent",
+            grants=[{"integration": "elevenlabs", "instance": "default"}],
+        )
+        status, list_res = http_json(
+            f"{self.base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            token=el_tok,
+        )
+        self.assertEqual(status, 200)
+        tools = {t["name"]: t for t in list_res["result"]["tools"]}
+        self.assertIn("elevenlabs__default__list_voices", tools)
+        self.assertIn("elevenlabs__default__text_to_speech", tools)
+        self.assertIn("elevenlabs__default__read_audio", tools)
+        self.assertTrue(tools["elevenlabs__default__list_voices"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["elevenlabs__default__text_to_speech"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["elevenlabs__default__read_audio"]["annotations"]["readOnlyHint"])
+
+        # Reject path traversal on read_audio
+        status, bad_res = http_json(
+            f"{self.base_url}/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "elevenlabs__default__read_audio", "arguments": {"media_id": "../../etc/passwd"}},
+            },
+            token=el_tok,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(bad_res["result"].get("isError"))
+        self.assertIn("Invalid media_id", bad_res["result"]["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

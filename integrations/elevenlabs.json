@@ -1,0 +1,18 @@
+{
+  "id": "elevenlabs",
+  "display_name": "ElevenLabs (Text-to-Speech)",
+  "protocol": "mcp",
+  "category": "media",
+  "description": "ElevenLabs studio text-to-speech voiceover generation, voice catalog search, and subscription quota inspection.",
+  "auth": {
+    "type": "api_key",
+    "header": "xi-api-key",
+    "env_var": "ELEVENLABS_API_KEY"
+  },
+  "default_transport": {
+    "type": "stdio",
+    "command": "python3",
+    "args": ["-m", "agent_signet.servers.elevenlabs_mcp"]
+  },
+  "plain_english_guidance": "Allow listing voices, listing models, checking subscription quota, and reading cached audio freely; only allow text_to_speech (which consumes ElevenLabs character credits) when the user explicitly asked to generate speech or voiceover audio."
+}
