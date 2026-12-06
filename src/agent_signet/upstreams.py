@@ -160,7 +160,12 @@ class UpstreamManager:
             header_name = str(secrets_data.get("header") or "X-API-Key")
             value = str(secrets_data.get("api_key") or "")
             env_name = str(secrets_data.get("env_var") or "")
-            return ({header_name: value} if value else {}), ({env_name: value} if (env_name and value) else {})
+            env: dict[str, str] = {}
+            if value:
+                env["api_key"] = value
+                if env_name:
+                    env[env_name] = value
+            return ({header_name: value} if value else {}), env
 
         if auth_type == "env":
             return {}, {

@@ -1283,7 +1283,65 @@ for line in sys.stdin:
         self.assertEqual(cm_retry["decision"], "allow")
         self.assertEqual(cm_retry["lease_ttl_seconds"], 30)
 
+    def test_19_google_veo_manifest_stdio_onboarding_and_ssrf_guard(self) -> None:
+        # 1. Built-in google-veo manifest loads and auto-hydrates stdio transport via /admin/api/upstreams
+        status, acc_res = http_json(
+            f"{self.base_url}/admin/api/accounts",
+            {
+                "id": "veo-test",
+                "provider": "google-veo",
+                "label": "Test Gemini Veo",
+                "auth_type": "api_key",
+                "secrets": {"api_key": "fake-test-key", "env_var": "GEMINI_API_KEY"},
+            },
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(acc_res["account"]["id"], "veo-test")
 
+        status, up_res = http_json(
+            f"{self.base_url}/admin/api/upstreams",
+            {"integration_id": "google-veo", "instance_id": "default", "account_id": "veo-test"},
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(up_res["upstream"]["transport"], "stdio")
+        self.assertEqual(up_res["upstream"]["config"]["args"], ["-m", "agent_signet.servers.veo_mcp"])
+
+        # 2. Scoped agent sees google-veo tools with readOnlyHint correctly set (generate_video is judged!)
+        _, veo_tok = self.ctx.store.create_agent(
+            agent_id="veo-agent",
+            name="Veo Test Agent",
+            grants=[{"integration": "google-veo", "instance": "default"}],
+        )
+        status, list_res = http_json(
+            f"{self.base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            token=veo_tok,
+        )
+        self.assertEqual(status, 200)
+        tools = {t["name"]: t for t in list_res["result"]["tools"]}
+        self.assertIn("google-veo__default__generate_video", tools)
+        self.assertIn("google-veo__default__poll_video", tools)
+        self.assertIn("google-veo__default__download_video", tools)
+        self.assertFalse(tools["google-veo__default__generate_video"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["google-veo__default__poll_video"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["google-veo__default__download_video"]["annotations"]["readOnlyHint"])
+
+        # 3. download_video rejects non-googleapis URLs (SSRF / API-key exfiltration guard)
+        status, dl_res = http_json(
+            f"{self.base_url}/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "google-veo__default__download_video", "arguments": {"video_uri": "https://evil.example.com/steal.mp4"}},
+            },
+            token=veo_tok,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(dl_res["result"].get("isError"))
+        self.assertIn("googleapis.com", dl_res["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

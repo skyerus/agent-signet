@@ -84,7 +84,7 @@ mcp:freeagent/company:list_invoices
 mcp:supabase/staging:list_tables
 ```
 
-Fourteen built-in manifests live in `integrations/`: `google-gmail`, `google-calendar`, `google-drive`, `google-search-console`, `google-analytics`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`) and **Gmail API v1** (`agent_signet.servers.gmail_mcp`).
+Fifteen built-in manifests live in `integrations/`: `google-gmail`, `google-calendar`, `google-drive`, `google-search-console`, `google-analytics`, `google-veo`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`), **Gmail API v1** (`agent_signet.servers.gmail_mcp`), and **Google Veo 3.1** (`agent_signet.servers.veo_mcp`).
 
 ---
 
@@ -164,7 +164,7 @@ SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
 
 ## Running tests
 
-Eighteen end-to-end tests cover the Hub, Vault, RBAC, leases, Code Mode, Local Guard, browser judge, and Web Control Plane:
+Nineteen end-to-end tests cover the Hub, Vault, RBAC, leases, Code Mode, Local Guard, browser judge, Google Veo MCP, and Web Control Plane:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v

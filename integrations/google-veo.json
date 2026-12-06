@@ -1,0 +1,18 @@
+{
+  "id": "google-veo",
+  "display_name": "Google Veo (Gemini Video API)",
+  "protocol": "mcp",
+  "category": "media",
+  "description": "Google Veo 3.1 text-to-video and first/last-frame video generation via the Gemini Developer API.",
+  "auth": {
+    "type": "api_key",
+    "header": "x-goog-api-key",
+    "env_var": "GEMINI_API_KEY"
+  },
+  "default_transport": {
+    "type": "stdio",
+    "command": "python3",
+    "args": ["-m", "agent_signet.servers.veo_mcp"]
+  },
+  "plain_english_guidance": "Allow listing models, polling generation jobs, and downloading completed clips freely; only allow generate_video (which incurs paid API credits) when the user explicitly asked to generate video clips."
+}
