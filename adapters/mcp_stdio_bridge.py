@@ -13,13 +13,21 @@ from pathlib import Path
 
 def main() -> int:
     hub_url = (os.environ.get("SIGNET_URL") or os.environ.get("AGENT_HUB_URL") or "http://127.0.0.1:8787").rstrip("/")
-    token = (os.environ.get("SIGNET_TOKEN") or os.environ.get("AGENT_HUB_TOKEN") or "").strip()
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from agent_signet.token_store import resolve_agent_token
+
+        token = resolve_agent_token()
+    except Exception:
+        token = (os.environ.get("SIGNET_TOKEN") or os.environ.get("AGENT_HUB_TOKEN") or "").strip()
+        if not token:
+            tok_file = (os.environ.get("SIGNET_TOKEN_FILE") or os.environ.get("AGENT_HUB_TOKEN_FILE") or "").strip()
+            if tok_file and Path(tok_file).expanduser().is_file():
+                token = Path(tok_file).expanduser().read_text("utf-8").strip()
     if not token:
-        tok_file = (os.environ.get("SIGNET_TOKEN_FILE") or os.environ.get("AGENT_HUB_TOKEN_FILE") or "").strip()
-        if tok_file and Path(tok_file).expanduser().is_file():
-            token = Path(tok_file).expanduser().read_text("utf-8").strip()
-    if not token:
-        print("SIGNET_TOKEN or SIGNET_TOKEN_FILE is required", file=sys.stderr)
+        print("SIGNET_TOKEN, SIGNET_TOKEN_KEYCHAIN, or SIGNET_TOKEN_FILE is required", file=sys.stderr)
         return 1
 
     for line in sys.stdin:

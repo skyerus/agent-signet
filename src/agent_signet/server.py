@@ -1181,6 +1181,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(200 if ok else 404, {"revoked": ok})
                 return
 
+            if len(parts) == 5 and parts[2] == "agents" and parts[4] == "rotate":
+                rotated = ctx.store.rotate_agent_token(parts[3])
+                if not rotated:
+                    self._send_json(404, {"error": "Agent not found"})
+                    return
+                agent_obj, new_token = rotated
+                self._send_json(200, {"agent": agent_obj, "token": new_token})
+                return
+
             if len(parts) == 5 and parts[2] == "escalations" and parts[4] in ("approve", "deny"):
                 resolved = ctx.escalations.resolve(parts[3], approve=(parts[4] == "approve"), note=str(body.get("note") or ""))
                 if not resolved:

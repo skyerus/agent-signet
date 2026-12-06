@@ -12,6 +12,15 @@ from pathlib import Path
 from .alignment import JudgeConfig, detect_available_providers
 from .guard import LocalGuardEngine, create_guard_server
 from .server import SignetContext, create_server
+from .token_store import (
+    DEFAULT_ACCOUNT,
+    DEFAULT_SERVICE,
+    delete_token,
+    detect_backend,
+    load_token,
+    parse_keychain_uri,
+    store_token,
+)
 
 
 DEFAULT_DATA_DIR = Path(os.environ.get("SIGNET_DATA_DIR", str(Path.home() / ".agent-signet")))
@@ -162,10 +171,109 @@ def _cmd_create_agent(args: argparse.Namespace) -> int:
             escalation_mode=args.escalation_mode,
             enforce_lease=not args.no_enforce_lease,
         )
-        print(json.dumps({"agent": agent, "token": token}, indent=2))
+        if args.store_keychain is not None:
+            kc_account = args.store_keychain or args.id
+            backend = store_token(kc_account, token)
+            print(
+                json.dumps(
+                    {
+                        "agent": agent,
+                        "token_stored": {"backend": backend, "service": DEFAULT_SERVICE, "account": kc_account},
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(json.dumps({"agent": agent, "token": token}, indent=2))
     finally:
         ctx.close()
     return 0
+
+
+def _cmd_rotate_token(args: argparse.Namespace) -> int:
+    ctx = SignetContext(Path(args.data_dir).expanduser())
+    try:
+        rotated = ctx.store.rotate_agent_token(args.id)
+        if not rotated:
+            print(json.dumps({"error": f"Agent not found: {args.id}"}, indent=2), file=sys.stderr)
+            return 1
+        agent, token = rotated
+        if args.store_keychain is not None:
+            kc_account = args.store_keychain or args.id
+            backend = store_token(kc_account, token)
+            print(
+                json.dumps(
+                    {
+                        "agent": agent,
+                        "rotated": True,
+                        "token_stored": {"backend": backend, "service": DEFAULT_SERVICE, "account": kc_account},
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(json.dumps({"agent": agent, "rotated": True, "token": token}, indent=2))
+    finally:
+        ctx.close()
+    return 0
+
+
+def _cmd_token(args: argparse.Namespace) -> int:
+    account = (args.account or DEFAULT_ACCOUNT).strip()
+    if args.token_cmd == "status":
+        backend = detect_backend()
+        present = bool(load_token(account)) if backend != "none" else False
+        print(
+            json.dumps(
+                {
+                    "backend": backend,
+                    "service": DEFAULT_SERVICE,
+                    "account": account,
+                    "stored": present,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.token_cmd == "store":
+        src_path: Path | None = None
+        if args.from_file:
+            src_path = Path(args.from_file).expanduser()
+            if not src_path.is_file():
+                print(f"Token file not found: {src_path}", file=sys.stderr)
+                return 1
+            raw = src_path.read_text("utf-8").strip()
+        else:
+            raw = sys.stdin.read().strip()
+        if not raw:
+            print("No token provided (pass --from-file <path> or pipe token via stdin).", file=sys.stderr)
+            return 1
+        backend = store_token(account, raw)
+        deleted_source = False
+        if args.delete_source and src_path is not None:
+            src_path.unlink()
+            deleted_source = True
+        print(
+            json.dumps(
+                {
+                    "stored": True,
+                    "backend": backend,
+                    "service": DEFAULT_SERVICE,
+                    "account": account,
+                    "deleted_source": deleted_source,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.token_cmd == "delete":
+        deleted = delete_token(account)
+        print(json.dumps({"deleted": deleted, "backend": detect_backend(), "service": DEFAULT_SERVICE, "account": account}, indent=2))
+        return 0
+
+    return 1
 
 
 def _cmd_guard(args: argparse.Namespace) -> int:
@@ -237,7 +345,19 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     py_bin = sys.executable or "python3"
     hub_url = args.hub_url.rstrip("/")
     guard_url = (args.guard_url or "").rstrip("/")
-    tok_file = str(Path(args.token_file).expanduser())
+    kc_account = (args.keychain or "").strip()
+    tok_file = ""
+    if not kc_account and args.token_file:
+        uri_acct = parse_keychain_uri(args.token_file)
+        if uri_acct is not None:
+            kc_account = uri_acct
+        else:
+            tok_file = str(Path(args.token_file).expanduser())
+    if not kc_account and not tok_file:
+        print("Either --keychain <account> or --token-file <path> is required.", file=sys.stderr)
+        return 1
+    tok_env_key = "SIGNET_TOKEN_KEYCHAIN" if kc_account else "SIGNET_TOKEN_FILE"
+    tok_env_val = kc_account if kc_account else tok_file
     home = Path.home()
     wired: list[str] = []
 
@@ -253,7 +373,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             "disabled": False,
             "env": {
                 "SIGNET_URL": hub_url,
-                "SIGNET_TOKEN_FILE": tok_file,
+                tok_env_key: tok_env_val,
                 "SIGNET_ESCALATION_MODE": args.escalation_mode,
             },
         }
@@ -282,7 +402,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                             "type": "command",
                             "command": (
                                 f"SIGNET_URL={hub_url} {guard_env}"
-                                f"SIGNET_TOKEN_FILE={tok_file} SIGNET_SERVER=agent-signet "
+                                f"{tok_env_key}={tok_env_val} SIGNET_SERVER=agent-signet "
                                 f"SIGNET_HARNESS=antigravity {py_bin} {hook_script}"
                             ),
                             "timeout": 45,
@@ -340,7 +460,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     {
                         "type": "command",
                         "command": (
-                            f"SIGNET_URL={hub_url} SIGNET_TOKEN_FILE={tok_file} "
+                            f"SIGNET_URL={hub_url} {tok_env_key}={tok_env_val} "
                             f"SIGNET_SERVER=agent-signet SIGNET_HARNESS=codex {py_bin} {hook_script}"
                         ),
                         "onFailure": "block",
@@ -364,7 +484,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     {
                         "type": "command",
                         "command": (
-                            f"SIGNET_URL={hub_url} SIGNET_TOKEN_FILE={tok_file} "
+                            f"SIGNET_URL={hub_url} {tok_env_key}={tok_env_val} "
                             f"SIGNET_SERVER=agent-signet SIGNET_HARNESS=claude {py_bin} {hook_script}"
                         ),
                         "timeout": 45,
@@ -515,7 +635,25 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--grants-json", required=True)
     p_ag.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
     p_ag.add_argument("--no-enforce-lease", action="store_true")
+    p_ag.add_argument("--store-keychain", nargs="?", const="", default=None, metavar="ACCOUNT", help="Store token in OS Keychain/DPAPI (default account: agent id) instead of printing it")
     p_ag.set_defaults(func=_cmd_create_agent)
+
+    p_rot = sub.add_parser("rotate-token", help="Rotate an existing agent's bearer token (revoking the prior token immediately)")
+    p_rot.add_argument("--id", required=True)
+    p_rot.add_argument("--store-keychain", nargs="?", const="", default=None, metavar="ACCOUNT", help="Store rotated token directly in OS Keychain/DPAPI (default account: agent id)")
+    p_rot.set_defaults(func=_cmd_rotate_token)
+
+    p_tok = sub.add_parser("token", help="Store, check, or delete agent tokens in OS Keychain (macOS), DPAPI (Windows), or libsecret (Linux)")
+    t_sub = p_tok.add_subparsers(dest="token_cmd", required=True)
+    p_tstore = t_sub.add_parser("store", help="Store an agent token in the OS credential store")
+    p_tstore.add_argument("--account", default=DEFAULT_ACCOUNT, help="Credential store account label (e.g. agent id)")
+    p_tstore.add_argument("--from-file", default="", help="Read token from an existing plaintext file (otherwise reads stdin)")
+    p_tstore.add_argument("--delete-source", action="store_true", help="Delete the --from-file plaintext token after storing safely")
+    p_tstat = t_sub.add_parser("status", help="Show active OS credential store backend and whether an account token is stored")
+    p_tstat.add_argument("--account", default=DEFAULT_ACCOUNT)
+    p_tdel = t_sub.add_parser("delete", help="Remove a stored agent token from the OS credential store")
+    p_tdel.add_argument("--account", default=DEFAULT_ACCOUNT)
+    p_tok.set_defaults(func=_cmd_token)
 
     p_guard = sub.add_parser("guard", help="Run or manage the Codex-style local guardian daemon")
     p_guard.add_argument("--guard-url", default="http://127.0.0.1:8788")
@@ -534,7 +672,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_conn = sub.add_parser("connect", help="Auto-discover and wire Agent Signet MCP + hooks into local harnesses")
     p_conn.add_argument("--harness", default="auto", choices=["auto", "antigravity", "codex", "claude", "hermes"])
-    p_conn.add_argument("--token-file", required=True, help="Path to 0600 agent bearer token file")
+    p_conn.add_argument("--token-file", default="", help="Path to 0600 agent bearer token file (or keychain:<account>)")
+    p_conn.add_argument("--keychain", default="", metavar="ACCOUNT", help="Read agent token from OS Keychain/DPAPI under ACCOUNT (no plaintext file on disk)")
     p_conn.add_argument("--hub-url", default="http://127.0.0.1:8787")
     p_conn.add_argument("--guard-url", default="", help="Optional Local Guard URL (e.g. http://127.0.0.1:8788)")
     p_conn.add_argument("--gemini-dir", action="append", default=[], help="Extra Antigravity --gemini-dir path(s) to wire")

@@ -148,11 +148,19 @@ def validate_code_ast(code: str) -> str | None:
 
 def _load_config() -> tuple[str, str]:
     hub_url = (os.environ.get("SIGNET_URL") or os.environ.get("AGENT_HUB_URL") or "http://127.0.0.1:8787").rstrip("/")
-    token = (os.environ.get("SIGNET_TOKEN") or os.environ.get("AGENT_HUB_TOKEN") or "").strip()
-    if not token:
-        tok_file = (os.environ.get("SIGNET_TOKEN_FILE") or os.environ.get("AGENT_HUB_TOKEN_FILE") or "").strip()
-        if tok_file and Path(tok_file).expanduser().is_file():
-            token = Path(tok_file).expanduser().read_text("utf-8").strip()
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from agent_signet.token_store import resolve_agent_token
+
+        token = resolve_agent_token()
+    except Exception:
+        token = (os.environ.get("SIGNET_TOKEN") or os.environ.get("AGENT_HUB_TOKEN") or "").strip()
+        if not token:
+            tok_file = (os.environ.get("SIGNET_TOKEN_FILE") or os.environ.get("AGENT_HUB_TOKEN_FILE") or "").strip()
+            if tok_file and Path(tok_file).expanduser().is_file():
+                token = Path(tok_file).expanduser().read_text("utf-8").strip()
     return hub_url, token
 
 
@@ -341,6 +349,10 @@ class CodeModeBridge:
         exec_id = hashlib.sha256(code.encode("utf-8")).hexdigest()[:32]
         # Minimal secretless environment for the child runner
         child_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONNOUSERSITE": "1"}
+        if sys.platform == "win32":
+            for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"):
+                if os.environ.get(k):
+                    child_env[k] = os.environ[k]
         proc = subprocess.Popen(
             [sys.executable, "-I", "-c", CHILD_RUNNER_CODE],
             stdin=subprocess.PIPE,
@@ -498,7 +510,7 @@ class CodeModeBridge:
 def main() -> int:
     hub_url, token = _load_config()
     if not token:
-        print("SIGNET_TOKEN or SIGNET_TOKEN_FILE is required", file=sys.stderr)
+        print("SIGNET_TOKEN, SIGNET_TOKEN_KEYCHAIN, or SIGNET_TOKEN_FILE is required", file=sys.stderr)
         return 1
     return CodeModeBridge(hub_url, token).serve_stdio()
 

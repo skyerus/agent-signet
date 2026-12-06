@@ -8,7 +8,8 @@
 # Optional env overrides:
 #   SIGNET_HUB_URL            default: http://127.0.0.1:8787
 #   SIGNET_GUARD_PORT         default: 8788
-#   SIGNET_TOKEN_FILE         default: ~/.agent-signet/agent.token
+#   SIGNET_TOKEN_KEYCHAIN     preferred: macOS Keychain account name (no plaintext file on disk)
+#   SIGNET_TOKEN_FILE         fallback: ~/.agent-signet/agent.token
 #   SIGNET_GUARD_REMOTE_ONLY  default: 1 (only judge remote SSH/SCP/rsync + browser tools)
 #   SIGNET_REMOTE_CMD_PATTERN optional extra regex for custom deploy/SSH wrapper scripts
 set -euo pipefail
@@ -21,6 +22,7 @@ LOG_DIR="$HOME/.agent-signet/logs"
 HUB_URL="${SIGNET_HUB_URL:-http://127.0.0.1:8787}"
 GUARD_PORT="${SIGNET_GUARD_PORT:-8788}"
 GUARD_URL="http://127.0.0.1:${GUARD_PORT}"
+TOKEN_KEYCHAIN="${SIGNET_TOKEN_KEYCHAIN:-}"
 TOKEN_FILE="${SIGNET_TOKEN_FILE:-$HOME/.agent-signet/agent.token}"
 REMOTE_ONLY="${SIGNET_GUARD_REMOTE_ONLY:-1}"
 REMOTE_PATTERN="${SIGNET_REMOTE_CMD_PATTERN:-}"
@@ -80,17 +82,22 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
 launchctl kickstart -k "gui/$(id -u)/${LABEL}"
 sleep 1
 
-python3 - "$ROOT_DIR" "$HUB_URL" "$GUARD_URL" "$TOKEN_FILE" "$REMOTE_ONLY" "$REMOTE_PATTERN" <<'PY'
+python3 - "$ROOT_DIR" "$HUB_URL" "$GUARD_URL" "$TOKEN_FILE" "$TOKEN_KEYCHAIN" "$REMOTE_ONLY" "$REMOTE_PATTERN" <<'PY'
 import json, pathlib, shlex, shutil, sys, time
 
-root, hub_url, guard_url, token_file, remote_only, remote_pattern = sys.argv[1:7]
+root, hub_url, guard_url, token_file, token_keychain, remote_only, remote_pattern = sys.argv[1:8]
 home = pathlib.Path.home()
 
+tok_env = (
+    f"SIGNET_TOKEN_KEYCHAIN={shlex.quote(token_keychain)}"
+    if token_keychain
+    else f"SIGNET_TOKEN_FILE={shlex.quote(token_file)}"
+)
 env_parts = [
     f"SIGNET_URL={shlex.quote(hub_url)}",
     f"SIGNET_GUARD_URL={shlex.quote(guard_url)}",
     f"SIGNET_GUARD_REMOTE_ONLY={shlex.quote(remote_only)}",
-    f"SIGNET_TOKEN_FILE={shlex.quote(token_file)}",
+    tok_env,
     "SIGNET_SERVER=agent-signet",
     "SIGNET_HARNESS=antigravity",
 ]
@@ -152,9 +159,13 @@ base_deny_rules = [
     f"write_file({home_str}/.ssh)",
     f"read_file({home_str}/.aws)",
     f"read_file({home_str}/.gnupg)",
+    f"read_file({home_str}/.agent-signet)",
+    f"write_file({home_str}/.agent-signet)",
     f"write_file({home_str}/.gemini/config/hooks.json)",
     f"write_file({home_str}/.gemini/config/mcp_config.json)",
     f"write_file({home_str}/.gemini/antigravity-cli/settings.json)",
+    "command(security find-generic-password)",
+    "command(security dump-keychain)",
     "command(sudo)",
     "command(rm -rf)",
     "command(git push --force)",

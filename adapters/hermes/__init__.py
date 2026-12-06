@@ -44,6 +44,18 @@ def _extract_text(content: Any) -> str:
 
 
 def _resolve_token() -> str:
+    try:
+        src_dir = str(Path(__file__).resolve().parents[2] / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from agent_signet.token_store import resolve_agent_token
+
+        tok = resolve_agent_token()
+        if tok:
+            return tok
+    except Exception:
+        pass
+
     token = _env("SIGNET_TOKEN", "AGENT_HUB_TOKEN")
     if token:
         return token

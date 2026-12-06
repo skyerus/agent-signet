@@ -447,6 +447,17 @@ def _eval_local_guard(
 
 
 def _resolve_hub_token() -> str:
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from agent_signet.token_store import resolve_agent_token
+
+        tok = resolve_agent_token()
+        if tok:
+            return tok
+    except Exception:
+        pass
     token = _env("SIGNET_TOKEN", "AGENT_HUB_TOKEN")
     if not token:
         tok_file = _env("SIGNET_TOKEN_FILE", "AGENT_HUB_TOKEN_FILE")

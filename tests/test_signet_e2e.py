@@ -1582,6 +1582,56 @@ for line in sys.stdin:
             html_page = resp.read().decode("utf-8")
             self.assertIn("google-workspace", html_page)
 
+    def test_22_os_keychain_token_store_and_rotation(self) -> None:
+        from unittest.mock import patch
+        from agent_signet import token_store
+
+        # 1. URI parsing & precedence
+        self.assertEqual(token_store.parse_keychain_uri("keychain:laptop-agy"), "laptop-agy")
+        self.assertEqual(token_store.parse_keychain_uri("dpapi:eric-local"), "eric-local")
+        self.assertIsNone(token_store.parse_keychain_uri("/tmp/agent.token"))
+
+        with patch.object(token_store, "load_token", side_effect=lambda acct, service=token_store.DEFAULT_SERVICE: f"kc_{acct}"):
+            self.assertEqual(token_store.resolve_agent_token({"SIGNET_TOKEN": "direct_tok", "SIGNET_TOKEN_KEYCHAIN": "a1"}), "direct_tok")
+            self.assertEqual(token_store.resolve_agent_token({"SIGNET_TOKEN_KEYCHAIN": "a1"}), "kc_a1")
+            self.assertEqual(token_store.resolve_agent_token({"SIGNET_TOKEN_FILE": "keychain:a2"}), "kc_a2")
+
+        # 2. Real OS backend roundtrip when available (e.g. macOS Keychain), using isolated test service
+        backend = token_store.detect_backend()
+        if backend != "none":
+            svc = "agent-signet-e2e-test"
+            acct = f"test-{os.getpid()}"
+            try:
+                stored_backend = token_store.store_token(acct, "signet_test_keychain_val_99", service=svc)
+                self.assertEqual(stored_backend, backend)
+                self.assertEqual(token_store.load_token(acct, service=svc), "signet_test_keychain_val_99")
+                self.assertEqual(
+                    token_store.resolve_agent_token({"SIGNET_TOKEN_KEYCHAIN": acct}, service=svc),
+                    "signet_test_keychain_val_99",
+                )
+            finally:
+                token_store.delete_token(acct, service=svc)
+            self.assertIsNone(token_store.load_token(acct, service=svc))
+
+        # 3. Admin API agent token rotation immediately invalidates old token and activates new token
+        _, old_tok = self.ctx.store.create_agent(
+            agent_id="rotatable-agent",
+            name="Rotatable Agent",
+            grants=[{"integration": "demo-mail", "instance": "personal"}],
+        )
+        s_old, _ = http_json(f"{self.base_url}/v1/toc", None, token=old_tok)
+        self.assertEqual(s_old, 200)
+
+        s_rot, rot_body = http_json(f"{self.base_url}/admin/api/agents/rotatable-agent/rotate", {}, token=self.ctx.admin_token)
+        self.assertEqual(s_rot, 200)
+        new_tok = rot_body["token"]
+        self.assertNotEqual(new_tok, old_tok)
+
+        s_stale, _ = http_json(f"{self.base_url}/v1/toc", None, token=old_tok)
+        self.assertEqual(s_stale, 401)
+        s_new, _ = http_json(f"{self.base_url}/v1/toc", None, token=new_tok)
+        self.assertEqual(s_new, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

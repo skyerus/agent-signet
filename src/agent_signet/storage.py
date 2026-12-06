@@ -311,6 +311,22 @@ class SignetStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def rotate_agent_token(self, agent_id: str, explicit_token: str | None = None) -> tuple[dict[str, Any], str] | None:
+        token = explicit_token or generate_agent_token()
+        t_hash = hash_token(token)
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE agents SET token_hash = ?, active = 1, updated_at = ? WHERE id = ?",
+                (t_hash, time.time(), agent_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            return None
+        return agent, token
+
     def get_agent(self, agent_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()

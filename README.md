@@ -121,14 +121,17 @@ agent-signet serve --host 127.0.0.1 --port 8787 --seed-demo
 agent-signet create-agent \
   --id dev-agent \
   --name "Developer Agent" \
-  --grants-json '[{"integration": "github", "instance": "personal"}, {"integration": "google-gmail", "instance": "work"}]'
+  --grants-json '[{"integration": "github", "instance": "personal"}, {"integration": "google-gmail", "instance": "work"}]' \
+  --store-keychain
 
-# Save the token in a 0600 file, then auto-discover installed harnesses:
+# Auto-discover installed harnesses using the OS Keychain / DPAPI token (zero plaintext token files on disk):
 agent-signet connect \
   --harness auto \
-  --token-file ~/.agent-signet/dev-agent.token \
+  --keychain dev-agent \
   --hub-url http://127.0.0.1:8787
 ```
+
+On macOS this stores the agent token in Keychain (`security`), on Windows in user-bound DPAPI (`CryptProtectData`), and on desktop Linux in `secret-tool`. On headless servers, pass `--token-file ~/.agent-signet/dev-agent.token` (mode `0600`) instead. Rotate an agent token anytime with `agent-signet rotate-token --id dev-agent --store-keychain`.
 
 **4. Switch judges without a restart.**
 
