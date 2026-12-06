@@ -1,0 +1,207 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+    <img alt="Agent Signet: self-hosted credential vault and conversation-grounded alignment judge for AI agents." src="assets/hero-dark.svg" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/skyerus/agent-signet/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/skyerus/agent-signet/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="pyproject.toml"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-11151b?style=flat-square&labelColor=0b0e12"></a>
+  <a href="pyproject.toml"><img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-zero-11151b?style=flat-square&labelColor=0b0e12"></a>
+  <a href="tests/test_signet_e2e.py"><img alt="18 end-to-end tests" src="https://img.shields.io/badge/E2E%20tests-18-11151b?style=flat-square&labelColor=0b0e12"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-11151b?style=flat-square&labelColor=0b0e12"></a>
+</p>
+
+<p align="center">
+  Connect your accounts once. Keep every agent sandbox secretless.<br>
+  Judge every write against what you actually said.
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#the-three-pillars">Pillars</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#web-control-plane">Control Plane</a> ·
+  <a href="#running-tests">Tests</a>
+</p>
+
+<p align="center">
+  <sub>Works across Antigravity · Codex · Claude Code · Hermes · OpenClaw · T3 Code</sub>
+</p>
+
+---
+
+## Why Agent Signet
+
+Running multiple coding and autonomous agents across laptops, containers, and remote servers creates three recurring failure modes:
+
+| Failure mode | Problem | What Agent Signet does |
+|---|---|---|
+| **Lock-in** | Hosted connectors tie Gmail, Calendar, and GitHub to a single model vendor and client. | One self-hosted Hub serves every harness you run. |
+| **Credential sprawl** | Repeating OAuth per harness leaves plaintext tokens inside sandboxes that execute code and bloats every turn with hundreds of MCP tool schemas. | An encrypted Vault holds all credentials, and Code Mode exposes **2 tools** instead of 150+ schemas. |
+| **Approval fatigue** | Static rules (*"always prompt on `send_email`"*) interrupt you even after you typed *"email Alex about Friday"*. Custom LLM proxies break on consumer subscriptions. | A subscription-native Alignment Judge evaluates each write against verified user messages. |
+
+---
+
+## The three pillars
+
+### 01 · Encrypted vault, account RBAC, and Code Mode
+
+- **Secretless sandboxes.** Connect Gmail, GitHub, FreeAgent, Supabase, Netlify, Porkbun, Search Console, Analytics, or any custom MCP server once. The Hub handles OAuth2 auto-refresh (HTTP Basic, form body, and RFC 9728 discovery), `env_map` injection for npm/uvx MCP servers, and Hub-only `0600` `secret_files`.
+- **Binary per-account RBAC.** Grant `{"integration": "google-gmail", "instance": "work"}` and the agent sees only that account's tools. `personal` stays invisible, and ungranted accounts fail closed.
+- **2-tool Code Mode** (`adapters/codemode_bridge.py`) exposes `signet_search` and `signet_execute` in place of raw upstream schemas. `tools/list` reads a SQLite-backed `GET /v1/toc` without waiting on slow upstreams. Multi-step reads execute in an AST-guarded, secretless Python sandbox, and each mutating `signet.call(...)` inside it is judged with its concrete runtime arguments.
+
+### 02 · Alignment judge, 30-second leases, and `conversational_deny`
+
+- **Grounded strictly in user intent.** The judge evaluates each mutating call against verified `USER_EXPLICIT` messages and drops `TOOL_RESULT` content, stripping prompt injection before evaluation.
+- **Single-use 30-second leases.** Approvals mint a lease bound to the exact agent, tool URI, and arguments. Replays or modified arguments fail.
+- **`conversational_deny` by default.** Instead of a blind approval modal, the Hub blocks ambiguous writes and returns a structured reason instructing the agent to confirm the account, tool, and parameters in chat. When you reply *"yes"*, the judge matches that confirmation to its prior denial and lets the retry pass. `harness_ask` and `hub_hold` (Web Control Plane queue) remain configurable per agent.
+- **Subscription-native and hot-swappable.** Supports `agy-cli` (persistent warm `agy acp` worker with isolated `session/new` per judgment), `codex-cli`, `claude-cli`, `ollama`, and `openai` / `anthropic` / `gemini` API keys. Switch live without restarting.
+
+### 03 · Multimodal browser and computer-use judge
+
+- **Grounded in trusted runtime state.** For `chrome_devtools`, `adapters/posttool_hook.py` resolves element `uid` to `{role, name}` and page URL directly from the MCP server's own `take_snapshot` and `list_pages` output, never trusting agent self-reports.
+- **Pixel-level grounding.** For coordinate-based computer-use drivers, the trusted driver pushes a fresh screenshot. On `click` or `drag`, `BrowserJudgeEngine` draws a high-contrast crosshair and a 2.5x zoom crop at `[x, y]`, sends it to the multimodal judge, and mints a single-use 15-second lease bound to exact args and `capture_sha256`.
+- **Three-tier policy.** Observations pass at 0 ms. Sensitive file uploads and cookie or storage exfiltration hit hard rails. State-changing actions route to the grounded judge (~2 s), treating page DOM and pixels as untrusted.
+
+---
+
+## Two tiers, one judge engine
+
+Run everything on a single workstation, or host the Hub on a Linux server so both interactive and headless agents share one encrypted Vault.
+
+| | **Signet Hub** (`agent-signet serve`) | **Local Guard** (`agent-signet guard`, optional) |
+|---|---|---|
+| **Bind address** | `127.0.0.1:8787` | `127.0.0.1:8788` |
+| **Runs on** | Localhost or any Linux server (`systemd` / container) | Developer workstation (`LaunchAgent` or background daemon) |
+| **Protects** | External accounts over MCP: Vault, RBAC, Code Mode, 30 s leases | Remote shell commands (`ssh`, `scp`, `rsync`) and local browser tools |
+| **Fast path** | `/v1/toc` account ToC; read-only tools pass silently | Stage A: deterministic, ~0-100 ms, zero LLM |
+| **Judged calls** | Every mutating account call | Stage B: boundary-crossing calls only |
+| **Escalation** | `conversational_deny` (default), `harness_ask`, `hub_hold` | Conversational deny, user confirmation in chat, retry via prior-denial memory |
+
+> [!NOTE]
+> With `SIGNET_GUARD_REMOTE_ONLY=1`, ordinary local development commands pass through at 0 ms to your harness's native sandbox and permission rules. The Local Guard only invokes the judge for remote host commands (`ssh`, `scp`, `sftp`, remote `rsync`, plus any custom regex in `SIGNET_REMOTE_CMD_PATTERN`) and browser or computer-use tools.
+
+---
+
+## Architecture
+
+<p align="center">
+  <img alt="Agent Signet architecture diagram showing interactive harnesses routing remote shell and browser calls to the optional Local Guard on port 8788, account calls through the Code Mode bridge to the Signet Hub on port 8787 (localhost or remote server), headless agents connecting with 0600 tokens, and the Hub managing the encrypted Vault, RBAC, Code Mode, leases, and upstream accounts behind one shared Alignment Judge engine." src="assets/architecture.svg" width="100%">
+</p>
+
+### Integration ontology: `mcp:<integration>/<instance>:<tool>`
+
+```text
+mcp:google-gmail/personal:send_email
+mcp:google-gmail/work:list_messages
+mcp:github/acme:create_pull_request
+mcp:freeagent/company:list_invoices
+mcp:supabase/staging:list_tables
+```
+
+Fourteen built-in manifests live in `integrations/`: `google-gmail`, `google-calendar`, `google-drive`, `google-search-console`, `google-analytics`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`) and **Gmail API v1** (`agent_signet.servers.gmail_mcp`).
+
+---
+
+## Web Control Plane
+
+Open **`http://127.0.0.1:8787/`** and authenticate with your mode-`0600` `admin.token`.
+
+- **Account onboarding.** Connect OAuth2 PKCE or API-key accounts directly into the encrypted SQLite Vault (`/admin/api/oauth/start` and `/oauth/callback`). Built-in presets cover Gmail, GitHub, FreeAgent, Slack, Linear, and custom providers. Raw tokens never touch agent configs.
+- **Live judge switcher.** Change between `agy-cli`, `codex-cli`, `claude-cli`, `ollama`, and API providers with no restart, and run live alignment and browser-judge probes.
+- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
+
+---
+
+## Quickstart
+
+**1. Install.** Requires Python 3.11+ with zero external runtime dependencies.
+
+```bash
+pip install --no-build-isolation --no-deps -e .
+```
+
+**2. Start the Hub locally.**
+
+```bash
+# Loopback-only by default; Web Control Plane at http://127.0.0.1:8787/
+agent-signet serve --host 127.0.0.1 --port 8787 --seed-demo
+```
+
+**3. Create a scoped agent and wire your harnesses.**
+
+```bash
+agent-signet create-agent \
+  --id dev-agent \
+  --name "Developer Agent" \
+  --grants-json '[{"integration": "github", "instance": "personal"}, {"integration": "google-gmail", "instance": "work"}]'
+
+# Save the token in a 0600 file, then auto-discover installed harnesses:
+agent-signet connect \
+  --harness auto \
+  --token-file ~/.agent-signet/dev-agent.token \
+  --hub-url http://127.0.0.1:8787
+```
+
+**4. Switch judges without a restart.**
+
+```bash
+agent-signet judge show
+agent-signet judge set --provider claude-cli
+agent-signet judge set --provider ollama --model qwen3:4b
+agent-signet judge test
+```
+
+**5. Optional: run Local Guard or host the Hub remotely.**
+
+```bash
+# Workstation Local Guard daemon (macOS LaunchAgent + hooks)
+./deploy/install-mac-guard.sh
+
+# Or run directly on Linux/macOS
+agent-signet guard serve --host 127.0.0.1 --port 8788
+
+# Optional: forward a remote systemd-hosted Hub over SSH
+SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
+```
+
+---
+
+## Deployment templates (`deploy/`)
+
+| File | Purpose |
+|---|---|
+| [`agent-signet.service`](deploy/agent-signet.service) | Generic `systemd` unit for self-hosting the Hub on `127.0.0.1:8787`. |
+| [`install-mac-guard.sh`](deploy/install-mac-guard.sh) | Generic macOS LaunchAgent installer (`127.0.0.1:8788`), harness hooks, and baseline Layer 1 permission rails. |
+| [`ssh-tunnel.sh`](deploy/ssh-tunnel.sh) | Parameterized SSH local-forward helper (`SIGNET_SSH_HOST`) for connecting to a remotely hosted Hub. |
+
+---
+
+## Running tests
+
+Eighteen end-to-end tests cover the Hub, Vault, RBAC, leases, Code Mode, Local Guard, browser judge, and Web Control Plane:
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+---
+
+## Brand
+
+All brand SVGs are generated reproducibly by [`tools/brand.py`](tools/brand.py):
+
+| Asset | Use |
+|---|---|
+| [`assets/logo-mark.svg`](assets/logo-mark.svg) | Square split-signet mark |
+| [`assets/logo-dark.svg`](assets/logo-dark.svg) · [`assets/logo-light.svg`](assets/logo-light.svg) | Horizontal lockups for dark and light grounds |
+| [`assets/hero-dark.svg`](assets/hero-dark.svg) · [`assets/hero-light.svg`](assets/hero-light.svg) | README editorial header |
+| [`assets/architecture.svg`](assets/architecture.svg) | System architecture diagram |
+| [`assets/favicon.svg`](assets/favicon.svg) | Compact mark for 16-64 px |
+
+Palette: Ink `#0b0e12` · Surface `#11151b` · Mineral Paper `#f5f4f0` · Ivory `#f0f0ee` · Muted `#9ea5b0` · Subtle `#68707c` · Signal Vermilion `#e04832` (`#d9432e` on light).
+
+<p align="center"><sub>Apache-2.0 · Self-hosted · Your credentials stay with you.</sub></p>

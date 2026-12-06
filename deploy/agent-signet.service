@@ -1,0 +1,21 @@
+[Unit]
+Description=Agent Signet (Secretless Agent Hub & Alignment Judge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-signet
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=/opt/agent-signet/src
+Environment=SIGNET_DATA_DIR=/var/lib/agent-signet
+Environment=SIGNET_JUDGE_PROVIDER=agy-cli
+Environment=SIGNET_JUDGE_MODEL=gemini-4-hydrogen-low
+Environment=SIGNET_QUIET=0
+# Bind strictly to loopback; reach remotely via SSH port-forward, Tailscale, or a reverse proxy.
+ExecStart=/usr/bin/python3 -m agent_signet.cli serve --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+name: agent-signet-guard
+version: "0.1.0"
+description: "Routes Hermes MCP tool calls through Agent Signet's Alignment Engine with isolated user-intent verification."
+author: "Agent Signet"
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call

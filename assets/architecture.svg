@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 650" width="1120" height="650" role="img" aria-label="Agent Signet two-tier security architecture">
+  <rect width="1120" height="650" rx="16" fill="#0b0e12"/>
+  <rect x="0.5" y="0.5" width="1119" height="649" rx="15.5" fill="none" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="48" y="54" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500">01 / Architecture</text>
+  <text x="48" y="88" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="28" font-weight="500" letter-spacing="-0.8">Two tiers, one alignment judge, zero credentials in any sandbox.</text>
+
+  <!-- Main horizontal rule -->
+  <line x1="48" y1="114" x2="1072" y2="114" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+
+  <!-- Column headers -->
+  <text x="48" y="142" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">01 / Agent harnesses</text>
+  <text x="368" y="142" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">02 / Local gate &amp; Code Mode</text>
+  <text x="724" y="142" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">03 / Signet Hub (localhost or server)</text>
+
+  <!-- Column 1: Interactive + Headless harnesses -->
+  <g>
+    <rect x="48" y="160" width="260" height="196" rx="8" fill="#11151b" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="68" y="190" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="500" letter-spacing="-0.25">Interactive harnesses</text>
+    <text x="68" y="210" fill="#68707c" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Antigravity, Codex, Claude, T3 Code</text>
+    <line x1="68" y1="226" x2="288" y2="226" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="68" y="250" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11">Local coding</text>
+    <text x="68" y="268" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Native sandbox + settings.json</text>
+    <text x="68" y="298" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11">Guarded boundaries</text>
+    <text x="68" y="316" fill="#f0f0ee" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12">ssh / browser / signet_*</text>
+    <text x="68" y="336" fill="#68707c" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12">PreToolUse reads USER_EXPLICIT</text>
+  </g>
+
+  <g>
+    <rect x="48" y="382" width="260" height="114" rx="8" fill="#11151b" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="68" y="412" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="500" letter-spacing="-0.25">Headless agents</text>
+    <text x="68" y="432" fill="#68707c" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Cron, CI, containers, Hermes</text>
+    <line x1="68" y1="448" x2="288" y2="448" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="68" y="472" fill="#9ea5b0" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11">0600 tokens / isolated RBAC</text>
+  </g>
+
+  <!-- Column 2: Local Guard + Code Mode bridge -->
+  <g>
+    <rect x="368" y="160" width="292" height="156" rx="8" fill="#11151b" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="388" y="190" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="500" letter-spacing="-0.25">Local Guard</text>
+    <text x="640" y="190" text-anchor="end" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12">:8788</text>
+    <text x="388" y="210" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5">agent-signet guard</text>
+    <line x1="388" y1="226" x2="640" y2="226" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="388" y="248" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="500">Stage A fast path + hard rails</text>
+    <text x="388" y="266" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12">0ms pass on local dev; blocks secret paths</text>
+    <text x="388" y="292" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="500">Stage B verbal judge</text>
+    <text x="388" y="308" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12">Gates remote SSH + local browser MCP</text>
+  </g>
+
+  <g>
+    <rect x="368" y="340" width="292" height="116" rx="8" fill="#11151b" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="388" y="370" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="500" letter-spacing="-0.25">Code Mode bridge</text>
+    <text x="388" y="390" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5">adapters/codemode_bridge.py</text>
+    <line x1="388" y1="406" x2="640" y2="406" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="388" y="428" fill="#f0f0ee" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12">signet_search  /  signet_execute</text>
+    <text x="388" y="446" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12">2 tools, &lt;120ms ToC, AST Python sandbox</text>
+  </g>
+
+  <!-- Column 3: Signet Hub (focal right column with subtle seal accent) -->
+  <g>
+    <rect x="724" y="160" width="348" height="336" rx="8" fill="#11151b" stroke="rgba(240,240,238,0.22)" stroke-width="1"/>
+    <circle cx="748" cy="184" r="4" fill="#e04832"/>
+    <text x="762" y="190" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="17" font-weight="500" letter-spacing="-0.3">Signet Hub</text>
+    <text x="1052" y="190" text-anchor="end" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12">:8787</text>
+    <text x="744" y="210" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5">Encrypted SQLite vault + OAuth2 PKCE</text>
+    <line x1="744" y1="226" x2="1052" y2="226" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+
+    <text x="744" y="250" fill="#f0f0ee" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="500">/v1/toc</text>
+    <text x="856" y="250" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">&lt;1ms account table of contents</text>
+
+    <line x1="744" y1="266" x2="1052" y2="266" stroke="rgba(240,240,238,0.06)" stroke-width="1"/>
+    <text x="744" y="290" fill="#f0f0ee" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="500">/v1/evaluate</text>
+    <text x="856" y="290" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Binary RBAC + Alignment Judge</text>
+    <text x="856" y="308" fill="#68707c" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12">30s single-use lease, args-bound</text>
+
+    <line x1="744" y1="324" x2="1052" y2="324" stroke="rgba(240,240,238,0.06)" stroke-width="1"/>
+    <text x="744" y="348" fill="#f0f0ee" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="500">/mcp</text>
+    <text x="856" y="348" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Consumes lease, injects secrets</text>
+    <text x="856" y="366" fill="#68707c" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12">Credentials never leave the Hub</text>
+
+    <line x1="744" y1="382" x2="1052" y2="382" stroke="rgba(240,240,238,0.06)" stroke-width="1"/>
+    <text x="744" y="406" fill="#f0f0ee" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="500">/v1/browser/*</text>
+    <text x="856" y="406" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Crosshair + 2.5x zoom judge</text>
+    <text x="856" y="424" fill="#68707c" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12">15s lease bound to capture SHA-256</text>
+
+    <line x1="744" y1="440" x2="1052" y2="440" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+    <text x="744" y="472" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5">Default escalation</text>
+    <text x="1052" y="472" text-anchor="end" fill="#f0f0ee" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500">conversational_deny</text>
+  </g>
+
+  <!-- Connectors (crisp SVG path arrows) -->
+  <!-- Mac -> Local Guard -->
+  <line x1="308" y1="236" x2="366" y2="236" stroke="#8a929e" stroke-width="1.25"/><path d="M 361 231.5 L 368 236 L 361 240.5" fill="none" stroke="#8a929e" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Mac -> Code Mode bridge -->
+  <path d="M 308 312 H 338 V 396 H 366" fill="none" stroke="#8a929e" stroke-width="1.25"/>
+  <path d="M 361 391.5 L 368 396 L 361 400.5" fill="none" stroke="#8a929e" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Code Mode -> Hub -->
+  <line x1="660" y1="396" x2="722" y2="396" stroke="#f0f0ee" stroke-width="1.25"/><path d="M 717 391.5 L 724 396 L 717 400.5" fill="none" stroke="#f0f0ee" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="692" y="384" text-anchor="middle" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5">HTTP</text>
+  <!-- Headless agents -> Hub -->
+  <path d="M 308 480 H 722" fill="none" stroke="#8a929e" stroke-width="1.25"/>
+  <path d="M 717 475.5 L 724 480 L 717 484.5" fill="none" stroke="#8a929e" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="514" y="472" text-anchor="middle" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5">127.0.0.1:8787 loopback or tunnel</text>
+
+  <!-- Bottom hairline band: Shared Judge Engine + Upstream Accounts -->
+  <line x1="48" y1="530" x2="1072" y2="530" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+
+  <text x="48" y="562" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="500" letter-spacing="-0.2">Shared Alignment Judge engine</text>
+  <text x="48" y="586" fill="#9ea5b0" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13">Hot-swappable across agy-cli (warm stateful ACP), codex-cli, claude-cli, ollama, or API keys.</text>
+  <text x="48" y="608" fill="#68707c" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Reads verified USER_EXPLICIT messages only; strips tool outputs and webpage content.</text>
+
+  <line x1="704" y1="548" x2="704" y2="616" stroke="rgba(240,240,238,0.12)" stroke-width="1"/>
+  <line x1="898" y1="496" x2="898" y2="538" stroke="#e04832" stroke-width="1.25"/><path d="M 893.5 533 L 898 540 L 902.5 533" fill="none" stroke="#e04832" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="724" y="562" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="500" letter-spacing="-0.2">Upstream accounts</text>
+  <text x="724" y="586" fill="#9ea5b0" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12">google-gmail / github / freeagent</text>
+  <text x="724" y="608" fill="#68707c" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12">supabase / netlify / porkbun + 8 more</text>
+</svg>

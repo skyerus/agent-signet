@@ -1,0 +1,199 @@
+"""Hermes Agent plugin for Agent Signet alignment-checked auto-approval.
+
+Hooks into Hermes's real lifecycle contract:
+  - ``pre_llm_call``: captures verified user messages from ``user_message`` / ``conversation_history``
+    keyed by ``session_id`` (in-memory only, never persisted to disk).
+  - ``pre_tool_call``: evaluates Agent Signet MCP tool calls via ``/v1/evaluate``:
+      * ``allow`` -> return ``None`` (proceed silently in Hermes)
+      * ``ask``   -> return ``{"action": "approve", "message": reason}`` (native Hermes approval prompt)
+      * ``deny``  -> return ``{"action": "block", "message": reason}`` (hard veto)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import urllib.request
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+_LOCK = threading.Lock()
+_USER_HISTORY: dict[str, deque[str]] = {}
+
+
+def _env(primary: str, fallback: str, default: str = "") -> str:
+    return (os.environ.get(primary) or os.environ.get(fallback) or default).strip()
+
+
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item.strip())
+            elif isinstance(item, dict) and item.get("type") in ("text", "input_text"):
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    parts.append(txt)
+        return "\n".join(p for p in parts if p).strip()
+    return str(content or "").strip()
+
+
+def _resolve_token() -> str:
+    token = _env("SIGNET_TOKEN", "AGENT_HUB_TOKEN")
+    if token:
+        return token
+
+    tok_file = _env("SIGNET_TOKEN_FILE", "AGENT_HUB_TOKEN_FILE")
+    if tok_file and Path(tok_file).expanduser().is_file():
+        return Path(tok_file).expanduser().read_text("utf-8").strip()
+
+    # Check active Hermes profile home via Hermes's own resolver first (handles multi-profile gateway)
+    candidates: list[Path] = []
+    try:
+        from hermes_cli.config import get_hermes_home  # type: ignore[import-not-found]
+
+        h = Path(get_hermes_home())
+        candidates.append(h / "signet.token")
+    except Exception:
+        pass
+
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home) / "signet.token")
+
+    # Fallback: plugin installed inside <profile>/plugins/agent-signet-guard
+    try:
+        candidates.append(Path(__file__).parent.parent.parent / "signet.token")
+    except Exception:
+        pass
+
+    for path in candidates:
+        if path.is_file():
+            val = path.read_text("utf-8").strip()
+            if val:
+                return val
+    return ""
+
+
+def _is_signet_tool(tool_name: str, server_prefix: str) -> bool:
+    if not tool_name:
+        return False
+    norm_prefix = server_prefix.replace("-", "_")
+    if tool_name.startswith(f"mcp__{server_prefix}__") or tool_name.startswith(f"mcp__{norm_prefix}__"):
+        return True
+    base = tool_name.split("__")[-1]
+    if base in ("signet_search", "signet_execute"):
+        return True
+    return False
+
+
+def _is_browser_tool(tool_name: str) -> bool:
+    low = (tool_name or "").strip().lower()
+    return low in ("computer_use", "chrome_input", "chrome_handoff") or low.startswith(
+        ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__")
+    )
+
+
+def pre_llm_call(**kwargs: Any) -> None:
+    """Capture verified user prompts before each LLM turn (observer only; returns None)."""
+    session_id = str(kwargs.get("session_id") or kwargs.get("conversation_id") or "default")
+    collected: list[str] = []
+
+    history = kwargs.get("conversation_history")
+    if isinstance(history, list):
+        for msg in history:
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                txt = _extract_text(msg.get("content"))
+                if txt:
+                    collected.append(txt)
+
+    latest = _extract_text(kwargs.get("user_message"))
+    if latest and (not collected or collected[-1] != latest):
+        collected.append(latest)
+
+    if not collected:
+        return
+
+    with _LOCK:
+        buf = _USER_HISTORY.setdefault(session_id, deque(maxlen=12))
+        buf.clear()
+        for item in collected[-12:]:
+            buf.append(item)
+
+
+def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
+    """Evaluate Agent Signet MCP tool calls before dispatch."""
+    if os.environ.get("SIGNET_DISABLED") == "1":
+        return None
+
+    tool_name = str(kwargs.get("tool_name") or "")
+    # Hermes passes `args`, while older/custom callers may pass `arguments`
+    raw_args = kwargs.get("args") if isinstance(kwargs.get("args"), dict) else kwargs.get("arguments")
+    tool_args = raw_args if isinstance(raw_args, dict) else {}
+    session_id = str(kwargs.get("session_id") or kwargs.get("conversation_id") or "default")
+
+    server_prefix = _env("SIGNET_SERVER", "AGENT_HUB_SERVER", "agent-signet")
+    is_browser = _is_browser_tool(tool_name)
+    if not is_browser and not _is_signet_tool(tool_name, server_prefix):
+        return None
+
+    hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
+    token = _resolve_token()
+    if not token:
+        return {
+            "action": "block",
+            "message": "Agent Signet token not configured (SIGNET_TOKEN / $HERMES_HOME/signet.token); failing closed.",
+        }
+
+    with _LOCK:
+        user_messages = list(_USER_HISTORY.get(session_id) or [])
+
+    if is_browser:
+        payload = {
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "user_messages": user_messages,
+            "scope_key": _env("SIGNET_BROWSER_SCOPE", "HERMES_HOME", session_id),
+        }
+        endpoint = f"{hub_url}/v1/browser/evaluate"
+    else:
+        payload = {
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "user_messages": user_messages,
+            "conversation_id": session_id,
+            "escalation_mode": _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE", "conversational_deny"),
+        }
+        endpoint = f"{hub_url}/v1/evaluate"
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            verdict = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return {"action": "block", "message": f"Agent Signet alignment check failed closed: {exc}"}
+
+    decision = str(verdict.get("decision") or "deny")
+    reason = str(verdict.get("reason") or "Blocked by Agent Signet alignment policy.")
+    if decision == "allow":
+        # In Hermes, returning None permits execution silently!
+        return None
+    if decision == "ask":
+        # In Hermes, {"action": "approve", ...} escalates to the native human-approval gate!
+        return {"action": "approve", "message": reason}
+    return {"action": "block", "message": reason}
+
+
+def register(ctx: Any) -> None:
+    ctx.register_hook("pre_llm_call", pre_llm_call)
+    ctx.register_hook("pre_tool_call", pre_tool_call)

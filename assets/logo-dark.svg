@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 64" width="320" height="64" role="img" aria-label="Agent Signet">
+  <g transform="translate(4 4) scale(0.875)">
+  <path d="M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5" fill="none" stroke="#f0f0ee" stroke-width="6.5" stroke-linecap="butt" stroke-linejoin="round"/>
+  <path d="M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5" fill="none" stroke="#f0f0ee" stroke-width="6.5" stroke-linecap="butt" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="4.3" fill="#e04832"/>
+</g>
+  <text x="72" y="42.5" fill="#f0f0ee" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="31" font-weight="500" letter-spacing="-1.15">Agent Signet</text>
+</svg>

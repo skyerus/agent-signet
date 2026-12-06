@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Agent Signet — Secretless account vault and alignment judge for AI agents">
+  <rect width="1200" height="420" rx="16" fill="#f5f4f0"/>
+  <rect x="0.5" y="0.5" width="1199" height="419" rx="15.5" fill="none" stroke="rgba(17,19,23,0.12)" stroke-width="1"/>
+
+  <!-- Subtle architectural registration guides behind the mark -->
+  <g fill="none" stroke="rgba(17,19,23,0.06)" stroke-width="1">
+    <circle cx="968" cy="162" r="102"/>
+    <circle cx="968" cy="162" r="128"/>
+    <line x1="968" y1="24" x2="968" y2="34"/>
+    <line x1="968" y1="290" x2="968" y2="300"/>
+    <line x1="830" y1="162" x2="840" y2="162"/>
+    <line x1="1096" y1="162" x2="1106" y2="162"/>
+  </g>
+
+  <!-- Sculptural split-signet focal mark -->
+  <g transform="translate(884 78) scale(2.625)">
+  <path d="M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5" fill="none" stroke="#111317" stroke-width="5.8" stroke-linecap="butt" stroke-linejoin="round"/>
+  <path d="M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5" fill="none" stroke="#111317" stroke-width="5.8" stroke-linecap="butt" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="4.1" fill="#d9432e"/>
+</g>
+
+  <!-- Left asymmetric editorial column -->
+  <text x="64" y="78" fill="#7c838f" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="500" letter-spacing="0.4">01 / Secretless agent security</text>
+  <text x="64" y="156" fill="#111317" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="60" font-weight="500" letter-spacing="-2.4">Agent Signet</text>
+  <text x="64" y="206" fill="#555c68" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" letter-spacing="-0.2">Encrypted account vault and alignment judge</text>
+  <text x="64" y="236" fill="#555c68" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" letter-spacing="-0.2">for autonomous AI agents.</text>
+
+  <!-- Single-owner bottom hairline ledger (zero boxed KPI fluff) -->
+  <line x1="64" y1="322" x2="1136" y2="322" stroke="rgba(17,19,23,0.12)" stroke-width="1"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif">
+    <text x="64" y="362" fill="#d9432e" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500">01</text>
+    <text x="90" y="362" fill="#111317" font-size="14.5" font-weight="500" letter-spacing="-0.15">Zero credentials in sandboxes</text>
+    <text x="90" y="384" fill="#7c838f" font-size="13" font-weight="400">Encrypted SQLite vault + binary account RBAC</text>
+
+    <line x1="418" y1="342" x2="418" y2="390" stroke="rgba(17,19,23,0.12)" stroke-width="1"/>
+    <text x="442" y="362" fill="#7c838f" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500">02</text>
+    <text x="468" y="362" fill="#111317" font-size="14.5" font-weight="500" letter-spacing="-0.15">30s single-use leases</text>
+    <text x="468" y="384" fill="#7c838f" font-size="13" font-weight="400">Every write judged against verified user intent</text>
+
+    <line x1="790" y1="342" x2="790" y2="390" stroke="rgba(17,19,23,0.12)" stroke-width="1"/>
+    <text x="814" y="362" fill="#7c838f" font-family="'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500">03</text>
+    <text x="840" y="362" fill="#111317" font-size="14.5" font-weight="500" letter-spacing="-0.15">Multimodal browser judge</text>
+    <text x="840" y="384" fill="#7c838f" font-size="13" font-weight="400">Crosshair + 2.5x crop bound to capture SHA-256</text>
+  </g>
+</svg>

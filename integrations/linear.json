@@ -1,0 +1,18 @@
+{
+  "id": "linear",
+  "display_name": "Linear",
+  "protocol": "mcp",
+  "category": "developer",
+  "description": "Official Linear remote MCP integration.",
+  "auth": {
+    "type": "oauth2",
+    "provider": "linear",
+    "auth_url": "https://linear.app/oauth/authorize",
+    "token_url": "https://api.linear.app/oauth/token"
+  },
+  "default_transport": {
+    "type": "http",
+    "url": "https://mcp.linear.app/mcp"
+  },
+  "plain_english_guidance": "Allow reading issues and projects freely; only create, update, or archive issues when clearly aligned with the user's request."
+}

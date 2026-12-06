@@ -1,0 +1,16 @@
+{
+  "id": "github",
+  "display_name": "GitHub",
+  "protocol": "mcp",
+  "category": "developer",
+  "description": "Official GitHub remote MCP integration.",
+  "auth": {
+    "type": "bearer",
+    "provider": "github"
+  },
+  "default_transport": {
+    "type": "http",
+    "url": "https://api.githubcopilot.com/mcp/"
+  },
+  "plain_english_guidance": "Allow reading repos, issues, PRs, and files freely; only allow creating issues/PRs, commenting, pushing, merging, or deleting when explicitly aligned with the user's conversation."
+}

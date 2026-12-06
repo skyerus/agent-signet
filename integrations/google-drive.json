@@ -1,0 +1,22 @@
+{
+  "id": "google-drive",
+  "display_name": "Google Drive",
+  "protocol": "mcp",
+  "category": "storage",
+  "description": "Google Drive remote MCP integration.",
+  "auth": {
+    "type": "oauth2",
+    "provider": "google",
+    "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+    "token_url": "https://oauth2.googleapis.com/token",
+    "default_scopes": [
+      "https://www.googleapis.com/auth/drive.readonly",
+      "https://www.googleapis.com/auth/drive.file"
+    ]
+  },
+  "default_transport": {
+    "type": "http",
+    "url": "https://drivemcp.googleapis.com/mcp/v1"
+  },
+  "plain_english_guidance": "Allow searching and reading files freely; only create, edit, share, or delete files when explicitly requested by the user."
+}

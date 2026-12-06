@@ -1,0 +1,18 @@
+{
+  "id": "slack",
+  "display_name": "Slack",
+  "protocol": "mcp",
+  "category": "communication",
+  "description": "Official Slack remote MCP integration.",
+  "auth": {
+    "type": "oauth2",
+    "provider": "slack",
+    "auth_url": "https://slack.com/oauth/v2/authorize",
+    "token_url": "https://slack.com/api/oauth.v2.access"
+  },
+  "default_transport": {
+    "type": "http",
+    "url": "https://mcp.slack.com/mcp"
+  },
+  "plain_english_guidance": "Allow searching channels and reading threads freely; only post messages, replies, or channel changes when clearly requested by the user."
+}

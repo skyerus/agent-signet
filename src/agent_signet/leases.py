@@ -1,0 +1,141 @@
+"""In-memory single-use TTL approval leases binding /v1/evaluate to MCP tools/call."""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from .crypto import compute_call_fingerprint
+
+
+@dataclass(frozen=True)
+class Lease:
+    fingerprint: str
+    agent_id: str
+    tool_uri: str
+    expires_at: float
+    decision_source: str  # "fast_pass" | "alignment_judge" | "human_approved"
+    reason: str
+
+
+class LeaseStore:
+    """Thread-safe single-use approval lease cache (no DB transcript storage required)."""
+
+    def __init__(self, default_ttl_seconds: float = 30.0) -> None:
+        self._ttl = default_ttl_seconds
+        self._lock = threading.Lock()
+        self._leases: dict[str, list[Lease]] = {}
+
+    def mint(
+        self,
+        agent_id: str,
+        tool_uri: str,
+        tool_args: dict[str, Any],
+        decision_source: str,
+        reason: str = "",
+        ttl_seconds: float | None = None,
+    ) -> Lease:
+        now = time.monotonic()
+        fp = compute_call_fingerprint(agent_id, tool_uri, tool_args)
+        lease = Lease(
+            fingerprint=fp,
+            agent_id=agent_id,
+            tool_uri=tool_uri,
+            expires_at=now + (ttl_seconds if ttl_seconds is not None else self._ttl),
+            decision_source=decision_source,
+            reason=reason,
+        )
+        with self._lock:
+            self._prune_locked(now)
+            self._leases.setdefault(fp, []).append(lease)
+        return lease
+
+    def consume(self, agent_id: str, tool_uri: str, tool_args: dict[str, Any]) -> Lease | None:
+        now = time.monotonic()
+        fp = compute_call_fingerprint(agent_id, tool_uri, tool_args)
+        with self._lock:
+            self._prune_locked(now)
+            bucket = self._leases.get(fp)
+            if not bucket:
+                return None
+            lease = bucket.pop(0)
+            if not bucket:
+                self._leases.pop(fp, None)
+            return lease
+
+    def _prune_locked(self, now: float) -> None:
+        expired_keys = []
+        for fp, bucket in self._leases.items():
+            alive = [l for l in bucket if l.expires_at > now]
+            if alive:
+                self._leases[fp] = alive
+            else:
+                expired_keys.append(fp)
+        for fp in expired_keys:
+            self._leases.pop(fp, None)
+
+
+class ExecutionContextStore:
+    """
+    Ephemeral in-memory store (default 90s TTL) holding verified user_messages, conversation_id,
+    user_images, and preceding_assistant_proposal for an active `signet_execute` Code Mode run
+    so every nested write tool call inside the script shares stateful KV-cache + conversational
+    retry memory without persisting chat transcripts to SQLite.
+    """
+
+    def __init__(self, default_ttl_seconds: float = 90.0) -> None:
+        self._ttl = default_ttl_seconds
+        self._lock = threading.Lock()
+        self._contexts: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    @staticmethod
+    def _key(agent_id: str, execution_id: str) -> str:
+        return f"{agent_id}:{execution_id}"
+
+    def put(
+        self,
+        agent_id: str,
+        execution_id: str,
+        user_messages: list[str],
+        *,
+        conversation_id: str = "",
+        user_images: list[dict[str, str]] | None = None,
+        preceding_assistant_proposal: str = "",
+        ttl_seconds: float | None = None,
+    ) -> None:
+        now = time.monotonic()
+        clean = [str(m).strip() for m in user_messages if str(m).strip()][-20:]
+        payload: dict[str, Any] = {
+            "user_messages": clean,
+            "conversation_id": str(conversation_id or "").strip(),
+            "user_images": list(user_images) if user_images else [],
+            "preceding_assistant_proposal": str(preceding_assistant_proposal or "").strip()[:1600],
+        }
+        with self._lock:
+            self._prune_locked(now)
+            self._contexts[self._key(agent_id, execution_id)] = (now + (ttl_seconds or self._ttl), payload)
+
+    def get_context(self, agent_id: str, execution_id: str) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._contexts.get(self._key(agent_id, execution_id))
+            if not entry:
+                return {"user_messages": [], "conversation_id": "", "user_images": [], "preceding_assistant_proposal": ""}
+            ctx = entry[1]
+            return {
+                "user_messages": list(ctx.get("user_messages") or []),
+                "conversation_id": str(ctx.get("conversation_id") or ""),
+                "user_images": list(ctx.get("user_images") or []),
+                "preceding_assistant_proposal": str(ctx.get("preceding_assistant_proposal") or ""),
+            }
+
+    def get(self, agent_id: str, execution_id: str) -> list[str]:
+        return list(self.get_context(agent_id, execution_id)["user_messages"])
+
+    def _prune_locked(self, now: float) -> None:
+        dead = [k for k, (exp, _) in self._contexts.items() if exp <= now]
+        for k in dead:
+            self._contexts.pop(k, None)

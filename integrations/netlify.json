@@ -1,0 +1,7 @@
+{
+  "id": "netlify",
+  "display_name": "Netlify",
+  "category": "hosting",
+  "description": "Netlify sites, deploys, forms, env vars, and team configuration.",
+  "policy": "Allow read-only project/deploy/team inspection. Require clear user intent before deploying sites, changing env vars, or modifying extensions."
+}

@@ -1,0 +1,15 @@
+{
+  "id": "demo-mail",
+  "display_name": "Demo Mail & Calendar (Built-in Fixture)",
+  "protocol": "mcp",
+  "category": "demo",
+  "description": "Safe stateful fixture MCP integration for E2E testing.",
+  "auth": {
+    "type": "none",
+    "provider": "builtin"
+  },
+  "default_transport": {
+    "type": "builtin_demo"
+  },
+  "plain_english_guidance": "Allow reading demo inbox and calendar freely; only allow drafting, sending, or scheduling when explicitly requested by the user."
+}

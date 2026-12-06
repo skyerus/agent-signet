@@ -1,0 +1,7 @@
+{
+  "id": "google-analytics",
+  "display_name": "Google Analytics (GA4)",
+  "category": "analytics",
+  "description": "Google Analytics 4 account summaries, properties, key events, and traffic reports.",
+  "policy": "Allow read-only Google Analytics reporting and property metadata queries."
+}

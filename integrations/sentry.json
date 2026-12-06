@@ -1,0 +1,7 @@
+{
+  "id": "sentry",
+  "display_name": "Sentry",
+  "category": "observability",
+  "description": "Sentry error tracking, issues, stack traces, and releases.",
+  "policy": "Allow read-only issue/event/release inspection. Require explicit user intent before resolving, muting, or modifying Sentry issues or project settings."
+}

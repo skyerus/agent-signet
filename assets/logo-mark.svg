@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Agent Signet">
+  <rect width="128" height="128" rx="28" fill="#0b0e12"/>
+  <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.25" fill="none" stroke="rgba(240,240,238,0.12)" stroke-width="1.5"/>
+  <g transform="translate(16 16) scale(1.5)">
+  <path d="M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5" fill="none" stroke="#f0f0ee" stroke-width="6.2" stroke-linecap="butt" stroke-linejoin="round"/>
+  <path d="M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5" fill="none" stroke="#f0f0ee" stroke-width="6.2" stroke-linecap="butt" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="4.2" fill="#e04832"/>
+</g>
+</svg>

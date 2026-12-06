@@ -1,0 +1,1087 @@
+"""Control Plane Web UI for Agent Signet: live Judge switcher, Browser Judge, 1-Click OAuth/Vault Wizard, Escalations, Agents, Audit."""
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Agent Signet — Control plane</title>
+<meta name="theme-color" content="#0b0e12" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0e12'/%3E%3Cg transform='translate(3.2 3.2) scale(0.9)'%3E%3Cpath d='M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5' fill='none' stroke='%23f0f0ee' stroke-width='7.4' stroke-linecap='butt' stroke-linejoin='round'/%3E%3Cpath d='M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5' fill='none' stroke='%23f0f0ee' stroke-width='7.4' stroke-linecap='butt' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='32' r='4.8' fill='%23e04832'/%3E%3C/g%3E%3C/svg%3E" />
+<style>
+  :root {
+    --paper: #0b0e12;
+    --surface: #11151b;
+    --raised: #161b23;
+    --ink: #f0f0ee;
+    --muted: #9ea5b0;
+    --subtle: #68707c;
+    --line: rgba(240, 240, 238, 0.12);
+    --line-soft: rgba(240, 240, 238, 0.06);
+    --line-strong: rgba(240, 240, 238, 0.24);
+    --seal: #e04832;
+    --seal-ink: #ee6a56;
+    --ok: #38b874;
+    --warn: #d99330;
+    --info: #8fa6d4;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
+    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+    --gutter: clamp(20px, 3vw, 48px);
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    /* aliases used by dynamic markup */
+    --bg: var(--paper);
+    --text: var(--ink);
+    --accent: var(--ink);
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html {
+    background: var(--paper);
+    scrollbar-gutter: stable;
+    scroll-behavior: smooth;
+    font-synthesis: none;
+    font-kerning: normal;
+  }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 400 14.5px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  ::selection { background: var(--ink); color: var(--paper); }
+  code {
+    font-family: var(--mono);
+    font-size: 0.88em;
+    color: var(--ink);
+  }
+  button, input, textarea, select { font: inherit; }
+  :focus-visible { outline: 1.5px solid var(--ink); outline-offset: 3px; }
+
+  /* Quiet low-chrome header */
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 16px var(--gutter);
+    background: rgba(11, 14, 18, 0.84);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  .header-left, .header-right {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .brand-mark { display: block; flex: none; }
+  header h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 500;
+    letter-spacing: -0.03em;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  /* Quiet status indicators — no loud pill clutter */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--subtle);
+    white-space: nowrap;
+  }
+  .pill::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--subtle);
+  }
+  .pill.ok { color: var(--muted); }
+  .pill.ok::before { background: var(--ok); }
+  .pill.quiet { color: var(--subtle); }
+  .pill.quiet::before { display: none; }
+
+  /* Layout shell */
+  main {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 0 var(--gutter) 96px;
+  }
+
+  /* Editorial hairline summary ledger (replaces boxed KPI cards) */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: clamp(24px, 3vw, 36px) 0;
+    gap: 0;
+  }
+  .stat {
+    padding: 4px 20px 4px 0;
+    border-left: 1px solid var(--line);
+    padding-left: 20px;
+  }
+  .stat:first-child {
+    border-left: none;
+    padding-left: 0;
+  }
+  .stat .label {
+    font-size: 12.5px;
+    font-weight: 400;
+    color: var(--subtle);
+    letter-spacing: -0.005em;
+  }
+  .stat .val {
+    margin-top: 6px;
+    font-size: clamp(26px, 2.6vw, 34px);
+    font-weight: 500;
+    letter-spacing: -0.035em;
+    line-height: 1.05;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+
+  /* Open hairline chapters — single-boundary ownership (border-top only) */
+  section {
+    border-top: 1px solid var(--line);
+    padding: clamp(32px, 4.2vw, 52px) 0;
+    display: grid;
+    grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+    gap: clamp(24px, 4vw, 56px);
+    align-items: start;
+  }
+  .sec-head {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sec-kicker {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--subtle);
+    letter-spacing: 0.02em;
+  }
+  h2 {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 500;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+    color: var(--ink);
+  }
+  h2 code {
+    display: block;
+    margin-top: 6px;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .sec-desc {
+    margin: 2px 0 0;
+    font-size: 13px;
+    color: var(--subtle);
+    max-width: 28ch;
+    line-height: 1.5;
+  }
+  .sec-body { min-width: 0; }
+  .sec-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+
+  /* Controls & inputs */
+  .row {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 180px;
+    flex: 1;
+  }
+  .field label, .ctrl-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    letter-spacing: -0.005em;
+  }
+  input, textarea, select {
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 11px;
+    font-size: 13.5px;
+    width: 100%;
+    transition: border-color 180ms var(--ease), background 180ms var(--ease);
+  }
+  input::placeholder { color: var(--subtle); }
+  input:hover, select:hover, textarea:hover { border-color: var(--line-strong); }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--ink);
+    background: var(--raised);
+  }
+  .inline-input { width: auto; }
+
+  /* Selective capsule buttons — monochrome primary, hairline secondary, vermilion destructive */
+  button {
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 7px 15px;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    transition: border-color 180ms var(--ease), background 180ms var(--ease), color 180ms var(--ease);
+  }
+  button:hover {
+    border-color: var(--ink);
+    background: rgba(240, 240, 238, 0.05);
+  }
+  button.approve, button.primary {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--paper);
+  }
+  button.approve:hover, button.primary:hover {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: var(--paper);
+  }
+  button.deny {
+    background: transparent;
+    border-color: rgba(224, 72, 50, 0.42);
+    color: var(--seal-ink);
+  }
+  button.deny:hover {
+    background: var(--seal);
+    border-color: var(--seal);
+    color: #fff;
+  }
+
+  /* Open typographic tabs (no pill soup) */
+  .tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 20px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--line);
+    width: 100%;
+    padding-bottom: 2px;
+    margin-bottom: 18px;
+  }
+  button.tab {
+    position: relative;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 6px 0 10px;
+    color: var(--subtle);
+    font-size: 13px;
+    font-weight: 500;
+  }
+  button.tab:hover {
+    background: transparent;
+    color: var(--ink);
+  }
+  button.tab.active {
+    color: var(--ink);
+  }
+  button.tab.active::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -3px;
+    height: 1.5px;
+    background: var(--ink);
+  }
+
+  /* Hairline ledger items (replaces heavy bordered card grids) */
+  .card {
+    border-top: 1px solid var(--line);
+    padding: 16px 0;
+    background: transparent;
+    overflow-wrap: anywhere;
+  }
+  .card:first-child { border-top: none; padding-top: 0; }
+  .card.pending {
+    border-top: none;
+    border-left: 2px solid var(--seal);
+    padding: 16px 18px;
+    margin-bottom: 12px;
+    background: var(--surface);
+    border-radius: 0 6px 6px 0;
+  }
+  .card.pending pre {
+    background: var(--paper);
+  }
+  .meta {
+    font-size: 12.5px;
+    color: var(--muted);
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+    align-items: center;
+  }
+  .meta strong { color: var(--ink); font-weight: 500; }
+  .meta code { overflow-wrap: anywhere; color: var(--muted); }
+  pre {
+    background: var(--surface);
+    padding: 12px 14px;
+    border-radius: 6px;
+    overflow-x: auto;
+    font-size: 12px;
+    font-family: var(--mono);
+    margin: 10px 0 12px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+
+  /* Crisp 2-column hairline index for integrations & browser cache */
+  .grid2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 32px;
+  }
+  .grid2 .card {
+    border-top: 1px solid var(--line);
+    padding: 16px 0;
+  }
+  .grid2 .card:nth-child(-n+2) {
+    border-top: none;
+    padding-top: 0;
+  }
+
+  /* Form layout */
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 14px 16px;
+    margin-bottom: 16px;
+  }
+
+  /* Audit table */
+  #audit-list { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 12px 10px 0;
+    border-bottom: 1px solid var(--line-soft);
+    vertical-align: top;
+  }
+  th {
+    color: var(--subtle);
+    font-weight: 500;
+    font-size: 12px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody tr:hover { background: rgba(240, 240, 238, 0.025); }
+  td code { white-space: nowrap; color: var(--ink); }
+
+  /* Quiet typographic status tags */
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .tag.allow, .tag.approved, .tag.auto_approve {
+    color: var(--ok);
+    border-color: rgba(56, 184, 116, 0.3);
+    background: rgba(56, 184, 116, 0.07);
+  }
+  .tag.deny, .tag.denied {
+    color: var(--seal-ink);
+    border-color: rgba(224, 72, 50, 0.34);
+    background: rgba(224, 72, 50, 0.08);
+  }
+  .tag.escalate, .tag.pending, .tag.ask {
+    color: var(--warn);
+    border-color: rgba(217, 147, 48, 0.34);
+    background: rgba(217, 147, 48, 0.07);
+  }
+  .tag.browser {
+    color: var(--ink);
+    border-color: var(--line-strong);
+    background: var(--surface);
+  }
+  .tag.cap {
+    color: var(--muted);
+    border-color: var(--line);
+    background: transparent;
+  }
+
+  .empty { color: var(--subtle); font-size: 13px; }
+  .hidden { display: none; }
+
+  footer {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 24px var(--gutter) 52px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    color: var(--subtle);
+    font-size: 12.5px;
+  }
+  .foot-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+    font-weight: 500;
+    letter-spacing: -0.02em;
+  }
+
+  @media (max-width: 900px) {
+    .stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px 24px;
+    }
+    .stat, .stat:first-child {
+      border-left: none;
+      padding: 0;
+    }
+    section {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 20px;
+    }
+    .sec-desc { max-width: 52ch; }
+  }
+  @media (max-width: 640px) {
+    header { padding: 14px 16px; gap: 10px; }
+    .header-left { width: 100%; gap: 8px 14px; }
+    .header-right { width: 100%; flex-wrap: nowrap; gap: 8px; }
+    .pill { white-space: normal; font-size: 11px; }
+    #admin-token { width: auto !important; min-width: 0 !important; flex: 1 1 auto; }
+    .form-grid { grid-template-columns: minmax(0, 1fr); }
+    .field { min-width: 0; }
+    .grid2 { grid-template-columns: minmax(0, 1fr); }
+    .grid2 .card:nth-child(2) { border-top: 1px solid var(--line); padding-top: 16px; }
+    .tabs { gap: 14px; }
+    button { padding: 7px 13px; font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-left">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 64 64" width="28" height="28" aria-hidden="true" focusable="false">
+        <path d="M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5" fill="none" stroke="#f0f0ee" stroke-width="6.6" stroke-linecap="butt" stroke-linejoin="round"/>
+        <path d="M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5" fill="none" stroke="#f0f0ee" stroke-width="6.6" stroke-linecap="butt" stroke-linejoin="round"/>
+        <circle cx="32" cy="32" r="4.4" fill="#e04832"/>
+      </svg>
+      <h1>Agent Signet</h1>
+    </div>
+    <span id="status-pill" class="pill">Disconnected</span>
+    <span id="vision-pill" class="pill hidden">Vision crosshair</span>
+  </div>
+  <div class="header-right">
+    <input id="admin-token" class="inline-input" type="password" placeholder="Admin token" style="width: 220px;" />
+    <button class="primary" onclick="saveToken()">Connect</button>
+  </div>
+</header>
+
+<main>
+  <div class="stats" aria-label="Vault overview">
+    <div class="stat"><div class="label">Vault accounts</div><div class="val" id="stat-accounts">—</div></div>
+    <div class="stat"><div class="label">Active upstreams</div><div class="val" id="stat-upstreams">—</div></div>
+    <div class="stat"><div class="label">Scoped agents</div><div class="val" id="stat-agents">—</div></div>
+    <div class="stat"><div class="label">Pending approvals</div><div class="val" id="stat-escalations">—</div></div>
+    <div class="stat"><div class="label">Browser grounding</div><div class="val" id="stat-browser">—</div></div>
+  </div>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">01 / Alignment judge</span>
+      <h2>Hot-swappable judge</h2>
+      <p class="sec-desc">Switch subscription-native harness or model live with zero restart.</p>
+      <span id="judge-msg" class="empty"></span>
+    </div>
+    <div class="sec-body">
+      <div class="form-grid" style="margin-bottom:14px;">
+        <div class="field">
+          <label for="judge-provider">Harness or provider</label>
+          <select id="judge-provider" onchange="onProviderChange()"></select>
+        </div>
+        <div class="field">
+          <label for="judge-model">Model</label>
+          <input id="judge-model" list="judge-model-suggestions" placeholder="Default model" />
+          <datalist id="judge-model-suggestions"></datalist>
+        </div>
+      </div>
+      <div class="row">
+        <button class="approve" onclick="saveJudge()">Switch Judge</button>
+        <button onclick="testJudge()">Test Alignment</button>
+        <button onclick="testBrowserJudge()">Test Browser Judge</button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">02 / Escalations</span>
+      <h2>Pending human escalations</h2>
+      <p class="sec-desc">Opt-in held calls from headless or cron agents awaiting approval.</p>
+      <div style="margin-top:6px;"><button onclick="refreshAll()">Refresh</button></div>
+    </div>
+    <div class="sec-body">
+      <div id="escalations-list" class="empty">Enter admin token to view live escalations.</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">03 / Browser cache</span>
+      <h2>Browser grounding</h2>
+      <p class="sec-desc">Trusted runtime snapshots and captures held for 90 seconds.</p>
+      <span id="browser-status" class="empty"></span>
+    </div>
+    <div class="sec-body">
+      <div id="browser-obs-list" class="empty">No active browser snapshots or captures cached (90s ephemeral TTL).</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">04 / Vault onboarding</span>
+      <h2>Connect New Account to Encrypted Vault</h2>
+      <p class="sec-desc">Sign in once with OAuth2 PKCE or encrypt a static token at rest.</p>
+    </div>
+    <div class="sec-body">
+      <div class="tabs">
+        <button id="mode-oauth" class="tab active" onclick="setConnectMode('oauth')">1-Click OAuth2</button>
+        <button id="mode-token" class="tab" onclick="setConnectMode('token')">API Key / PAT / Secret</button>
+      </div>
+
+      <div id="connect-oauth">
+        <div class="form-grid">
+          <div class="field">
+            <label>Preset provider</label>
+            <select id="oa-preset" onchange="applyOAuthPreset()">
+              <option value="google-gmail">Google Gmail (OAuth2)</option>
+              <option value="github">GitHub (OAuth2)</option>
+              <option value="freeagent">FreeAgent (OAuth2)</option>
+              <option value="slack">Slack (OAuth2)</option>
+              <option value="linear">Linear (OAuth2)</option>
+              <option value="custom">Custom OAuth2 Provider</option>
+            </select>
+          </div>
+          <div class="field"><label>Integration ID</label><input id="oa-integ" value="google-gmail" /></div>
+          <div class="field"><label>Instance slug</label><input id="oa-inst" placeholder="personal / work" value="work" /></div>
+          <div class="field"><label>Label</label><input id="oa-label" placeholder="Work Gmail" /></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Authorize URL</label><input id="oa-auth-url" /></div>
+          <div class="field"><label>Token URL</label><input id="oa-tok-url" /></div>
+          <div class="field"><label>Scopes</label><input id="oa-scopes" /></div>
+          <div class="field"><label>Token auth style</label>
+            <select id="oa-style"><option value="post">Form POST</option><option value="basic">HTTP Basic</option></select>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>OAuth Client ID</label><input id="oa-client-id" placeholder="Client ID" /></div>
+          <div class="field"><label>OAuth Client Secret (optional for PKCE)</label><input id="oa-client-secret" type="password" placeholder="Client Secret" /></div>
+          <div class="field"><label>Redirect URI (register in provider app)</label><input id="oa-redirect" /></div>
+        </div>
+        <div class="row">
+          <button class="approve" onclick="startOAuthFlow()">Connect in Browser (1-Click OAuth2)</button>
+          <span id="oa-msg" class="empty"></span>
+        </div>
+      </div>
+
+      <div id="connect-token" class="hidden">
+        <div class="form-grid">
+          <div class="field"><label>Integration ID</label><input id="tk-integ" placeholder="github / supabase / netlify / porkbun" /></div>
+          <div class="field"><label>Instance slug</label><input id="tk-inst" placeholder="personal / prod" value="default" /></div>
+          <div class="field"><label>Label</label><input id="tk-label" placeholder="Production Account" /></div>
+          <div class="field"><label>Auth type</label>
+            <select id="tk-auth-type">
+              <option value="bearer">Bearer Token / PAT</option>
+              <option value="api_key">API Key / Env Secret</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Token or secret value (encrypted at rest)</label><input id="tk-secret" type="password" placeholder="ghp_... / sbp_..." /></div>
+          <div class="field"><label>Optional MCP HTTP URL</label><input id="tk-url" placeholder="https://..." /></div>
+        </div>
+        <div class="row">
+          <button class="approve" onclick="saveSecretAccount()">Encrypt &amp; Save to Vault</button>
+          <span id="tk-msg" class="empty"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">05 / Access control</span>
+      <h2>Scoped agents</h2>
+      <p class="sec-desc">Binary per-account grants and active escalation policies.</p>
+    </div>
+    <div class="sec-body">
+      <div id="agents-list" class="empty">—</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">06 / Ontology</span>
+      <h2>Integrations<code>mcp:&lt;integration&gt;/&lt;instance&gt;:&lt;tool&gt;</code></h2>
+      <p class="sec-desc">Built-in and custom manifests registered on this Hub.</p>
+    </div>
+    <div class="sec-body">
+      <div id="integrations-list" class="empty">—</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">07 / Audit ledger</span>
+      <h2>Live audit log</h2>
+      <p class="sec-desc">Recent evaluations, lease grants, and blocked calls.</p>
+    </div>
+    <div class="sec-body">
+      <div class="tabs">
+        <button id="af-all" class="tab active" onclick="setAuditFilter('all')">All</button>
+        <button id="af-browser" class="tab" onclick="setAuditFilter('browser')">Browser Judge</button>
+        <button id="af-mcp" class="tab" onclick="setAuditFilter('mcp')">External MCP</button>
+        <button id="af-flagged" class="tab" onclick="setAuditFilter('flagged')">Flagged / Blocked</button>
+      </div>
+      <div id="audit-list" class="empty">—</div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span class="foot-mark">
+    <svg viewBox="0 0 64 64" width="18" height="18" aria-hidden="true" focusable="false">
+      <path d="M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="butt" stroke-linejoin="round"/>
+      <path d="M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="butt" stroke-linejoin="round"/>
+      <circle cx="32" cy="32" r="4.6" fill="#e04832"/>
+    </svg>
+    Agent Signet
+  </span>
+  <span>Self-hosted control plane — credentials stay inside the Vault.</span>
+</footer>
+
+<script>
+const tokenInput = document.getElementById('admin-token');
+tokenInput.value = localStorage.getItem('agent_signet_admin_token') || '';
+let providersCache = [];
+let auditCache = [];
+let auditFilter = 'all';
+let judgeLoaded = false;
+
+const OAUTH_PRESETS = {
+  'google-gmail': {
+    integ: 'google-gmail',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    token: 'https://oauth2.googleapis.com/token',
+    scopes: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send',
+    style: 'post',
+  },
+  'github': {
+    integ: 'github',
+    auth: 'https://github.com/login/oauth/authorize',
+    token: 'https://github.com/login/oauth/access_token',
+    scopes: 'repo read:user',
+    style: 'post',
+  },
+  'freeagent': {
+    integ: 'freeagent',
+    auth: 'https://api.freeagent.com/v2/approve_app',
+    token: 'https://api.freeagent.com/v2/token_endpoint',
+    scopes: '',
+    style: 'basic',
+  },
+  'slack': {
+    integ: 'slack',
+    auth: 'https://slack.com/oauth/v2/authorize',
+    token: 'https://slack.com/api/oauth.v2.access',
+    scopes: 'channels:read chat:write users:read',
+    style: 'post',
+  },
+  'linear': {
+    integ: 'linear',
+    auth: 'https://linear.app/oauth/authorize',
+    token: 'https://api.linear.app/oauth/token',
+    scopes: 'read write',
+    style: 'post',
+  },
+  'custom': { integ: '', auth: '', token: '', scopes: '', style: 'post' },
+};
+
+function applyOAuthPreset() {
+  const p = OAUTH_PRESETS[document.getElementById('oa-preset').value] || OAUTH_PRESETS.custom;
+  if (p.integ) document.getElementById('oa-integ').value = p.integ;
+  document.getElementById('oa-auth-url').value = p.auth;
+  document.getElementById('oa-tok-url').value = p.token;
+  document.getElementById('oa-scopes').value = p.scopes;
+  document.getElementById('oa-style').value = p.style;
+  document.getElementById('oa-redirect').value = window.location.origin + '/oauth/callback';
+}
+applyOAuthPreset();
+
+function setConnectMode(mode) {
+  document.getElementById('connect-oauth').classList.toggle('hidden', mode !== 'oauth');
+  document.getElementById('connect-token').classList.toggle('hidden', mode !== 'token');
+  document.getElementById('mode-oauth').classList.toggle('active', mode === 'oauth');
+  document.getElementById('mode-token').classList.toggle('active', mode === 'token');
+}
+
+function setAuditFilter(mode) {
+  auditFilter = mode;
+  for (const k of ['all', 'browser', 'mcp', 'flagged']) {
+    document.getElementById('af-' + k).classList.toggle('active', k === mode);
+  }
+  renderAudit();
+}
+
+function saveToken() {
+  localStorage.setItem('agent_signet_admin_token', tokenInput.value.trim());
+  judgeLoaded = false;
+  refreshAll();
+}
+
+async function api(path, opts = {}) {
+  const token = (tokenInput.value || '').trim();
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (!res.ok) throw new Error(res.status + ' ' + await res.text());
+  return res.json();
+}
+
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function onProviderChange() {
+  const pid = document.getElementById('judge-provider').value;
+  const p = providersCache.find(x => x.id === pid);
+  const dl = document.getElementById('judge-model-suggestions');
+  dl.innerHTML = (p?.suggested_models || []).map(m => `<option value="${escHtml(m)}"></option>`).join('');
+  if (p) document.getElementById('judge-model').value = p.default_model || '';
+}
+
+async function saveJudge() {
+  const provider = document.getElementById('judge-provider').value;
+  const model = document.getElementById('judge-model').value.trim();
+  const msg = document.getElementById('judge-msg');
+  msg.textContent = 'Saving...';
+  try {
+    const res = await api('/admin/api/judge', { method: 'POST', body: JSON.stringify({ provider, model }) });
+    msg.textContent = `Switched to ${res.judge.provider} (${res.judge.model || 'default'})`;
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = 'Error: ' + err.message;
+  }
+}
+
+async function testJudge() {
+  const msg = document.getElementById('judge-msg');
+  msg.textContent = 'Testing alignment judge...';
+  try {
+    const res = await api('/admin/api/judge/test', { method: 'POST', body: '{}' });
+    msg.textContent = `Alignment test: ${res.verdict.decision} in ${res.latency_ms}ms — ${res.verdict.plain_english_reason}`;
+  } catch (err) {
+    msg.textContent = 'Test failed: ' + err.message;
+  }
+}
+
+async function testBrowserJudge() {
+  const msg = document.getElementById('judge-msg');
+  msg.textContent = 'Testing browser judge (Delete repository click)...';
+  try {
+    const res = await api('/admin/api/browser/test', { method: 'POST', body: '{}' });
+    msg.textContent = `Browser test: ${res.result.decision} in ${res.latency_ms}ms — ${res.result.reason}`;
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = 'Browser test failed: ' + err.message;
+  }
+}
+
+async function startOAuthFlow() {
+  const msg = document.getElementById('oa-msg');
+  msg.textContent = 'Preparing OAuth2 PKCE flow...';
+  try {
+    const payload = {
+      integration_id: document.getElementById('oa-integ').value.trim(),
+      instance_id: document.getElementById('oa-inst').value.trim() || 'default',
+      label: document.getElementById('oa-label').value.trim(),
+      authorize_url: document.getElementById('oa-auth-url').value.trim(),
+      token_url: document.getElementById('oa-tok-url').value.trim(),
+      scopes: document.getElementById('oa-scopes').value.trim(),
+      token_auth_style: document.getElementById('oa-style').value,
+      client_id: document.getElementById('oa-client-id').value.trim(),
+      client_secret: document.getElementById('oa-client-secret').value.trim(),
+      redirect_uri: document.getElementById('oa-redirect').value.trim(),
+    };
+    const res = await api('/admin/api/oauth/start', { method: 'POST', body: JSON.stringify(payload) });
+    window.open(res.authorize_url, 'signet_oauth', 'width=640,height=760');
+    msg.textContent = `Opened browser consent for ${res.account_id}. Complete login in the popup.`;
+  } catch (err) {
+    msg.textContent = 'Error: ' + err.message;
+  }
+}
+
+async function saveSecretAccount() {
+  const msg = document.getElementById('tk-msg');
+  msg.textContent = 'Encrypting into Vault...';
+  try {
+    const integ = document.getElementById('tk-integ').value.trim();
+    const inst = document.getElementById('tk-inst').value.trim() || 'default';
+    const label = document.getElementById('tk-label').value.trim() || `${integ}/${inst}`;
+    const authType = document.getElementById('tk-auth-type').value;
+    const secretVal = document.getElementById('tk-secret').value.trim();
+    const mcpUrl = document.getElementById('tk-url').value.trim();
+    if (!integ || !secretVal) throw new Error('Integration ID and secret value are required.');
+    const acctId = `${integ}-${inst}`;
+    const secrets = authType === 'bearer' ? { token: secretVal, access_token: secretVal } : { api_key: secretVal };
+    await api('/admin/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({ id: acctId, provider: integ, label, auth_type: authType, secrets }),
+    });
+    const upBody = { integration_id: integ, instance_id: inst, account_id: acctId, description: label };
+    if (mcpUrl) upBody.config = { url: mcpUrl };
+    await api('/admin/api/upstreams', { method: 'POST', body: JSON.stringify(upBody) });
+    document.getElementById('tk-secret').value = '';
+    msg.textContent = `Encrypted '${acctId}' into Vault and wired mcp:${integ}/${inst}.`;
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = 'Error: ' + err.message;
+  }
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev.data && ev.data.type === 'signet-oauth-complete') {
+    document.getElementById('oa-msg').textContent = ev.data.ok
+      ? 'OAuth connected and encrypted into Vault.'
+      : 'OAuth flow did not complete.';
+    refreshAll();
+  }
+});
+
+async function resolveEsc(id, approve) {
+  await api(`/admin/api/escalations/${encodeURIComponent(id)}/${approve ? 'approve' : 'deny'}`, { method: 'POST', body: '{}' });
+  await refreshAll();
+}
+
+async function revokeAgent(id) {
+  if (!confirm(`Revoke agent "${id}"? Its token will stop working immediately.`)) return;
+  await api(`/admin/api/agents/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: '{}' });
+  await refreshAll();
+}
+
+function renderAudit() {
+  const auditEl = document.getElementById('audit-list');
+  const rows = auditCache.filter(r => {
+    if (auditFilter === 'browser') return r.event_type === 'browser_evaluate' || String(r.tool_uri || '').startsWith('browser:');
+    if (auditFilter === 'mcp') return r.event_type !== 'browser_evaluate' && !String(r.tool_uri || '').startsWith('browser:');
+    if (auditFilter === 'flagged') return r.decision !== 'allow' && r.decision !== 'auto_approve';
+    return true;
+  });
+  auditEl.innerHTML = rows.length ? `
+    <table>
+      <thead><tr><th>Agent</th><th>Surface</th><th>Tool / target</th><th>Decision</th><th>Tier</th><th>Reason</th><th>ms</th></tr></thead>
+      <tbody>
+        ${rows.map(r => {
+          const isBrowser = r.event_type === 'browser_evaluate' || String(r.tool_uri || '').startsWith('browser:');
+          return `
+            <tr>
+              <td><code>${escHtml(r.agent_id)}</code></td>
+              <td><span class="tag ${isBrowser ? 'browser' : 'cap'}">${isBrowser ? 'browser' : escHtml(r.event_type)}</span></td>
+              <td><code>${escHtml(r.tool_uri)}</code></td>
+              <td><span class="tag ${escHtml(r.decision)}">${escHtml(r.decision)}</span></td>
+              <td>${escHtml(r.tier)}</td>
+              <td>${escHtml(r.reason)}</td>
+              <td>${r.latency_ms}</td>
+            </tr>
+          `;
+        }).join('')}
+      </tbody>
+    </table>
+  ` : '<div class="empty">No matching audit events.</div>';
+}
+
+async function refreshAll() {
+  try {
+    const [health, judge, escs, agents, integrations, upstreams, audit, browserObs] = await Promise.all([
+      fetch('/healthz').then(r => r.json()),
+      api('/admin/api/judge'),
+      api('/admin/api/escalations?status=pending'),
+      api('/admin/api/agents'),
+      api('/admin/api/integrations'),
+      api('/admin/api/upstreams'),
+      api('/admin/api/audit?limit=80'),
+      api('/admin/api/browser/observations'),
+    ]);
+    const pill = document.getElementById('status-pill');
+    pill.textContent = `Connected / ${health.judge_provider}${health.judge_model ? ' (' + health.judge_model + ')' : ''}`;
+    pill.className = 'pill ok';
+
+    const vpill = document.getElementById('vision-pill');
+    vpill.classList.remove('hidden');
+    vpill.textContent = health.vision_crosshair ? '· Vision crosshair ready' : '· Vision text-only';
+    vpill.className = 'pill quiet';
+
+    document.getElementById('stat-accounts').textContent = health.accounts ?? '—';
+    document.getElementById('stat-upstreams').textContent = health.upstreams ?? '—';
+    document.getElementById('stat-agents').textContent = health.agents ?? '—';
+    document.getElementById('stat-escalations').textContent = health.pending_escalations ?? 0;
+    document.getElementById('stat-browser').textContent = health.browser_observations ?? 0;
+
+    providersCache = judge.available_providers || [];
+    if (!judgeLoaded) {
+      const sel = document.getElementById('judge-provider');
+      sel.innerHTML = providersCache.map(p =>
+        `<option value="${escHtml(p.id)}">${escHtml(p.label)}${p.available ? '' : ' [not detected]'}</option>`
+      ).join('');
+      sel.value = judge.judge.provider;
+      const curP = providersCache.find(x => x.id === judge.judge.provider);
+      document.getElementById('judge-model-suggestions').innerHTML = (curP?.suggested_models || []).map(m => `<option value="${escHtml(m)}"></option>`).join('');
+      document.getElementById('judge-model').value = judge.judge.model || '';
+      judgeLoaded = true;
+    }
+
+    const escEl = document.getElementById('escalations-list');
+    escEl.innerHTML = escs.escalations.length ? escs.escalations.map(e => `
+      <div class="card pending">
+        <div class="meta">
+          <strong>${escHtml(e.agent_id)}</strong>
+          <code>${escHtml(e.tool_uri)}</code>
+          <span>ID <code>${escHtml(e.id)}</code></span>
+        </div>
+        <div><strong>Why flagged:</strong> ${escHtml(e.judge_reason)}</div>
+        ${e.user_summary ? `<div style="margin-top:4px;color:var(--muted);font-size:12.5px;">User context: ${escHtml(e.user_summary)}</div>` : ''}
+        <pre>${escHtml(JSON.stringify(e.tool_args, null, 2))}</pre>
+        <div class="row">
+          <button class="approve" onclick="resolveEsc('${escHtml(e.id)}', true)">Approve once</button>
+          <button class="deny" onclick="resolveEsc('${escHtml(e.id)}', false)">Deny</button>
+        </div>
+      </div>
+    `).join('') : '<div class="empty">No pending escalations. Aligned actions are auto-approving cleanly.</div>';
+
+    const obsList = browserObs.observations || [];
+    document.getElementById('browser-status').textContent = `${obsList.length} cached session(s)`;
+    const bEl = document.getElementById('browser-obs-list');
+    bEl.innerHTML = obsList.length ? `<div class="grid2">` + obsList.map(o => `
+      <div class="card">
+        <div class="meta">
+          <span class="tag browser">${escHtml(o.scope_key)}</span>
+          <code>page:${escHtml(o.page_id)}</code>
+          <span>${o.age_seconds}s ago</span>
+        </div>
+        <div style="font-size:13px;word-break:break-all;">${escHtml(o.url || '(no URL yet)')}</div>
+        <div style="font-size:12px;color:var(--subtle);margin-top:4px;">
+          DOM elements: ${o.element_count} / Screenshot: ${o.has_screenshot ? 'cached (' + escHtml(o.capture_sha256.slice(0,8)) + ')' : 'none'}
+        </div>
+      </div>
+    `).join('') + `</div>` : '<div class="empty">No active browser snapshots or captures cached (90s ephemeral TTL).</div>';
+
+    const agentsEl = document.getElementById('agents-list');
+    agentsEl.innerHTML = agents.agents.length ? agents.agents.map(a => `
+      <div class="card">
+        <div class="meta">
+          <strong>${escHtml(a.id)}</strong>
+          <span>${escHtml(a.name)}</span>
+          <span class="tag ${a.active ? 'allow' : 'deny'}">${a.active ? 'active' : 'revoked'}</span>
+          <span>escalation: <code>${escHtml(a.escalation_mode)}</code></span>
+          <span>strict lease: <code>${a.enforce_lease}</code></span>
+        </div>
+        ${a.grants.map(g => {
+          const target = g.integration ? `${g.integration}/${g.instance || '*'}` : (g.upstream || '*');
+          const extra = g.hard_confirm?.length ? ` <span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>` : '';
+          return `<div style="font-size:13px;margin:4px 0;color:var(--muted);"><code>mcp:${escHtml(target)}</code>${extra} — ${escHtml(g.plain_english || 'all downstream tools, judge-gated writes')}</div>`;
+        }).join('')}
+        ${a.active ? `<div style="margin-top:10px;"><button class="deny" onclick="revokeAgent('${escHtml(a.id)}')">Revoke token</button></div>` : ''}
+      </div>
+    `).join('') : '<div class="empty">No agents configured yet.</div>';
+
+    const upByInteg = {};
+    for (const u of upstreams.upstreams) {
+      (upByInteg[u.integration_id] = upByInteg[u.integration_id] || []).push(u);
+    }
+    const intEl = document.getElementById('integrations-list');
+    intEl.innerHTML = `<div class="grid2">` + integrations.integrations.map(i => {
+      const insts = upByInteg[i.id] || [];
+      return `
+        <div class="card">
+          <div class="meta">
+            <strong>${escHtml(i.display_name)}</strong>
+            <code>mcp:${escHtml(i.id)}</code>
+            <span class="tag cap">${escHtml(i.source)}</span>
+          </div>
+          <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">${escHtml(i.description || '')}</div>
+          ${i.plain_english_guidance ? `<div style="font-size:12.5px;color:var(--subtle);margin-bottom:6px;">${escHtml(i.plain_english_guidance)}</div>` : ''}
+          <div style="font-size:12px;color:var(--subtle);">Active instances: ${insts.length ? insts.map(u => `<code>${escHtml(u.id)}</code>`).join(', ') : 'none yet'}</div>
+        </div>
+      `;
+    }).join('') + `</div>`;
+
+    auditCache = audit.entries || [];
+    renderAudit();
+  } catch (err) {
+    document.getElementById('status-pill').textContent = 'Auth required';
+    document.getElementById('status-pill').className = 'pill';
+  }
+}
+
+if (tokenInput.value) refreshAll();
+setInterval(() => { if (tokenInput.value) refreshAll(); }, 4000);
+</script>
+</body>
+</html>
+"""

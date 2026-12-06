@@ -1,0 +1,555 @@
+"""CLI for running and managing Agent Signet (daemon, live judge switching, integration ontology, hooks)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+from .alignment import JudgeConfig, detect_available_providers
+from .guard import LocalGuardEngine, create_guard_server
+from .server import SignetContext, create_server
+
+
+DEFAULT_DATA_DIR = Path(os.environ.get("SIGNET_DATA_DIR", str(Path.home() / ".agent-signet")))
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir).expanduser()
+    explicit_judge = None
+    if args.judge_provider:
+        explicit_judge = JudgeConfig.from_parts(provider=args.judge_provider, model=args.judge_model or "")
+    ctx = SignetContext(data_dir=data_dir, judge_config=explicit_judge)
+    if args.seed_demo and not ctx.store.get_upstream("demo-mail/default"):
+        ctx.store.upsert_upstream(
+            integration_id="demo-mail",
+            instance_id="default",
+            transport="builtin_demo",
+            config={},
+            description="Built-in safe fixture mail + calendar MCP integration for E2E verification.",
+        )
+    server = create_server(args.host, args.port, ctx)
+    print(f"Agent Signet listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Data directory: {data_dir}", flush=True)
+    print(f"Alignment judge: {ctx.judge.config.provider} ({ctx.judge.config.model or 'default'})", flush=True)
+    print(f"Integrations loaded: {len(ctx.registry.list_all())} (user dir: {ctx.registry.user_dir})", flush=True)
+    print(f"Admin token file: {data_dir / 'admin.token'}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        ctx.close()
+    return 0
+
+
+def _admin_http(hub_url: str, data_dir: Path, path: str, payload: dict | None = None) -> dict:
+    token = os.environ.get("SIGNET_ADMIN_TOKEN", "").strip()
+    if not token:
+        token = (data_dir / "admin.token").read_text("utf-8").strip()
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        hub_url.rstrip("/") + path,
+        data=data,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST" if payload is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=35) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _cmd_judge(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir).expanduser()
+    if args.judge_cmd == "show":
+        try:
+            res = _admin_http(args.hub_url, data_dir, "/admin/api/judge")
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                print(json.dumps({"judge": ctx.judge.config.to_public_dict(), "available_providers": detect_available_providers()}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
+    if args.judge_cmd == "set":
+        payload = {"provider": args.provider, "model": args.model or ""}
+        try:
+            res = _admin_http(args.hub_url, data_dir, "/admin/api/judge", payload)
+            print(json.dumps({"hot_swapped": True, **res}, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                cfg = ctx.set_judge_config(provider=args.provider, model=args.model or "")
+                print(json.dumps({"hot_swapped": False, "saved_to_db": True, "judge": cfg.to_public_dict()}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
+    if args.judge_cmd == "test":
+        res = _admin_http(args.hub_url, data_dir, "/admin/api/judge/test", {})
+        print(json.dumps(res, indent=2))
+        return 0
+    return 1
+
+
+def _cmd_integrations(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir).expanduser()
+    ctx = SignetContext(data_dir)
+    try:
+        if args.int_cmd == "list":
+            print(json.dumps({"integrations": ctx.registry.list_all(), "user_dir": str(ctx.registry.user_dir)}, indent=2))
+            return 0
+        if args.int_cmd == "add":
+            manifest = json.loads(Path(args.file).read_text("utf-8"))
+            saved = ctx.registry.save_user_manifest(manifest)
+            print(json.dumps({"saved": saved}, indent=2))
+            return 0
+    finally:
+        ctx.close()
+    return 1
+
+
+def _cmd_add_account(args: argparse.Namespace) -> int:
+    ctx = SignetContext(Path(args.data_dir).expanduser())
+    try:
+        acct = ctx.store.upsert_account(
+            account_id=args.id,
+            provider=args.provider,
+            label=args.label or args.id,
+            auth_type=args.auth_type,
+            secrets_dict=json.loads(args.secrets_json),
+        )
+        print(json.dumps(acct, indent=2))
+    finally:
+        ctx.close()
+    return 0
+
+
+def _cmd_add_upstream(args: argparse.Namespace) -> int:
+    ctx = SignetContext(Path(args.data_dir).expanduser())
+    try:
+        manifest = ctx.registry.get(args.integration)
+        default_t = (manifest or {}).get("default_transport") or {}
+        transport = args.transport or str(default_t.get("type") or "http")
+        cfg = json.loads(args.config_json) if args.config_json else ({} if not default_t.get("url") else {"url": default_t["url"]})
+        up = ctx.store.upsert_upstream(
+            integration_id=args.integration,
+            instance_id=args.instance,
+            transport=transport,
+            config=cfg,
+            account_id=args.account_id,
+            description=args.description or str((manifest or {}).get("description") or ""),
+        )
+        print(json.dumps(up, indent=2))
+    finally:
+        ctx.close()
+    return 0
+
+
+def _cmd_create_agent(args: argparse.Namespace) -> int:
+    ctx = SignetContext(Path(args.data_dir).expanduser())
+    try:
+        agent, token = ctx.store.create_agent(
+            agent_id=args.id,
+            name=args.name or args.id,
+            grants=json.loads(args.grants_json),
+            description=args.description or "",
+            escalation_mode=args.escalation_mode,
+            enforce_lease=not args.no_enforce_lease,
+        )
+        print(json.dumps({"agent": agent, "token": token}, indent=2))
+    finally:
+        ctx.close()
+    return 0
+
+
+def _cmd_guard(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir).expanduser()
+    cfg_path = data_dir / "guard.json"
+    if args.guard_cmd == "serve":
+        explicit_judge = None
+        if args.judge_provider:
+            explicit_judge = JudgeConfig.from_parts(provider=args.judge_provider, model=args.judge_model or "")
+        engine = LocalGuardEngine(config_path=cfg_path, judge_config=explicit_judge)
+        server = create_guard_server(args.host, args.port, engine)
+        print(f"Agent Signet Local Guard listening on http://{args.host}:{args.port}", flush=True)
+        print(f"Guard config: {cfg_path}", flush=True)
+        print(f"Local judge: {engine.judge.config.provider} ({engine.judge.config.model or 'default'})", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+            engine.judge.close()
+        return 0
+
+    guard_url = args.guard_url.rstrip("/")
+    if args.guard_cmd == "status":
+        with urllib.request.urlopen(guard_url + "/healthz", timeout=10) as resp:
+            print(resp.read().decode("utf-8"))
+        return 0
+
+    if args.guard_cmd == "judge-show":
+        try:
+            with urllib.request.urlopen(guard_url + "/v1/guard/judge", timeout=10) as resp:
+                print(json.dumps(json.loads(resp.read().decode("utf-8")), indent=2))
+        except Exception:
+            eng = LocalGuardEngine(config_path=cfg_path)
+            print(json.dumps({"judge": eng.judge.config.to_public_dict(), "available_providers": detect_available_providers()}, indent=2))
+        return 0
+
+    if args.guard_cmd == "judge-set":
+        payload = {"provider": args.provider, "model": args.model or ""}
+        try:
+            req = urllib.request.Request(
+                guard_url + "/v1/guard/judge",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                print(json.dumps({"hot_swapped": True, **json.loads(resp.read().decode("utf-8"))}, indent=2))
+        except Exception:
+            eng = LocalGuardEngine(config_path=cfg_path)
+            updated = eng.set_judge_config(provider=args.provider, model=args.model or "")
+            print(json.dumps({"hot_swapped": False, "saved_to_file": True, "judge": updated.to_public_dict()}, indent=2))
+        return 0
+
+    return 1
+
+
+def _cmd_connect(args: argparse.Namespace) -> int:
+    """Auto-discover and wire Agent Signet (Code Mode MCP + PreToolUse/plugin hooks) into installed harnesses."""
+    import shutil
+    import time
+
+    repo_root = Path(__file__).resolve().parents[2]
+    bridge_script = repo_root / "adapters" / ("mcp_stdio_bridge.py" if args.direct else "codemode_bridge.py")
+    hook_script = repo_root / "adapters" / "pretool_hook.py"
+    post_hook_script = repo_root / "adapters" / "posttool_hook.py"
+    hermes_plugin = repo_root / "adapters" / "hermes"
+    py_bin = sys.executable or "python3"
+    hub_url = args.hub_url.rstrip("/")
+    guard_url = (args.guard_url or "").rstrip("/")
+    tok_file = str(Path(args.token_file).expanduser())
+    home = Path.home()
+    wired: list[str] = []
+
+    def wire_antigravity(gdir: Path) -> None:
+        cfg_dir = gdir / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        mcp_path = cfg_dir / "mcp_config.json"
+        mcp_cfg = json.loads(mcp_path.read_text("utf-8")) if (mcp_path.is_file() and mcp_path.stat().st_size > 0) else {}
+        servers = dict(mcp_cfg.get("mcpServers") or {})
+        servers["agent-signet"] = {
+            "command": py_bin,
+            "args": [str(bridge_script)],
+            "disabled": False,
+            "env": {
+                "SIGNET_URL": hub_url,
+                "SIGNET_TOKEN_FILE": tok_file,
+                "SIGNET_ESCALATION_MODE": args.escalation_mode,
+            },
+        }
+        mcp_cfg["mcpServers"] = servers
+        mcp_path.write_text(json.dumps(mcp_cfg, indent=2) + "\n", encoding="utf-8")
+
+        hooks_path = cfg_dir / "hooks.json"
+        if hooks_path.is_file() and hooks_path.stat().st_size > 0:
+            shutil.copy2(hooks_path, hooks_path.with_name(f"hooks.json.bak.{int(time.time())}"))
+            hooks_cfg = json.loads(hooks_path.read_text("utf-8"))
+        else:
+            hooks_cfg = {}
+
+        matcher = (
+            "call_mcp_tool|mcp_.*|run_command|write_file|edit_file|read_file|write_to_file|replace_file_content|multi_replace_file_content|read_url.*|browser_.*|execute_url.*"
+            if guard_url
+            else "call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_riptide_hermes_browser_.*|mcp__riptide_hermes_browser__.*|computer_use|chrome_input|chrome_handoff"
+        )
+        guard_env = f"SIGNET_GUARD_URL={guard_url} " if guard_url else ""
+        hook_entry: dict[str, Any] = {
+            "PreToolUse": [
+                {
+                    "matcher": matcher,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": (
+                                f"SIGNET_URL={hub_url} {guard_env}"
+                                f"SIGNET_TOKEN_FILE={tok_file} SIGNET_SERVER=agent-signet "
+                                f"SIGNET_HARNESS=antigravity {py_bin} {hook_script}"
+                            ),
+                            "timeout": 45,
+                        }
+                    ],
+                }
+            ]
+        }
+        if guard_url:
+            hook_entry["PostToolUse"] = [
+                {
+                    "matcher": "call_mcp_tool|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"SIGNET_GUARD_URL={guard_url} {py_bin} {post_hook_script}",
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        hooks_cfg["agent-signet-guard"] = hook_entry
+        hooks_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
+        wired.append(f"antigravity:{gdir}")
+
+    targets = [args.harness] if args.harness != "auto" else ["antigravity", "codex", "claude"]
+    if "antigravity" in targets:
+        gdirs = [Path(d).expanduser() for d in (args.gemini_dir or [])]
+        if not gdirs:
+            default_gdir = home / ".gemini"
+            if default_gdir.is_dir():
+                gdirs.append(default_gdir)
+            extra_dirs = (os.environ.get("SIGNET_EXTRA_GEMINI_DIRS") or "").strip()
+            for raw in extra_dirs.split(os.pathsep):
+                if raw.strip():
+                    cand = Path(raw.strip()).expanduser()
+                    if cand.is_dir() and cand not in gdirs:
+                        gdirs.append(cand)
+            t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
+            if t3_agy_root.is_dir():
+                for child in sorted(t3_agy_root.iterdir()):
+                    if child.is_dir() and (child / "config").is_dir():
+                        gdirs.append(child)
+        for gd in gdirs:
+            wire_antigravity(gd)
+
+    if "codex" in targets and (home / ".codex").is_dir():
+        hooks_path = home / ".codex" / "hooks.json"
+        hooks_cfg = json.loads(hooks_path.read_text("utf-8")) if hooks_path.is_file() else {}
+        hooks_section = dict(hooks_cfg.get("hooks") or {})
+        hooks_section["PreToolUse"] = [
+            {
+                "matcher": "mcp__agent-signet__.*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": (
+                            f"SIGNET_URL={hub_url} SIGNET_TOKEN_FILE={tok_file} "
+                            f"SIGNET_SERVER=agent-signet SIGNET_HARNESS=codex {py_bin} {hook_script}"
+                        ),
+                        "onFailure": "block",
+                        "timeout": 45,
+                    }
+                ],
+            }
+        ]
+        hooks_cfg["hooks"] = hooks_section
+        hooks_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
+        wired.append(f"codex:{home / '.codex'}")
+
+    if "claude" in targets and (home / ".claude").is_dir():
+        settings_path = home / ".claude" / "settings.json"
+        scfg = json.loads(settings_path.read_text("utf-8")) if settings_path.is_file() else {}
+        h = dict(scfg.get("hooks") or {})
+        h["PreToolUse"] = [
+            {
+                "matcher": "mcp__agent-signet__.*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": (
+                            f"SIGNET_URL={hub_url} SIGNET_TOKEN_FILE={tok_file} "
+                            f"SIGNET_SERVER=agent-signet SIGNET_HARNESS=claude {py_bin} {hook_script}"
+                        ),
+                        "timeout": 45,
+                    }
+                ],
+            }
+        ]
+        scfg["hooks"] = h
+        settings_path.write_text(json.dumps(scfg, indent=2) + "\n", encoding="utf-8")
+        wired.append(f"claude:{home / '.claude'}")
+
+    if "hermes" in targets and (home / ".hermes").is_dir():
+        plug = home / ".hermes" / "plugins" / "agent-signet-guard"
+        plug.parent.mkdir(parents=True, exist_ok=True)
+        if plug.is_symlink():
+            plug.unlink()
+        if not plug.exists():
+            plug.symlink_to(hermes_plugin)
+        wired.append(f"hermes:{home / '.hermes'}")
+
+    print(json.dumps({"wired": wired, "mode": "direct" if args.direct else "codemode", "hub_url": hub_url}, indent=2))
+    return 0
+
+
+def _cmd_init_hook(args: argparse.Namespace) -> int:
+    hook_script = Path(__file__).resolve().parents[2] / "adapters" / "pretool_hook.py"
+    hub_url = args.hub_url.rstrip("/")
+    harness = args.harness
+
+    if harness == "claude":
+        snippet = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "mcp__.*",
+                        "hooks": [{"type": "command", "command": f"SIGNET_URL={hub_url} SIGNET_HARNESS=claude python3 {hook_script}", "timeout": 200}],
+                    }
+                ]
+            }
+        }
+        print("# Add to ~/.claude/settings.json (and set SIGNET_TOKEN in your env):")
+        print(json.dumps(snippet, indent=2))
+        return 0
+
+    if harness == "codex":
+        snippet = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "mcp__.*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"SIGNET_URL={hub_url} SIGNET_HARNESS=codex python3 {hook_script}",
+                                "onFailure": "block",
+                                "timeout": 200,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        print("# Add to ~/.codex/hooks.json (then trust once via /hooks, and set SIGNET_TOKEN):")
+        print(json.dumps(snippet, indent=2))
+        return 0
+
+    if harness == "antigravity":
+        snippet = {
+            "agent_signet_guard": {
+                "PreToolUse": [
+                    {
+                        "matcher": "call_mcp_tool|mcp_.*",
+                        "hooks": [{"type": "command", "command": f"SIGNET_URL={hub_url} SIGNET_HARNESS=antigravity python3 {hook_script}", "timeout": 200}],
+                    }
+                ]
+            }
+        }
+        print("# Add to ~/.gemini/config/hooks.json (and set SIGNET_TOKEN):")
+        print(json.dumps(snippet, indent=2))
+        return 0
+
+    if harness == "hermes":
+        plugin_dir = Path(__file__).resolve().parents[2] / "adapters" / "hermes"
+        print(f"# Copy or symlink {plugin_dir} into ~/.hermes/plugins/agent-signet-guard")
+        print(f"# Set SIGNET_URL={hub_url} and SIGNET_TOKEN=<token> in Hermes environment.")
+        return 0
+
+    if harness == "openclaw":
+        plugin_dir = Path(__file__).resolve().parents[2] / "adapters" / "openclaw"
+        print(f"# Register {plugin_dir} as an OpenClaw plugin with hooks.allowConversationAccess: true")
+        print(f"# Set SIGNET_URL={hub_url} and SIGNET_TOKEN=<token>.")
+        return 0
+
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="agent-signet", description="Agent Signet — Self-hosted Personal Agent Hub")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Run the Agent Signet HTTP/MCP daemon")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8787)
+    p_serve.add_argument("--judge-provider", default="", help="agy-cli | codex-cli | claude-cli | ollama | openai | anthropic | gemini | heuristic")
+    p_serve.add_argument("--judge-model", default="")
+    p_serve.add_argument("--seed-demo", action="store_true")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_judge = sub.add_parser("judge", help="Inspect, hot-swap, or live-test the Alignment Judge")
+    p_judge.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    j_sub = p_judge.add_subparsers(dest="judge_cmd", required=True)
+    j_sub.add_parser("show", help="Show active judge and available providers")
+    p_jset = j_sub.add_parser("set", help="Hot-swap judge harness/provider and model without restart")
+    p_jset.add_argument("--provider", required=True)
+    p_jset.add_argument("--model", default="")
+    j_sub.add_parser("test", help="Run a live evaluation smoke check against the active judge")
+    p_judge.set_defaults(func=_cmd_judge)
+
+    p_int = sub.add_parser("integrations", help="Manage the extensible Integration Ontology")
+    i_sub = p_int.add_subparsers(dest="int_cmd", required=True)
+    i_sub.add_parser("list", help="List built-in and user-defined integration manifests")
+    p_iadd = i_sub.add_parser("add", help="Install a custom JSON integration manifest into the local user dir")
+    p_iadd.add_argument("file", help="Path to integration manifest JSON file")
+    p_int.set_defaults(func=_cmd_integrations)
+
+    p_acct = sub.add_parser("add-account", help="Store encrypted credentials in the Signet vault")
+    p_acct.add_argument("--id", required=True)
+    p_acct.add_argument("--provider", required=True)
+    p_acct.add_argument("--label", default="")
+    p_acct.add_argument("--auth-type", required=True, choices=["oauth2", "bearer", "api_key", "env"])
+    p_acct.add_argument("--secrets-json", required=True)
+    p_acct.set_defaults(func=_cmd_add_account)
+
+    p_up = sub.add_parser("add-upstream", help="Register an integration instance (mcp:<integration>/<instance>)")
+    p_up.add_argument("--integration", required=True, help="Integration manifest ID (e.g. google-gmail, github, demo-mail)")
+    p_up.add_argument("--instance", default="default", help="Account/instance slug (e.g. personal, work)")
+    p_up.add_argument("--transport", default="", choices=["", "builtin_demo", "http", "stdio"])
+    p_up.add_argument("--config-json", default="")
+    p_up.add_argument("--account-id", default=None)
+    p_up.add_argument("--description", default="")
+    p_up.set_defaults(func=_cmd_add_upstream)
+
+    p_ag = sub.add_parser("create-agent", help="Create an agent with ontology grants and mint its token")
+    p_ag.add_argument("--id", required=True)
+    p_ag.add_argument("--name", default="")
+    p_ag.add_argument("--description", default="")
+    p_ag.add_argument("--grants-json", required=True)
+    p_ag.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
+    p_ag.add_argument("--no-enforce-lease", action="store_true")
+    p_ag.set_defaults(func=_cmd_create_agent)
+
+    p_guard = sub.add_parser("guard", help="Run or manage the Codex-style local guardian daemon")
+    p_guard.add_argument("--guard-url", default="http://127.0.0.1:8788")
+    g_sub = p_guard.add_subparsers(dest="guard_cmd", required=True)
+    p_gserve = g_sub.add_parser("serve", help="Run the local guardian HTTP daemon on 127.0.0.1:8788")
+    p_gserve.add_argument("--host", default="127.0.0.1")
+    p_gserve.add_argument("--port", type=int, default=8788)
+    p_gserve.add_argument("--judge-provider", default="")
+    p_gserve.add_argument("--judge-model", default="")
+    g_sub.add_parser("status", help="Check running local guard daemon health")
+    g_sub.add_parser("judge-show", help="Show active local guard judge and available providers")
+    p_gjset = g_sub.add_parser("judge-set", help="Hot-swap local guard judge provider/model")
+    p_gjset.add_argument("--provider", required=True)
+    p_gjset.add_argument("--model", default="")
+    p_guard.set_defaults(func=_cmd_guard)
+
+    p_conn = sub.add_parser("connect", help="Auto-discover and wire Agent Signet MCP + hooks into local harnesses")
+    p_conn.add_argument("--harness", default="auto", choices=["auto", "antigravity", "codex", "claude", "hermes"])
+    p_conn.add_argument("--token-file", required=True, help="Path to 0600 agent bearer token file")
+    p_conn.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_conn.add_argument("--guard-url", default="", help="Optional Local Guard URL (e.g. http://127.0.0.1:8788)")
+    p_conn.add_argument("--gemini-dir", action="append", default=[], help="Extra Antigravity --gemini-dir path(s) to wire")
+    p_conn.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
+    p_conn.add_argument("--direct", action="store_true", help="Wire Direct MCP instead of Code Mode (default: Code Mode)")
+    p_conn.set_defaults(func=_cmd_connect)
+
+    p_hook = sub.add_parser("init-hook", help="Print harness hook configuration snippet")
+    p_hook.add_argument("harness", choices=["claude", "codex", "antigravity", "hermes", "openclaw"])
+    p_hook.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_hook.set_defaults(func=_cmd_init_hook)
+
+    parsed = parser.parse_args(argv)
+    return int(parsed.func(parsed))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

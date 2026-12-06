@@ -1,0 +1,23 @@
+{
+  "id": "google-gmail",
+  "display_name": "Google Gmail",
+  "protocol": "mcp",
+  "category": "communication",
+  "description": "Google Workspace / Gmail remote MCP integration.",
+  "auth": {
+    "type": "oauth2",
+    "provider": "google",
+    "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+    "token_url": "https://oauth2.googleapis.com/token",
+    "default_scopes": [
+      "https://www.googleapis.com/auth/gmail.readonly",
+      "https://www.googleapis.com/auth/gmail.compose",
+      "https://www.googleapis.com/auth/gmail.send"
+    ]
+  },
+  "default_transport": {
+    "type": "http",
+    "url": "https://gmailmcp.googleapis.com/mcp/v1"
+  },
+  "plain_english_guidance": "Allow reading/searching Gmail freely; only allow drafting, sending, or modifying messages when clearly aligned with the user's conversation."
+}

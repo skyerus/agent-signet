@@ -1,0 +1,20 @@
+{
+  "id": "freeagent",
+  "display_name": "FreeAgent Accounting",
+  "protocol": "mcp",
+  "category": "finance",
+  "description": "FreeAgent API v2 accounting integration (invoices, bills, expenses, bank transactions, P&L, balance sheet).",
+  "auth": {
+    "type": "oauth2",
+    "provider": "freeagent",
+    "auth_url": "https://api.freeagent.com/v2/approve_app",
+    "token_url": "https://api.freeagent.com/v2/token_endpoint",
+    "token_auth_style": "basic"
+  },
+  "default_transport": {
+    "type": "stdio",
+    "command": "python3",
+    "args": ["-m", "agent_signet.servers.freeagent_mcp"]
+  },
+  "plain_english_guidance": "Allow reading company accounts, invoices, bills, expenses, and reports freely; only allow creating, updating, or deleting financial records when explicitly requested by the user."
+}

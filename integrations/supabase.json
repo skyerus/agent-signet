@@ -1,0 +1,7 @@
+{
+  "id": "supabase",
+  "display_name": "Supabase",
+  "category": "databases",
+  "description": "Supabase Postgres databases, migrations, edge functions, and branches.",
+  "policy": "Allow read-only schema/table/log inspection. Require clear user intent for SQL writes, migrations, or branch operations; escalate destructive DDL or deletes unless explicitly confirmed."
+}

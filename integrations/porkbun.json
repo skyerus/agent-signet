@@ -1,0 +1,7 @@
+{
+  "id": "porkbun",
+  "display_name": "Porkbun DNS & Domains",
+  "category": "domains",
+  "description": "Porkbun domain management and DNS records.",
+  "policy": "Allow read-only domain and DNS record listing. Require explicit user confirmation with exact domain/record details before creating, editing, or deleting DNS records."
+}

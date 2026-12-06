@@ -1,0 +1,7 @@
+{
+  "id": "google-search-console",
+  "display_name": "Google Search Console",
+  "category": "analytics",
+  "description": "Google Search Console sites, search analytics, sitemaps, and URL inspection.",
+  "policy": "Allow read-only Search Console queries, sitemap inspection, and URL diagnostics."
+}

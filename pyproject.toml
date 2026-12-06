@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-signet"
+version = "0.2.0"
+description = "Self-hosted Personal Agent Hub & Local Guardian: secretless Code Mode MCP gateway, encrypted Vault, stateful alignment-checked auto-approval, and unified multimodal browser judging."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Agent Signet Contributors" }
+]
+keywords = ["mcp", "ai-agents", "security", "oauth", "vault", "alignment", "browser-use", "guardrails"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Libraries",
+]
+dependencies = []
+
+[project.optional-dependencies]
+vision = ["pillow>=10.0"]
+
+[project.urls]
+Homepage = "https://github.com/skyerus/agent-signet"
+Repository = "https://github.com/skyerus/agent-signet"
+Issues = "https://github.com/skyerus/agent-signet/issues"
+
+[project.scripts]
+agent-signet = "agent_signet.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
