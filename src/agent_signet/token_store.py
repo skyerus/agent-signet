@@ -29,7 +29,120 @@ from typing import Mapping
 DEFAULT_SERVICE = "agent-signet"
 DEFAULT_ACCOUNT = "default"
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
-_URI_PREFIXES = ("keychain:", "dpapi:", "keyring:")
+_SAFE_CRED_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_URI_PREFIXES = ("keychain:", "dpapi:", "keyring:", "systemd:")
+
+
+def _systemd_credstore_dir() -> Path:
+    return Path(os.environ.get("SIGNET_SYSTEMD_CREDSTORE_DIR", "/etc/credstore.encrypted"))
+
+
+def _normalize_systemd_cred_name(account: str) -> str:
+    acct = _validate_ident(account, "account")
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", acct)
+    if not _SAFE_CRED_NAME_RE.fullmatch(safe):
+        raise TokenStoreError(f"Invalid systemd credential name: {account!r}")
+    return safe
+
+
+def _read_systemd_credential_dir(name: str, env: Mapping[str, str]) -> str | None:
+    cred_dir_raw = (env.get("CREDENTIALS_DIRECTORY") or "").strip()
+    if not cred_dir_raw:
+        return None
+    cred_dir = Path(cred_dir_raw)
+    if not cred_dir.is_dir():
+        return None
+    try:
+        base = _normalize_systemd_cred_name(name)
+    except TokenStoreError:
+        return None
+    candidates = [base] if base.startswith("signet-") else [base, f"signet-{base}"]
+    for cand in candidates:
+        p = cred_dir / cand
+        if p.is_file():
+            try:
+                val = p.read_text("utf-8").strip()
+                if val:
+                    return val
+            except Exception:
+                continue
+    return None
+
+
+def _systemd_creds_store(account: str, token: str, service: str) -> None:
+    cred_name = _normalize_systemd_cred_name(account)
+    cred_bin = shutil.which("systemd-creds")
+    if not cred_bin:
+        raise TokenStoreError("systemd-creds binary not found on PATH")
+    if not Path("/var/lib/systemd/credential.secret").exists():
+        subprocess.run([cred_bin, "setup"], text=True, capture_output=True, timeout=15)
+    store_dir = _systemd_credstore_dir()
+    store_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(store_dir, 0o700)
+    except Exception:
+        pass
+    out_path = store_dir / f"{cred_name}.cred"
+    proc = subprocess.run(
+        [cred_bin, "encrypt", "--with-key=host", f"--name={cred_name}", "-", str(out_path)],
+        input=token,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise TokenStoreError(f"systemd-creds encrypt failed (exit {proc.returncode}): {err}")
+    try:
+        os.chmod(out_path, 0o400)
+    except Exception:
+        pass
+
+
+def _systemd_creds_load(account: str, service: str, env: Mapping[str, str] | None = None) -> str | None:
+    src = env if env is not None else os.environ
+    in_mem = _read_systemd_credential_dir(account, src)
+    if in_mem:
+        return in_mem
+    cred_bin = shutil.which("systemd-creds")
+    if not cred_bin:
+        return None
+    try:
+        base = _normalize_systemd_cred_name(account)
+    except TokenStoreError:
+        return None
+    store_dir = _systemd_credstore_dir()
+    candidates = [base] if base.startswith("signet-") else [base, f"signet-{base}"]
+    for cand in candidates:
+        cred_path = store_dir / f"{cand}.cred"
+        if not cred_path.is_file():
+            continue
+        proc = subprocess.run(
+            [cred_bin, "decrypt", f"--name={cand}", str(cred_path), "-"],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            if val:
+                return val
+    return None
+
+
+def _systemd_creds_delete(account: str, service: str) -> bool:
+    try:
+        base = _normalize_systemd_cred_name(account)
+    except TokenStoreError:
+        return False
+    store_dir = _systemd_credstore_dir()
+    removed = False
+    for cand in ([base] if base.startswith("signet-") else [base, f"signet-{base}"]):
+        p = store_dir / f"{cand}.cred"
+        if p.is_file():
+            p.unlink()
+            removed = True
+    return removed
 
 
 class TokenStoreError(RuntimeError):
@@ -53,6 +166,8 @@ def detect_backend(platform: str | None = None) -> str:
     if plat.startswith("linux"):
         if shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
             return "linux-secret-tool"
+        if os.environ.get("CREDENTIALS_DIRECTORY") or shutil.which("systemd-creds"):
+            return "linux-systemd-creds"
         return "none"
     return "none"
 
@@ -255,9 +370,12 @@ def store_token(account: str, token: str, service: str = DEFAULT_SERVICE) -> str
     if backend == "linux-secret-tool":
         _linux_store(account, clean_tok, service)
         return backend
+    if backend == "linux-systemd-creds":
+        _systemd_creds_store(account, clean_tok, service)
+        return backend
     raise TokenStoreError(
         f"No OS credential store backend available on {sys.platform}. "
-        "Use a mode-0600 SIGNET_TOKEN_FILE on headless servers or install libsecret (`secret-tool`)."
+        "Use systemd-creds, libsecret (`secret-tool`), or a mode-0600 SIGNET_TOKEN_FILE."
     )
 
 
@@ -271,6 +389,8 @@ def load_token(account: str = DEFAULT_ACCOUNT, service: str = DEFAULT_SERVICE) -
             return _windows_load(account, service)
         if backend == "linux-secret-tool":
             return _linux_load(account, service)
+        if backend == "linux-systemd-creds":
+            return _systemd_creds_load(account, service)
     except Exception:
         return None
     return None
@@ -285,6 +405,8 @@ def delete_token(account: str = DEFAULT_ACCOUNT, service: str = DEFAULT_SERVICE)
         return _windows_delete(account, service)
     if backend == "linux-secret-tool":
         return _linux_delete(account, service)
+    if backend == "linux-systemd-creds":
+        return _systemd_creds_delete(account, service)
     return False
 
 
@@ -312,8 +434,16 @@ def resolve_agent_token(
     if direct:
         return direct
 
-    kc_account = (src.get("SIGNET_TOKEN_KEYCHAIN") or src.get("SIGNET_KEYCHAIN_ACCOUNT") or "").strip()
+    kc_account = (
+        src.get("SIGNET_TOKEN_CREDENTIAL")
+        or src.get("SIGNET_TOKEN_KEYCHAIN")
+        or src.get("SIGNET_KEYCHAIN_ACCOUNT")
+        or ""
+    ).strip()
     if kc_account:
+        in_mem = _read_systemd_credential_dir(kc_account, src)
+        if in_mem:
+            return in_mem
         tok = load_token(kc_account, service=service)
         if tok:
             return tok
@@ -322,6 +452,9 @@ def resolve_agent_token(
     if tok_file:
         uri_acct = parse_keychain_uri(tok_file)
         if uri_acct is not None:
+            in_mem = _read_systemd_credential_dir(uri_acct, src)
+            if in_mem:
+                return in_mem
             tok = load_token(uri_acct, service=service)
             if tok:
                 return tok

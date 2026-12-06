@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import urllib.request
 from collections import deque
@@ -43,18 +44,25 @@ def _extract_text(content: Any) -> str:
     return str(content or "").strip()
 
 
+def _profile_slug_from_home(home_dir: Path) -> str:
+    if home_dir.parent.name == "profiles" and home_dir.name:
+        return home_dir.name
+    return "main"
+
+
 def _resolve_token() -> str:
+    token_store_mod = None
     try:
         src_dir = str(Path(__file__).resolve().parents[2] / "src")
         if src_dir not in sys.path:
             sys.path.insert(0, src_dir)
-        from agent_signet.token_store import resolve_agent_token
+        from agent_signet import token_store as token_store_mod  # type: ignore[no-redef]
 
-        tok = resolve_agent_token()
+        tok = token_store_mod.resolve_agent_token()
         if tok:
             return tok
     except Exception:
-        pass
+        token_store_mod = None
 
     token = _env("SIGNET_TOKEN", "AGENT_HUB_TOKEN")
     if token:
@@ -65,26 +73,39 @@ def _resolve_token() -> str:
         return Path(tok_file).expanduser().read_text("utf-8").strip()
 
     # Check active Hermes profile home via Hermes's own resolver first (handles multi-profile gateway)
-    candidates: list[Path] = []
+    home_candidates: list[Path] = []
     try:
         from hermes_cli.config import get_hermes_home  # type: ignore[import-not-found]
 
-        h = Path(get_hermes_home())
-        candidates.append(h / "signet.token")
+        home_candidates.append(Path(get_hermes_home()))
     except Exception:
         pass
 
     env_home = os.environ.get("HERMES_HOME", "").strip()
     if env_home:
-        candidates.append(Path(env_home) / "signet.token")
+        home_candidates.append(Path(env_home))
 
     # Fallback: plugin installed inside <profile>/plugins/agent-signet-guard
     try:
-        candidates.append(Path(__file__).parent.parent.parent / "signet.token")
+        home_candidates.append(Path(__file__).parent.parent.parent)
     except Exception:
         pass
 
-    for path in candidates:
+    # Prefer systemd encrypted credentials ($CREDENTIALS_DIRECTORY/signet-<slug> or systemd-creds)
+    if token_store_mod is not None:
+        seen_slugs: set[str] = set()
+        for home_dir in home_candidates:
+            slug = _profile_slug_from_home(home_dir)
+            if slug in seen_slugs:
+                continue
+            seen_slugs.add(slug)
+            cred_env = {**os.environ, "SIGNET_TOKEN_CREDENTIAL": f"signet-{slug}"}
+            tok = token_store_mod.resolve_agent_token(cred_env)
+            if tok:
+                return tok
+
+    for home_dir in home_candidates:
+        path = home_dir / "signet.token"
         if path.is_file():
             val = path.read_text("utf-8").strip()
             if val:

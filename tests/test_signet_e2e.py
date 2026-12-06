@@ -1632,6 +1632,49 @@ for line in sys.stdin:
         s_new, _ = http_json(f"{self.base_url}/v1/toc", None, token=new_tok)
         self.assertEqual(s_new, 200)
 
+    def test_23_systemd_credentials_directory_and_hermes_profile_creds(self) -> None:
+        import importlib.util
+        from agent_signet import token_store
+
+        with tempfile.TemporaryDirectory(prefix="signet-systemd-creds-") as td:
+            cred_dir = Path(td) / "creds"
+            cred_dir.mkdir()
+            (cred_dir / "signet-main").write_text("signet_main_inmem_tok\n", encoding="utf-8")
+            (cred_dir / "signet-rack").write_text("signet_rack_inmem_tok\n", encoding="utf-8")
+
+            # 1. token_store resolves SIGNET_TOKEN_CREDENTIAL, SIGNET_TOKEN_KEYCHAIN, and systemd: URI from $CREDENTIALS_DIRECTORY
+            env_base = {"CREDENTIALS_DIRECTORY": str(cred_dir)}
+            self.assertEqual(token_store.resolve_agent_token({**env_base, "SIGNET_TOKEN_CREDENTIAL": "signet-main"}), "signet_main_inmem_tok")
+            self.assertEqual(token_store.resolve_agent_token({**env_base, "SIGNET_TOKEN_CREDENTIAL": "rack"}), "signet_rack_inmem_tok")
+            self.assertEqual(token_store.resolve_agent_token({**env_base, "SIGNET_TOKEN_FILE": "systemd:signet-rack"}), "signet_rack_inmem_tok")
+
+            # 2. Hermes plugin resolves profile-scoped credentials from $CREDENTIALS_DIRECTORY without any signet.token file on disk
+            hermes_init = Path(__file__).resolve().parents[1] / "adapters" / "hermes" / "__init__.py"
+            spec = importlib.util.spec_from_file_location("hermes_guard_creds_test", hermes_init)
+            assert spec is not None and spec.loader is not None
+            hmod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(hmod)
+
+            rack_home = Path(td) / ".hermes" / "profiles" / "rack"
+            rack_home.mkdir(parents=True)
+            main_home = Path(td) / ".hermes"
+
+            saved = {k: os.environ.get(k) for k in ("CREDENTIALS_DIRECTORY", "HERMES_HOME", "SIGNET_TOKEN", "SIGNET_TOKEN_FILE", "SIGNET_TOKEN_KEYCHAIN", "SIGNET_TOKEN_CREDENTIAL")}
+            try:
+                for k in ("SIGNET_TOKEN", "SIGNET_TOKEN_FILE", "SIGNET_TOKEN_KEYCHAIN", "SIGNET_TOKEN_CREDENTIAL"):
+                    os.environ.pop(k, None)
+                os.environ["CREDENTIALS_DIRECTORY"] = str(cred_dir)
+                os.environ["HERMES_HOME"] = str(rack_home)
+                self.assertEqual(hmod._resolve_token(), "signet_rack_inmem_tok")
+                os.environ["HERMES_HOME"] = str(main_home)
+                self.assertEqual(hmod._resolve_token(), "signet_main_inmem_tok")
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
