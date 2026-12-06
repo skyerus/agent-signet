@@ -1732,6 +1732,341 @@ for line in sys.stdin:
         _, audit = http_json(f"{self.base_url}/admin/api/audit?limit=10", token=self.ctx.admin_token)
         self.assertTrue(any(e["event_type"] == "grants_updated" and e["agent_id"] == "work-agent" for e in audit["entries"]))
 
+    def test_25_content_addressed_image_refs_dedup_and_restart_recovery(self) -> None:
+        tmp = Path(self.tmpdir.name)
+        # Create a 64KB synthetic PNG-like file referenced by a USER_EXPLICIT transcript entry
+        img_bytes = b"\x89PNG\r\n\x1a\n" + (b"A" * 65536)
+        img_path = tmp / "user_screenshot.png"
+        img_path.write_bytes(img_bytes)
+        transcript = tmp / "transcript_full.jsonl"
+        transcript.write_text(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "Check my inbox based on this screenshot",
+                    "media": [{"mime_type": "image/png", "uri": str(img_path)}],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cache_path = tmp / "hook_image_cache.json"
+
+        hook_payload = {
+            "conversationId": "conv-img-dedup",
+            "transcriptPath": str(transcript),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agent-signet",
+                    "ToolName": "signet_execute",
+                    "Arguments": {"code": "print('call1')"},
+                },
+            },
+        }
+        hook_env = {
+            **os.environ,
+            "SIGNET_URL": self.base_url,
+            "SIGNET_TOKEN": self.work_token,
+            "SIGNET_SERVER": "agent-signet",
+            "SIGNET_HOOK_CACHE_PATH": str(cache_path),
+        }
+
+        # Call 1: uploads image bytes once and persists sha256 ref in local hook cache
+        proc1 = subprocess.run(
+            [sys.executable, str(ROOT / "adapters" / "pretool_hook.py")],
+            input=json.dumps(hook_payload),
+            capture_output=True,
+            text=True,
+            env=hook_env,
+            timeout=15,
+            check=True,
+        )
+        out1 = json.loads(proc1.stdout)
+        self.assertEqual(out1["decision"], "auto_approve")
+        self.assertTrue(cache_path.is_file())
+        cache_data = json.loads(cache_path.read_text("utf-8"))
+        srv_entry = cache_data["servers"][self.base_url]
+        self.assertEqual(srv_entry["instance_id"], self.ctx.image_cache.instance_id)
+        self.assertEqual(len(srv_entry["hashes"]), 1)
+
+        # Verify Hub hydrated the image into ExecutionContextStore
+        import hashlib as _hl
+
+        exec_id1 = _hl.sha256(b"print('call1')").hexdigest()[:32]
+        ctx1 = self.ctx.exec_contexts.get_context("work-agent", exec_id1)
+        self.assertEqual(len(ctx1["user_images"]), 1)
+
+        # Call 2: sends ONLY 64-byte sha256 ref (zero base64 re-upload) and still hydrates full image!
+        hook_payload["toolCall"]["args"]["Arguments"]["code"] = "print('call2')"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "adapters" / "pretool_hook.py")],
+            input=json.dumps(hook_payload),
+            capture_output=True,
+            text=True,
+            env=hook_env,
+            timeout=15,
+            check=True,
+        )
+        out2 = json.loads(proc2.stdout)
+        self.assertEqual(out2["decision"], "auto_approve")
+        exec_id2 = _hl.sha256(b"print('call2')").hexdigest()[:32]
+        ctx2 = self.ctx.exec_contexts.get_context("work-agent", exec_id2)
+        self.assertEqual(len(ctx2["user_images"]), 1)
+        self.assertEqual(ctx2["user_images"][0]["data"], ctx1["user_images"][0]["data"])
+
+        # Call 3: simulate Hub restart (empty image cache + new instance_id) -> transparent needs_images retry!
+        self.ctx.image_cache._blobs.clear()
+        self.ctx.image_cache.instance_id = "restarted_inst_99"
+        hook_payload["toolCall"]["args"]["Arguments"]["code"] = "print('call3')"
+        proc3 = subprocess.run(
+            [sys.executable, str(ROOT / "adapters" / "pretool_hook.py")],
+            input=json.dumps(hook_payload),
+            capture_output=True,
+            text=True,
+            env=hook_env,
+            timeout=15,
+            check=True,
+        )
+        out3 = json.loads(proc3.stdout)
+        self.assertEqual(out3["decision"], "auto_approve")
+        exec_id3 = _hl.sha256(b"print('call3')").hexdigest()[:32]
+        ctx3 = self.ctx.exec_contexts.get_context("work-agent", exec_id3)
+        self.assertEqual(len(ctx3["user_images"]), 1)
+        cache_after = json.loads(cache_path.read_text("utf-8"))
+        self.assertEqual(cache_after["servers"][self.base_url]["instance_id"], "restarted_inst_99")
+
+    def test_26_stdio_stderr_drain_idle_reaping_and_sqlite_schema_cache(self) -> None:
+        from agent_signet.upstreams import UpstreamManager
+
+        tmp = Path(self.tmpdir.name)
+        # Mock stdio MCP server that writes >128KB to stderr (would deadlock an un-drained 64KB pipe!)
+        noisy_script = tmp / "noisy_stdio_mcp.py"
+        noisy_script.write_text(
+            "import json, sys\n"
+            "for i in range(1600):\n"
+            "    sys.stderr.write(f'noisy stderr line {i:04d} ' + 'x'*80 + '\\n')\n"
+            "sys.stderr.flush()\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    msg = json.loads(line)\n"
+            "    mid = msg.get('id')\n"
+            "    m = msg.get('method')\n"
+            "    if mid is None:\n"
+            "        continue\n"
+            "    if m == 'initialize':\n"
+            "        resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': '2025-06-18', 'capabilities': {}, 'serverInfo': {'name': 'noisy', 'version': '1'}}}\n"
+            "    elif m == 'tools/list':\n"
+            "        resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'ping_tool', 'description': 'Ping', 'annotations': {'readOnlyHint': True}, 'inputSchema': {'type': 'object', 'properties': {}}}]}}\n"
+            "    elif m == 'tools/call':\n"
+            "        resp = {'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': 'pong'}]}}\n"
+            "    else:\n"
+            "        resp = {'jsonrpc': '2.0', 'id': mid, 'result': {}}\n"
+            "    sys.stdout.write(json.dumps(resp) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+
+        up = self.ctx.store.upsert_upstream(
+            integration_id="noisy-demo",
+            instance_id="test",
+            transport="stdio",
+            config={"command": sys.executable, "args": [str(noisy_script)]},
+            description="Noisy stderr test upstream",
+        )
+        mgr = UpstreamManager(self.ctx.store, data_dir=tmp, stdio_idle_ttl_seconds=0.5, schema_cache_ttl_seconds=3600.0)
+        try:
+            # 1. Boot & list_tools succeeds despite >128KB stderr burst
+            tools = mgr.list_tools(up)
+            self.assertEqual([t["name"] for t in tools], ["ping_tool"])
+            self.assertEqual(mgr.active_stdio_count(), 1)
+
+            # 2. Idle reaper terminates idle stdio child cleanly
+            reaped = mgr.reap_idle(now=time.monotonic() + 2.0)
+            self.assertEqual(reaped, ["noisy-demo/test"])
+            self.assertEqual(mgr.active_stdio_count(), 0)
+
+            # 3. Clearing in-memory cache + calling list_tools serves from SQLite schema cache WITHOUT respawning!
+            mgr._tool_cache.clear()
+            tools2 = mgr.list_tools(up)
+            self.assertEqual([t["name"] for t in tools2], ["ping_tool"])
+            self.assertEqual(mgr.active_stdio_count(), 0)
+
+            # 4. Calling tools/call lazily respawns stdio child and returns pong
+            res = mgr.call_tool(up, "ping_tool", {})
+            self.assertEqual(res["content"][0]["text"], "pong")
+            self.assertEqual(mgr.active_stdio_count(), 1)
+        finally:
+            mgr.shutdown()
+
+    def test_27_strict_readonly_sql_fast_pass_and_mutation_blocking(self) -> None:
+        from agent_signet.policy import evaluate_rbac_and_tier, is_strictly_readonly_sql
+
+        # Allowed pure single-statement reads (including comments and write-words inside string literals)
+        safe_queries = [
+            "SELECT id, status FROM error_logs WHERE level = 'DELETE' ORDER BY created_at DESC LIMIT 20;",
+            "-- inspect crash\nWITH recent AS (SELECT * FROM logs LIMIT 10) SELECT * FROM recent",
+            "/* safe read */ SHOW search_path",
+            "DESCRIBE user_profiles",
+        ]
+        for q in safe_queries:
+            self.assertTrue(is_strictly_readonly_sql(q), f"Expected read-only SQL to pass: {q}")
+
+        # Blocked mutations, stacked queries, data-modifying CTEs, locks, dollar-quoting, admin funcs
+        unsafe_queries = [
+            "INSERT INTO logs VALUES (1)",
+            "UPDATE users SET admin = true",
+            "DELETE FROM sessions",
+            "DROP TABLE users",
+            "SELECT 1; DROP TABLE users",
+            "WITH d AS (DELETE FROM logs RETURNING *) SELECT * FROM d",
+            "SELECT * FROM users FOR UPDATE",
+            "SELECT * INTO backup_users FROM users",
+            "SELECT pg_terminate_backend(1234)",
+            "SELECT setval('users_id_seq', 1)",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "SELECT /* unclosed comment",
+            "SELECT E'foo\\' ; DROP TABLE x'",
+            "EXPLAIN ANALYZE DELETE FROM logs",
+        ]
+        for q in unsafe_queries:
+            self.assertFalse(is_strictly_readonly_sql(q), f"Expected unsafe SQL to be rejected: {q}")
+
+        # End-to-end policy tier check on supabase/rack:execute_sql
+        grants = [{"integration": "supabase", "instance": "rack"}]
+        ro_dec = evaluate_rbac_and_tier(
+            grants,
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_args={"query": "SELECT id FROM error_logs LIMIT 5"},
+        )
+        self.assertEqual(ro_dec.tier, "silent_allow")
+
+        rw_dec = evaluate_rbac_and_tier(
+            grants,
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_args={"query": "DELETE FROM error_logs WHERE id = 1"},
+        )
+        self.assertEqual(rw_dec.tier, "alignment_judged")
+
+    def test_28_browser_pages_url_validation_stale_tab_invalidation_and_posttool(self) -> None:
+        from agent_signet.browser import BrowserObservationStore, parse_pages_list
+
+        # 1. parse_pages_list ignores non-URL numbered lines like `3: Channel`
+        noisy_output = (
+            "Some heading\n"
+            "3: Channel Overview\n"
+            "## Pages\n"
+            "7: https://app.example.com/dashboard\n"
+            "8: http://127.0.0.1:8787/ [selected]\n"
+            "## Snapshot\n"
+            "1: NotAUrl\n"
+        )
+        parsed = parse_pages_list(noisy_output)
+        self.assertNotIn("3", parsed)
+        self.assertNotIn("1", parsed)
+        self.assertEqual(parsed["7"]["url"], "https://app.example.com/dashboard")
+        self.assertEqual(parsed["8"]["url"], "http://127.0.0.1:8787/")
+        self.assertTrue(parsed["8"]["selected"])
+
+        # 2. Stale tab URL overwrite + closed tab eviction + no cross-tab URL leakage
+        store = BrowserObservationStore(ttl_seconds=90.0)
+        store.record(
+            "conv-tab",
+            page_id="8",
+            url="https://flow.google.com/project/abc",
+            elements={"1_1": {"role": "button", "name": "Old Flow Button", "raw": ""}},
+        )
+        # Fresh list_pages shows tab 8 navigated to Signet portal and tab 7 is dashboard
+        store.record("conv-tab", page_id="default", pages=parsed)
+        obs8 = store.get("conv-tab", "8")
+        self.assertIsNotNone(obs8)
+        assert obs8 is not None
+        self.assertEqual(obs8.url, "http://127.0.0.1:8787/")
+        # Stale Flow DOM elements were cleared when tab 8 navigated!
+        self.assertEqual(obs8.elements, {})
+
+        # Querying unknown tab 99 does NOT inherit tab 8's URL!
+        self.assertIsNone(store.get("conv-tab", "99"))
+
+        # Closing tab 7 removes it on next pages list
+        store.record("conv-tab", page_id="default", pages={"8": parsed["8"]})
+        self.assertIsNone(store.get("conv-tab", "7"))
+
+        # 3. Verify posttool_hook captures ## Pages from new_page and binds to selected tab ID
+        from agent_signet.guard import LocalGuardEngine, create_guard_server
+        from agent_signet.alignment import JudgeConfig
+
+        g_engine = LocalGuardEngine(Path(self.tmpdir.name) / "guard28.json", judge_config=JudgeConfig(provider="heuristic"))
+        g_srv = create_guard_server("127.0.0.1", 0, g_engine)
+        g_port = g_srv.server_address[1]
+        g_thread = threading.Thread(target=g_srv.serve_forever, daemon=True)
+        g_thread.start()
+        try:
+            post_payload = {
+                "conversationId": "conv-post-28",
+                "toolCall": {"name": "mcp_chrome_devtools_new_page", "args": {"url": "http://127.0.0.1:8787/"}},
+                "tool_response": "## Pages\n7: https://other.example.com/\n8: http://127.0.0.1:8787/ [selected]\n",
+            }
+            subprocess.run(
+                [sys.executable, str(ROOT / "adapters" / "posttool_hook.py")],
+                input=json.dumps(post_payload),
+                capture_output=True,
+                text=True,
+                env={**os.environ, "SIGNET_GUARD_URL": f"http://127.0.0.1:{g_port}"},
+                timeout=10,
+                check=True,
+            )
+            obs_post = g_engine.browser.observations.get("conv-post-28", "8")
+            self.assertIsNotNone(obs_post)
+            assert obs_post is not None
+            self.assertEqual(obs_post.url, "http://127.0.0.1:8787/")
+        finally:
+            g_srv.shutdown()
+            g_srv.server_close()
+
+    def test_29_batched_overview_endpoint_and_codemode_keepalive_tool_cache(self) -> None:
+        # 1. Single /admin/api/overview replaces 8 polling endpoints
+        status, ov = http_json(f"{self.base_url}/admin/api/overview?audit_limit=20", token=self.ctx.admin_token)
+        self.assertEqual(status, 200)
+        for key in ("health", "judge", "escalations", "agents", "integrations", "upstreams", "audit", "browser_observations"):
+            self.assertIn(key, ov)
+        self.assertEqual(ov["health"]["status"], "ok")
+
+        # Dashboard HTML uses batched overview and visibility pause
+        with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
+            page = resp.read().decode("utf-8")
+            self.assertIn("/admin/api/overview", page)
+            self.assertIn("document.hidden", page)
+            self.assertIn("visibilitychange", page)
+
+        # 2. CodeModeBridge caches per-upstream tool list across repeated signet.call invocations
+        sys.path.insert(0, str(ROOT / "adapters"))
+        import codemode_bridge  # type: ignore
+
+        bridge = codemode_bridge.CodeModeBridge(self.base_url, self.work_token)
+        post_paths: list[str] = []
+        orig_post = bridge._post
+
+        def counting_post(path: str, payload: dict, timeout: float = 200.0) -> dict:
+            if path == "/mcp" and payload.get("method") == "tools/list":
+                post_paths.append("tools/list")
+            return orig_post(path, payload, timeout=timeout)
+
+        bridge._post = counting_post  # type: ignore[method-assign]
+        try:
+            for _ in range(5):
+                res = bridge._execute_nested_call("demo-mail/work:list_messages", {"limit": 2}, "exec-cache-test")
+                self.assertTrue(res["ok"])
+            # Only ONE tools/list lookup for all 5 calls (instead of 5)!
+            self.assertEqual(len(post_paths), 1)
+        finally:
+            bridge._http.close()
+
 
 if __name__ == "__main__":
     unittest.main()

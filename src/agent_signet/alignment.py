@@ -107,8 +107,26 @@ SUPPORTED_PROVIDERS: list[dict[str, Any]] = [
 ]
 
 
-def detect_available_providers() -> list[dict[str, Any]]:
-    """Report each supported judge provider and whether its CLI/env is available on this host."""
+_PROVIDER_DETECT_LOCK = threading.Lock()
+_PROVIDER_DETECT_CACHE: tuple[float, tuple[str, ...], list[dict[str, Any]]] | None = None
+
+
+def detect_available_providers(*, force: bool = False) -> list[dict[str, Any]]:
+    """Report each supported judge provider and whether its CLI/env is available on this host (cached 30s)."""
+    global _PROVIDER_DETECT_CACHE
+    env_sig = (
+        os.environ.get("PATH", ""),
+        "1" if os.environ.get("OPENAI_API_KEY") else "",
+        "1" if os.environ.get("ANTHROPIC_API_KEY") else "",
+        "1" if os.environ.get("GEMINI_API_KEY") else "",
+        "1" if os.environ.get("SIGNET_JUDGE_API_KEY") else "",
+    )
+    now = time.monotonic()
+    if not force:
+        with _PROVIDER_DETECT_LOCK:
+            cached = _PROVIDER_DETECT_CACHE
+            if cached is not None and cached[0] > now and cached[1] == env_sig:
+                return [dict(item) for item in cached[2]]
     out = []
     for p in SUPPORTED_PROVIDERS:
         pid = p["id"]
@@ -130,6 +148,8 @@ def detect_available_providers() -> list[dict[str, Any]]:
         elif pid == "heuristic":
             available = True
         out.append({**p, "available": available})
+    with _PROVIDER_DETECT_LOCK:
+        _PROVIDER_DETECT_CACHE = (now + 30.0, env_sig, [dict(item) for item in out])
     return out
 
 

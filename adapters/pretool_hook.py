@@ -21,6 +21,7 @@ Security properties:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,207 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+
+READONLY_CHROME_ACTIONS = frozenset(
+    {
+        "list_pages",
+        "select_page",
+        "take_snapshot",
+        "take_screenshot",
+        "wait_for",
+        "hover",
+        "scroll",
+        "list_console_messages",
+        "get_console_message",
+        "list_network_requests",
+        "resize_page",
+        "emulate",
+        "lighthouse_audit",
+        "performance_start_trace",
+        "performance_stop_trace",
+        "performance_analyze_insight",
+        "screencast_start",
+        "screencast_stop",
+        "set_logpoints",
+        "take_heapsnapshot",
+        "get_css_styles",
+    }
+)
+
+
+def _is_readonly_chrome_tool(tool_name: str) -> bool:
+    low = (tool_name or "").strip().lower()
+    for prefix in (
+        "mcp_chrome_devtools_",
+        "mcp__chrome_devtools__",
+        "mcp_chrome-devtools_",
+        "mcp__chrome-devtools__",
+    ):
+        if low.startswith(prefix):
+            return low[len(prefix) :] in READONLY_CHROME_ACTIONS
+    return False
+
+
+def _is_codemode_search_tool(tool_name: str) -> bool:
+    base = (tool_name or "").strip().split("__")[-1].split(":")[-1]
+    return base == "signet_search" or tool_name.endswith("_signet_search")
+
+
+def _hook_cache_path() -> Path:
+    custom = (os.environ.get("SIGNET_HOOK_CACHE_PATH") or "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return Path.home() / ".agent-signet" / "cache" / "image_refs.json"
+
+
+def _load_hook_cache() -> dict[str, Any]:
+    path = _hook_cache_path()
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text("utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"files": {}, "servers": {}}
+
+
+def _save_hook_cache(cache: dict[str, Any]) -> None:
+    path = _hook_cache_path()
+    try:
+        # Keep cache compact (at most 128 file stat entries and 16 server entries)
+        files = cache.get("files") if isinstance(cache.get("files"), dict) else {}
+        if len(files) > 128:
+            keys = list(files.keys())[-128:]
+            cache["files"] = {k: files[k] for k in keys}
+        servers = cache.get("servers") if isinstance(cache.get("servers"), dict) else {}
+        for url_key, info in list(servers.items()):
+            if isinstance(info, dict) and isinstance(info.get("hashes"), list) and len(info["hashes"]) > 128:
+                info["hashes"] = info["hashes"][-128:]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(cache, ensure_ascii=True).encode("utf-8"))
+        finally:
+            os.close(fd)
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+def _hash_media_item(item: dict[str, Any], cache: dict[str, Any], max_bytes: int = 4 * 1024 * 1024) -> tuple[str, str, bytes | None, str | None] | None:
+    """Return (sha256, mime_type, raw_bytes_if_loaded, inline_b64_if_inline) without redundant disk reads."""
+    mime = str(item.get("mime_type") or item.get("mimeType") or "").strip().lower()
+    if not mime.startswith("image/"):
+        return None
+    if isinstance(item.get("data"), str) and item["data"].strip():
+        b64 = item["data"].strip()
+        try:
+            raw = base64.b64decode(b64, validate=False)
+        except Exception:
+            raw = b64.encode("ascii", errors="ignore")
+        return hashlib.sha256(raw).hexdigest(), mime, None, b64
+    uri = str(item.get("uri") or item.get("path") or "").strip()
+    if uri.startswith("file://"):
+        uri = uri[7:]
+    if not uri:
+        return None
+    p = Path(uri).expanduser()
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    if not p.is_file() or st.st_size <= 0 or st.st_size > max_bytes:
+        return None
+    fcache = cache.setdefault("files", {})
+    key = str(p)
+    entry = fcache.get(key)
+    if (
+        isinstance(entry, dict)
+        and entry.get("mtime_ns") == st.st_mtime_ns
+        and entry.get("size") == st.st_size
+        and isinstance(entry.get("sha256"), str)
+    ):
+        return entry["sha256"], mime, None, None
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None
+    if not raw or len(raw) > max_bytes:
+        return None
+    digest = hashlib.sha256(raw).hexdigest()
+    fcache[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "sha256": digest}
+    return digest, mime, raw, None
+
+
+def _prepare_image_payload(
+    media_items: list[dict[str, Any]],
+    target_url: str,
+    cache: dict[str, Any],
+    *,
+    force_hashes: set[str] | None = None,
+) -> tuple[list[dict[str, str]], list[str], bool]:
+    """
+    Split user media into `(inline_user_images, user_image_refs, cache_dirty)`.
+    Images already known to be cached on `target_url` are sent only as 64-byte SHA-256 refs.
+    """
+    if not media_items:
+        return [], [], False
+    srv_info = (cache.get("servers") or {}).get(target_url)
+    known = set(srv_info.get("hashes") or []) if isinstance(srv_info, dict) else set()
+    if force_hashes:
+        known -= force_hashes
+
+    inline: list[dict[str, str]] = []
+    refs: list[str] = []
+    dirty = False
+
+    for item in media_items:
+        info = _hash_media_item(item, cache)
+        if not info:
+            continue
+        digest, mime, raw, b64 = info
+        if raw is not None:
+            dirty = True
+        if digest in known:
+            refs.append(digest)
+            continue
+        if b64 is None:
+            if raw is None:
+                loaded = _load_media_item(item)
+                if not loaded:
+                    continue
+                b64 = loaded["data"]
+            else:
+                b64 = base64.b64encode(raw).decode("ascii")
+        inline.append({"mime_type": mime, "data": b64})
+        refs.append(digest)
+    return inline, refs, dirty
+
+
+def _record_server_cached_images(target_url: str, verdict: dict[str, Any], cache: dict[str, Any]) -> bool:
+    srv_id = str(verdict.get("server_instance_id") or "").strip()
+    cached = verdict.get("cached_image_hashes")
+    if not srv_id or not isinstance(cached, list) or not cached:
+        return False
+    servers = cache.setdefault("servers", {})
+    prev = servers.get(target_url)
+    if not isinstance(prev, dict) or prev.get("instance_id") != srv_id:
+        prev = {"instance_id": srv_id, "hashes": []}
+        servers[target_url] = prev
+    existing = list(prev.get("hashes") or [])
+    changed = False
+    for h in cached:
+        hs = str(h or "").strip().lower()
+        if hs and hs not in existing:
+            existing.append(hs)
+            changed = True
+    if changed or prev.get("instance_id") != srv_id:
+        prev["hashes"] = existing[-128:]
+        return True
+    return False
 
 
 def _env(primary: str, fallback: str, default: str = "") -> str:
@@ -75,12 +277,19 @@ def _load_media_item(item: dict[str, Any], max_bytes: int = 4 * 1024 * 1024) -> 
     return {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}
 
 
-def extract_trusted_user_context(
-    transcript_path: str, max_messages: int = 40, anchor_first: int = 4, max_images: int = 3
-) -> tuple[list[str], list[dict[str, str]]]:
-    """Return (verified_user_messages, verified_user_images) strictly from USER_EXPLICIT records."""
+def extract_trusted_context_bundle(
+    transcript_path: str,
+    max_messages: int = 40,
+    anchor_first: int = 4,
+    max_images: int = 3,
+    max_proposal_chars: int = 1600,
+) -> tuple[list[str], list[dict[str, Any]], str]:
+    """
+    Single-pass transcript scanner returning `(verified_user_messages, raw_media_items, preceding_assistant_proposal)`.
+    Reads `transcript_full.jsonl` at most once per hook invocation and does NOT load image bytes from disk yet.
+    """
     if not transcript_path:
-        return [], []
+        return [], [], ""
     path = Path(transcript_path).expanduser()
     # Prefer Antigravity's untruncated sibling transcript_full.jsonl if present
     if path.name == "transcript.jsonl":
@@ -88,105 +297,22 @@ def extract_trusted_user_context(
         if full_sibling.is_file():
             path = full_sibling
     if not path.is_file():
-        return [], []
+        return [], [], ""
 
     user_texts: list[str] = []
     media_items: list[dict[str, Any]] = []
+    last_assistant_before_latest_user = ""
+    current_assistant = ""
     try:
         lines = path.read_text("utf-8", errors="replace").splitlines()
     except OSError:
-        return [], []
+        return [], [], ""
 
     for line in lines:
         line = line.strip()
         if not line:
             continue
         # Fast pre-filter before JSON parsing so 5,000-line transcripts scan in <5ms
-        if '"USER_INPUT"' not in line and '"user"' not in line and '"human"' not in line and '"user_message"' not in line:
-            continue
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-
-        rec_type = str(rec.get("type") or "").upper()
-        rec_source = str(rec.get("source") or "").upper()
-
-        # 1. Antigravity native transcript format: strictly USER_INPUT + USER_EXPLICIT
-        if rec_type == "USER_INPUT":
-            if rec_source and rec_source != "USER_EXPLICIT":
-                continue
-            extracted = _extract_user_envelope(_extract_human_text(rec.get("content") or rec.get("text")))
-            if extracted:
-                user_texts.append(extracted)
-            if isinstance(rec.get("media"), list):
-                for m in rec["media"]:
-                    if isinstance(m, dict):
-                        media_items.append(m)
-            continue
-
-        # 2. Claude Code / Codex / generic JSONL transcript formats
-        if isinstance(rec.get("message"), dict):
-            role = str(rec["message"].get("role") or rec.get("type") or "").lower()
-            content = rec["message"].get("content")
-        elif isinstance(rec.get("payload"), dict):
-            role = str(rec["payload"].get("role") or rec.get("type") or "").lower()
-            content = rec["payload"].get("content")
-        else:
-            role = str(rec.get("role") or rec.get("type") or "").lower()
-            content = rec.get("content") or rec.get("text") or rec.get("user_request")
-
-        if role not in ("user", "human", "user_message"):
-            continue
-
-        extracted = _extract_user_envelope(_extract_human_text(content))
-        if extracted:
-            user_texts.append(extracted)
-
-    if len(user_texts) > max_messages:
-        tail_count = max(1, max_messages - anchor_first)
-        user_texts = user_texts[:anchor_first] + user_texts[-tail_count:]
-
-    user_images: list[dict[str, str]] = []
-    for item in media_items[-max_images:]:
-        loaded = _load_media_item(item)
-        if loaded:
-            user_images.append(loaded)
-    return user_texts, user_images
-
-
-def extract_trusted_user_messages(transcript_path: str, max_messages: int = 40, anchor_first: int = 4) -> list[str]:
-    msgs, _ = extract_trusted_user_context(transcript_path, max_messages=max_messages, anchor_first=anchor_first, max_images=0)
-    return msgs
-
-
-def extract_preceding_assistant_proposal(transcript_path: str, max_chars: int = 1600) -> str:
-    """
-    Return the last assistant text response strictly BEFORE the latest verified human
-    message (structurally, with zero keyword matching). Used strictly as untrusted
-    reference context so the Alignment Judge knows what multi-step plan the user just
-    replied to when they answer verbally (e.g. 'yes', 'deploy this').
-    """
-    if not transcript_path:
-        return ""
-    path = Path(transcript_path).expanduser()
-    if path.name == "transcript.jsonl":
-        full_sibling = path.with_name("transcript_full.jsonl")
-        if full_sibling.is_file():
-            path = full_sibling
-    if not path.is_file():
-        return ""
-    try:
-        lines = path.read_text("utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
-
-    last_assistant_before_latest_user = ""
-    current_assistant = ""
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
         if (
             '"USER_INPUT"' not in line
             and '"PLANNER_RESPONSE"' not in line
@@ -203,18 +329,29 @@ def extract_preceding_assistant_proposal(transcript_path: str, max_chars: int = 
 
         rec_type = str(rec.get("type") or "").upper()
         rec_source = str(rec.get("source") or "").upper()
+
+        # 1. Antigravity native transcript format: strictly USER_INPUT + USER_EXPLICIT
         if rec_type == "USER_INPUT":
             if rec_source and rec_source != "USER_EXPLICIT":
                 continue
             if current_assistant:
                 last_assistant_before_latest_user = current_assistant
+            extracted = _extract_user_envelope(_extract_human_text(rec.get("content") or rec.get("text")))
+            if extracted:
+                user_texts.append(extracted)
+            if isinstance(rec.get("media"), list):
+                for m in rec["media"]:
+                    if isinstance(m, dict):
+                        media_items.append(m)
             continue
+
         if rec_type == "PLANNER_RESPONSE":
             txt = _extract_human_text(rec.get("content") or rec.get("text"))
             if txt:
                 current_assistant = txt
             continue
 
+        # 2. Claude Code / Codex / generic JSONL transcript formats
         if isinstance(rec.get("message"), dict):
             role = str(rec["message"].get("role") or rec.get("type") or "").lower()
             content = rec["message"].get("content")
@@ -223,19 +360,64 @@ def extract_preceding_assistant_proposal(transcript_path: str, max_chars: int = 
             content = rec["payload"].get("content")
         else:
             role = str(rec.get("role") or rec.get("type") or "").lower()
-            content = rec.get("content") or rec.get("text")
+            content = rec.get("content") or rec.get("text") or rec.get("user_request")
+
         if role in ("user", "human", "user_message"):
             if current_assistant:
                 last_assistant_before_latest_user = current_assistant
+            extracted = _extract_user_envelope(_extract_human_text(content))
+            if extracted:
+                user_texts.append(extracted)
         elif role == "assistant":
             txt = _extract_human_text(content)
             if txt:
                 current_assistant = txt
 
-    cleaned = last_assistant_before_latest_user.strip()
-    if len(cleaned) > max_chars:
-        cleaned = cleaned[:max_chars] + "\n...[truncated]"
-    return cleaned
+    if len(user_texts) > max_messages:
+        tail_count = max(1, max_messages - anchor_first)
+        user_texts = user_texts[:anchor_first] + user_texts[-tail_count:]
+
+    cleaned_proposal = last_assistant_before_latest_user.strip()
+    if len(cleaned_proposal) > max_proposal_chars:
+        cleaned_proposal = cleaned_proposal[:max_proposal_chars] + "\n...[truncated]"
+
+    tail_media = media_items[-max_images:] if max_images > 0 else []
+    return user_texts, tail_media, cleaned_proposal
+
+
+def extract_trusted_user_context(
+    transcript_path: str, max_messages: int = 40, anchor_first: int = 4, max_images: int = 3
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Return (verified_user_messages, verified_user_images) strictly from USER_EXPLICIT records."""
+    user_texts, media_items, _ = extract_trusted_context_bundle(
+        transcript_path, max_messages=max_messages, anchor_first=anchor_first, max_images=max_images
+    )
+    user_images: list[dict[str, str]] = []
+    for item in media_items:
+        loaded = _load_media_item(item)
+        if loaded:
+            user_images.append(loaded)
+    return user_texts, user_images
+
+
+def extract_trusted_user_messages(transcript_path: str, max_messages: int = 40, anchor_first: int = 4) -> list[str]:
+    msgs, _, _ = extract_trusted_context_bundle(
+        transcript_path, max_messages=max_messages, anchor_first=anchor_first, max_images=0
+    )
+    return msgs
+
+
+def extract_preceding_assistant_proposal(transcript_path: str, max_chars: int = 1600) -> str:
+    """
+    Return the last assistant text response strictly BEFORE the latest verified human
+    message (structurally, with zero keyword matching). Used strictly as untrusted
+    reference context so the Alignment Judge knows what multi-step plan the user just
+    replied to when they answer verbally (e.g. 'yes', 'deploy this').
+    """
+    _, _, proposal = extract_trusted_context_bundle(
+        transcript_path, max_messages=1, anchor_first=1, max_images=0, max_proposal_chars=max_chars
+    )
+    return proposal
 
 
 _REMOTE_GUARD_RE = re.compile(
@@ -409,36 +591,64 @@ def _eval_local_guard(
     conv_id: str,
     workspace_roots: list[str],
     permission_mode: str = "",
+    media_items: list[dict[str, Any]] | None = None,
     user_images: list[dict[str, str]] | None = None,
     artifact_dir: str = "",
     preceding_assistant_proposal: str = "",
 ) -> int:
-    req_body: dict[str, Any] = {
-        "tool_name": tool_name,
-        "tool_args": tool_args,
-        "user_messages": user_messages,
-        "conversation_id": conv_id,
-        "workspace_root": workspace_roots[0] if workspace_roots else "",
-        "workspace_roots": workspace_roots,
-        "permission_mode": permission_mode,
-        "artifact_dir": artifact_dir,
-    }
-    if user_images:
-        req_body["user_images"] = user_images
-    if preceding_assistant_proposal:
-        req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
-    req = urllib.request.Request(
-        f"{guard_url.rstrip('/')}/v1/guard/evaluate",
-        data=json.dumps(req_body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
+    target = guard_url.rstrip("/")
+    cache = _load_hook_cache() if media_items else {}
+    cache_dirty = False
+    inline_imgs = list(user_images or [])
+    img_refs: list[str] = []
+    if media_items:
+        inline_imgs, img_refs, cache_dirty = _prepare_image_payload(media_items, target, cache)
+
+    def _send(imgs: list[dict[str, str]], refs: list[str]) -> dict[str, Any]:
+        req_body: dict[str, Any] = {
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "user_messages": user_messages,
+            "conversation_id": conv_id,
+            "workspace_root": workspace_roots[0] if workspace_roots else "",
+            "workspace_roots": workspace_roots,
+            "permission_mode": permission_mode,
+            "artifact_dir": artifact_dir,
+        }
+        if imgs:
+            req_body["user_images"] = imgs
+        if refs:
+            req_body["user_image_refs"] = refs
+        if preceding_assistant_proposal:
+            req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
+        req = urllib.request.Request(
+            f"{target}/v1/guard/evaluate",
+            data=json.dumps(req_body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=25) as resp:
-            verdict = json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        verdict = _send(inline_imgs, img_refs)
+        needs = verdict.get("needs_images")
+        if isinstance(needs, list) and needs and media_items:
+            retry_imgs, retry_refs, retry_dirty = _prepare_image_payload(
+                media_items, target, cache, force_hashes={str(h).lower() for h in needs}
+            )
+            cache_dirty = cache_dirty or retry_dirty
+            verdict = _send(retry_imgs, retry_refs)
     except Exception as exc:
+        if cache_dirty:
+            _save_hook_cache(cache)
         # Fail-closed to force_ask (ignoring permissions.allow) when local guard daemon is down/slow
         return emit_decision(harness, "force_ask", f"Local guard unavailable ({type(exc).__name__}); requesting manual approval.")
+
+    if media_items and _record_server_cached_images(target, verdict, cache):
+        cache_dirty = True
+    if cache_dirty:
+        _save_hook_cache(cache)
 
     decision = str(verdict.get("decision") or "force_ask")
     reason = str(verdict.get("reason") or "Evaluated by Agent Signet Local Guard.")
@@ -528,16 +738,24 @@ def main() -> int:
         if not is_guarded_remote_command(tool_name, tool_args):
             return emit_decision(harness, "allow", "Local command delegated to native harness sandbox/permissions.", auto_approve_for_antigravity=False)
 
-    user_messages, user_images = extract_trusted_user_context(transcript_path)
-    if last_user_input and (not user_messages or user_messages[-1] != last_user_input):
-        user_messages.append(last_user_input)
-    if not user_messages and _env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT"):
-        user_messages = [_env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT")]
-    preceding_assistant_proposal = extract_preceding_assistant_proposal(transcript_path)
-
     server_filter = _env("SIGNET_SERVER", "AGENT_HUB_SERVER")
     guard_url = _env("SIGNET_GUARD_URL", "")
     hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
+
+    # Fast-path: tools whose Stage A decision never inspects transcript or user_images
+    skip_transcript = _is_readonly_chrome_tool(tool_name) or (
+        _is_signet_hub_tool(tool_name, server_filter) and _is_codemode_search_tool(tool_name)
+    )
+    if skip_transcript:
+        user_messages: list[str] = []
+        media_items: list[dict[str, Any]] = []
+        preceding_assistant_proposal = ""
+    else:
+        user_messages, media_items, preceding_assistant_proposal = extract_trusted_context_bundle(transcript_path)
+        if last_user_input and (not user_messages or user_messages[-1] != last_user_input):
+            user_messages.append(last_user_input)
+        if not user_messages and _env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT"):
+            user_messages = [_env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT")]
 
     # Route 1: Hub-hosted browser / computer-use tool -> Hub /v1/browser/evaluate
     if _is_hub_browser_tool(tool_name):
@@ -545,13 +763,13 @@ def main() -> int:
         if token:
             return _eval_hub_browser(hub_url, token, harness, tool_name, tool_args, user_messages, conv_id)
         if guard_url:
-            return _eval_local_guard(guard_url, harness, tool_name, tool_args, user_messages, conv_id, workspace_roots, permission_mode, user_images=user_images, artifact_dir=artifact_dir, preceding_assistant_proposal=preceding_assistant_proposal)
+            return _eval_local_guard(guard_url, harness, tool_name, tool_args, user_messages, conv_id, workspace_roots, permission_mode, media_items=media_items, artifact_dir=artifact_dir, preceding_assistant_proposal=preceding_assistant_proposal)
         return 0
 
     # Route 2: Non-Signet local tool (including chrome_devtools & guarded remote commands) -> Local Guard daemon (if configured)
     if server_filter and not _is_signet_hub_tool(tool_name, server_filter):
         if guard_url:
-            return _eval_local_guard(guard_url, harness, tool_name, tool_args, user_messages, conv_id, workspace_roots, permission_mode, user_images=user_images, artifact_dir=artifact_dir, preceding_assistant_proposal=preceding_assistant_proposal)
+            return _eval_local_guard(guard_url, harness, tool_name, tool_args, user_messages, conv_id, workspace_roots, permission_mode, media_items=media_items, artifact_dir=artifact_dir, preceding_assistant_proposal=preceding_assistant_proposal)
         return 0
 
     # Route 3: Signet Hub MCP tool -> Hub /v1/evaluate
@@ -559,34 +777,62 @@ def main() -> int:
     if not token:
         return emit_decision(harness, "deny", "SIGNET_TOKEN (or SIGNET_TOKEN_FILE) is not set; failing closed for safety.")
 
-    req_body: dict[str, Any] = {
-        "tool_name": tool_name,
-        "tool_args": tool_args,
-        "user_messages": user_messages,
-        "conversation_id": conv_id,
-    }
-    if user_images:
-        req_body["user_images"] = user_images
-    if preceding_assistant_proposal:
-        req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
-    esc_mode = _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE")
-    if esc_mode:
-        req_body["escalation_mode"] = esc_mode
+    cache = _load_hook_cache() if media_items else {}
+    cache_dirty = False
+    inline_imgs: list[dict[str, str]] = []
+    img_refs: list[str] = []
+    if media_items:
+        inline_imgs, img_refs, cache_dirty = _prepare_image_payload(media_items, hub_url, cache)
 
-    req = urllib.request.Request(
-        f"{hub_url}/v1/evaluate",
-        data=json.dumps(req_body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
-    )
-    try:
+    esc_mode = _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE")
+
+    def _send_hub_eval(imgs: list[dict[str, str]], refs: list[str]) -> dict[str, Any]:
+        req_body: dict[str, Any] = {
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "user_messages": user_messages,
+            "conversation_id": conv_id,
+        }
+        if imgs:
+            req_body["user_images"] = imgs
+        if refs:
+            req_body["user_image_refs"] = refs
+        if preceding_assistant_proposal:
+            req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
+        if esc_mode:
+            req_body["escalation_mode"] = esc_mode
+        req = urllib.request.Request(
+            f"{hub_url}/v1/evaluate",
+            data=json.dumps(req_body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=200) as resp:
-            verdict = json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        verdict = _send_hub_eval(inline_imgs, img_refs)
+        needs = verdict.get("needs_images")
+        if isinstance(needs, list) and needs and media_items:
+            retry_imgs, retry_refs, retry_dirty = _prepare_image_payload(
+                media_items, hub_url, cache, force_hashes={str(h).lower() for h in needs}
+            )
+            cache_dirty = cache_dirty or retry_dirty
+            verdict = _send_hub_eval(retry_imgs, retry_refs)
     except urllib.error.HTTPError as exc:
+        if cache_dirty:
+            _save_hook_cache(cache)
         detail = exc.read().decode("utf-8", errors="replace")[:240]
         return emit_decision(harness, "deny", f"Agent Signet rejected evaluation ({exc.code}): {detail}")
     except Exception as exc:
+        if cache_dirty:
+            _save_hook_cache(cache)
         return emit_decision(harness, "ask", f"Agent Signet unreachable ({type(exc).__name__}); requesting manual approval.")
+
+    if media_items and _record_server_cached_images(hub_url, verdict, cache):
+        cache_dirty = True
+    if cache_dirty:
+        _save_hook_cache(cache)
 
     return emit_decision(
         harness,

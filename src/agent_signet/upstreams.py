@@ -9,10 +9,35 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .storage import SignetStore
+
+
+@dataclass
+class _StdioEntry:
+    proc: subprocess.Popen[str]
+    proc_lock: threading.Lock
+    env_sig: str
+    last_used_at: float = field(default_factory=time.monotonic)
+    stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=40))
+
+
+def _drain_stderr_loop(proc: subprocess.Popen[str], tail: deque[str]) -> None:
+    """Continuously drain child stderr so chatty MCP servers can never deadlock on a full pipe buffer."""
+    stream = proc.stderr
+    if stream is None:
+        return
+    try:
+        for line in stream:
+            cleaned = line.rstrip("\r\n")
+            if cleaned:
+                tail.append(cleaned[:300])
+    except Exception:
+        pass
 
 
 class BuiltinDemoUpstream:
@@ -94,16 +119,100 @@ class BuiltinDemoUpstream:
 class UpstreamManager:
     """Manages upstream MCP servers & injects decrypted Vault credentials strictly inside Agent Signet."""
 
-    def __init__(self, store: SignetStore, data_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        store: SignetStore,
+        data_dir: Path | None = None,
+        stdio_idle_ttl_seconds: float | None = None,
+        schema_cache_ttl_seconds: float = 3600.0,
+    ) -> None:
         self._store = store
         self._runtime_dir = (data_dir / "runtime") if data_dir is not None else None
         self._demo_instances: dict[str, BuiltinDemoUpstream] = {}
-        self._stdio_procs: dict[str, tuple[subprocess.Popen[str], threading.Lock, str]] = {}
+        self._stdio_procs: dict[str, _StdioEntry] = {}
+        self._upstream_locks: dict[str, threading.Lock] = {}
         self._http_sessions: dict[str, str] = {}
         self._tool_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._lock = threading.Lock()
         self._id_lock = threading.Lock()
         self._rpc_id = 1
+        self._schema_cache_ttl = schema_cache_ttl_seconds
+        if stdio_idle_ttl_seconds is None:
+            env_ttl = (os.environ.get("SIGNET_STDIO_IDLE_SECONDS") or "").strip()
+            try:
+                stdio_idle_ttl_seconds = float(env_ttl) if env_ttl else 600.0
+            except ValueError:
+                stdio_idle_ttl_seconds = 600.0
+        self._stdio_idle_ttl = max(0.0, float(stdio_idle_ttl_seconds))
+        self._stop_reaper = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+        if self._stdio_idle_ttl > 0:
+            self._reaper_thread = threading.Thread(target=self._reaper_loop, name="signet-stdio-reaper", daemon=True)
+            self._reaper_thread.start()
+
+    def _get_upstream_lock(self, uid: str) -> threading.Lock:
+        with self._lock:
+            lk = self._upstream_locks.get(uid)
+            if lk is None:
+                lk = threading.Lock()
+                self._upstream_locks[uid] = lk
+            return lk
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def _reaper_loop(self) -> None:
+        interval = max(1.0, min(60.0, self._stdio_idle_ttl / 2.0))
+        while not self._stop_reaper.wait(interval):
+            try:
+                self.reap_idle()
+            except Exception:
+                pass
+
+    def reap_idle(self, *, now: float | None = None) -> list[str]:
+        """Terminate stdio MCP servers idle longer than `stdio_idle_ttl_seconds`."""
+        if self._stdio_idle_ttl <= 0:
+            return []
+        ts = time.monotonic() if now is None else now
+        reaped: list[str] = []
+        with self._lock:
+            candidates = list(self._stdio_procs.items())
+        for uid, entry in candidates:
+            if (ts - entry.last_used_at) < self._stdio_idle_ttl:
+                continue
+            if not entry.proc_lock.acquire(blocking=False):
+                continue
+            try:
+                with self._lock:
+                    cur = self._stdio_procs.get(uid)
+                    if cur is not entry or (ts - cur.last_used_at) < self._stdio_idle_ttl:
+                        continue
+                    self._stdio_procs.pop(uid, None)
+                self._terminate_proc(entry.proc)
+                reaped.append(uid)
+            finally:
+                entry.proc_lock.release()
+        return reaped
+
+    def active_stdio_count(self) -> int:
+        with self._lock:
+            return sum(1 for e in self._stdio_procs.values() if e.proc.poll() is None)
 
     def _next_id(self) -> int:
         with self._id_lock:
@@ -245,6 +354,14 @@ class UpstreamManager:
                 cached = self._tool_cache.get(uid)
                 if cached and cached[0] > now:
                     return list(cached[1].values())
+            # Persistent SQLite schema cache avoids spawning cold stdio MCP servers just for search/discovery
+            if self._schema_cache_ttl > 0 and upstream["transport"] != "builtin_demo":
+                persisted = self._store.get_cached_tools(uid, max_age_seconds=self._schema_cache_ttl)
+                if persisted is not None:
+                    by_name = {str(t.get("name") or ""): t for t in persisted if isinstance(t, dict)}
+                    with self._lock:
+                        self._tool_cache[uid] = (now + 300.0, by_name)
+                    return persisted
         transport = upstream["transport"]
         if transport == "builtin_demo":
             tools = self._get_demo(uid).list_tools()
@@ -256,8 +373,21 @@ class UpstreamManager:
             raise ValueError(f"Unsupported upstream transport: {transport}")
         by_name = {str(t.get("name") or ""): t for t in tools if isinstance(t, dict)}
         with self._lock:
-            self._tool_cache[uid] = (time.monotonic() + 120.0, by_name)
+            self._tool_cache[uid] = (time.monotonic() + 300.0, by_name)
+        if self._schema_cache_ttl > 0 and transport != "builtin_demo" and tools:
+            try:
+                self._store.set_cached_tools(uid, tools)
+            except Exception:
+                pass
         return tools
+
+    def invalidate_tool_cache(self, upstream_id: str | None = None) -> None:
+        with self._lock:
+            if upstream_id:
+                self._tool_cache.pop(upstream_id, None)
+            else:
+                self._tool_cache.clear()
+        self._store.invalidate_cached_tools(upstream_id)
 
     def get_tool_metadata(self, upstream_id: str, tool_name: str) -> dict[str, Any] | None:
         """Look up downstream MCP tool annotations (e.g. readOnlyHint), caching tools/list briefly."""
@@ -402,16 +532,17 @@ class UpstreamManager:
         cfg = upstream["config"]
         _, vault_env = self._resolve_account_auth(upstream.get("account_id"))
         env_sig = vault_env.get("access_token") or vault_env.get("token") or str(len(vault_env))
-        with self._lock:
-            entry = self._stdio_procs.get(uid)
-            need_restart = entry is None or entry[0].poll() is not None or (len(entry) > 2 and entry[2] != env_sig)
+
+        # Per-upstream lock allows distinct stdio servers to boot & initialize concurrently
+        up_lock = self._get_upstream_lock(uid)
+        with up_lock:
+            with self._lock:
+                entry = self._stdio_procs.get(uid)
+            need_restart = entry is None or entry.proc.poll() is not None or entry.env_sig != env_sig
             if need_restart:
                 if entry is not None:
-                    try:
-                        entry[0].terminate()
-                        entry[0].wait(timeout=2)
-                    except Exception:
-                        pass
+                    with entry.proc_lock:
+                        self._terminate_proc(entry.proc)
                 env = dict(os.environ)
                 env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
                 env.update(vault_env)
@@ -429,10 +560,22 @@ class UpstreamManager:
                     env=env,
                     bufsize=1,
                 )
-                proc_lock = threading.Lock()
-                self._stdio_procs[uid] = (proc, proc_lock, env_sig)
+                stderr_tail: deque[str] = deque(maxlen=40)
+                threading.Thread(
+                    target=_drain_stderr_loop,
+                    args=(proc, stderr_tail),
+                    name=f"signet-stderr-{uid[:24]}",
+                    daemon=True,
+                ).start()
+                entry = _StdioEntry(
+                    proc=proc,
+                    proc_lock=threading.Lock(),
+                    env_sig=env_sig,
+                    last_used_at=time.monotonic(),
+                    stderr_tail=stderr_tail,
+                )
                 self._send_stdio_locked(
-                    proc,
+                    entry,
                     "initialize",
                     {
                         "protocolVersion": "2025-06-18",
@@ -443,13 +586,19 @@ class UpstreamManager:
                 assert proc.stdin is not None
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
                 proc.stdin.flush()
-                entry = self._stdio_procs[uid]
+                with self._lock:
+                    self._stdio_procs[uid] = entry
 
-        proc, proc_lock = entry[0], entry[1]
-        with proc_lock:
-            return self._send_stdio_locked(proc, method, params)
+        assert entry is not None
+        with entry.proc_lock:
+            entry.last_used_at = time.monotonic()
+            try:
+                return self._send_stdio_locked(entry, method, params)
+            finally:
+                entry.last_used_at = time.monotonic()
 
-    def _send_stdio_locked(self, proc: subprocess.Popen[str], method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _send_stdio_locked(self, entry: _StdioEntry, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        proc = entry.proc
         assert proc.stdin is not None and proc.stdout is not None
         req_id = self._next_id()
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n")
@@ -457,7 +606,7 @@ class UpstreamManager:
         while True:
             line = proc.stdout.readline()
             if not line:
-                err = proc.stderr.read() if proc.stderr else ""
+                err = " | ".join(entry.stderr_tail)
                 raise RuntimeError(f"Upstream stdio MCP exited unexpectedly: {err[:300]}")
             line = line.strip()
             if not line or not line.startswith("{"):
@@ -472,23 +621,9 @@ class UpstreamManager:
                 return parsed.get("result") or {}
 
     def shutdown(self) -> None:
+        self._stop_reaper.set()
         with self._lock:
-            for entry in self._stdio_procs.values():
-                proc = entry[0]
-                try:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
-                    try:
-                        if stream is not None:
-                            stream.close()
-                    except Exception:
-                        pass
+            entries = list(self._stdio_procs.values())
             self._stdio_procs.clear()
+        for entry in entries:
+            self._terminate_proc(entry.proc)

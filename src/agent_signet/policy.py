@@ -25,12 +25,154 @@ Access model:
 from __future__ import annotations
 
 import fnmatch
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from .registry import IntegrationRegistry
 
 READ_HINTS = ("read", "get", "list", "search", "fetch", "find", "view", "status", "check", "query", "describe")
+
+SQL_QUERY_TOOLS = frozenset({"execute_sql", "run_sql", "sql_query", "query_sql"})
+_SQL_READONLY_STARTERS = frozenset({"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC"})
+_SQL_FORBIDDEN_KEYWORDS = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "TRUNCATE",
+        "REPLACE",
+        "MERGE",
+        "GRANT",
+        "REVOKE",
+        "CALL",
+        "DO",
+        "SET",
+        "RESET",
+        "COPY",
+        "LOCK",
+        "UNLOCK",
+        "VACUUM",
+        "REINDEX",
+        "CLUSTER",
+        "ANALYZE",
+        "INTO",
+        "EXECUTE",
+        "EXEC",
+        "PREPARE",
+        "DEALLOCATE",
+        "LISTEN",
+        "NOTIFY",
+        "UNLISTEN",
+        "LOAD",
+        "IMPORT",
+        "EXPORT",
+        "DISCARD",
+        "CHECKPOINT",
+        "COMMENT",
+        "REFRESH",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "SECURITY",
+        "SETVAL",
+        "NEXTVAL",
+        "SET_CONFIG",
+        "PG_TERMINATE_BACKEND",
+        "PG_CANCEL_BACKEND",
+        "PG_RELOAD_CONF",
+        "PG_ROTATE_LOGFILE",
+        "PG_STAT_FILE",
+    }
+)
+_SQL_FORBIDDEN_PREFIXES = ("PG_READ_", "PG_WRITE_", "PG_LS_", "LO_", "DBLINK")
+_SQL_FOR_LOCK_RE = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b", re.IGNORECASE)
+
+
+def is_strictly_readonly_sql(sql: str) -> bool:
+    """
+    Fail-closed static check returning True ONLY for strictly single-statement,
+    side-effect-free read-only SQL queries (SELECT / WITH ... SELECT / SHOW / DESCRIBE).
+    Any ambiguity, dollar-quoting, stacked statement, write/DDL/DCL/lock keyword, or
+    privileged function returns False so the Alignment Judge evaluates it.
+    """
+    if not isinstance(sql, str) or not sql.strip():
+        return False
+    # Reject PostgreSQL dollar-quoting ($$...$$ or $tag$...$tag$) outright
+    if "$" in sql and re.search(r"\$[A-Za-z0-9_]*\$", sql):
+        return False
+
+    # Single-pass tokenizer stripping comments and single-quoted string literals safely
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        # Line comment: -- ... \n
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        # Block comment: /* ... */ (reject nested or unclosed comments)
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end == -1 or "/*" in sql[i + 2 : end]:
+                return False
+            i = end + 2
+            out.append(" ")
+            continue
+        # Single-quoted string literal (handles '' escapes; reject backslash escapes in E'...')
+        if ch == "'":
+            if i > 0 and sql[i - 1] in ("e", "E"):
+                return False
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return False
+            out.append(" '' ")
+            continue
+        out.append(ch)
+        i += 1
+
+    cleaned = "".join(out).strip()
+    if not cleaned:
+        return False
+    # Allow at most one trailing semicolon; reject stacked statements
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    if not cleaned or ";" in cleaned:
+        return False
+
+    if _SQL_FOR_LOCK_RE.search(cleaned):
+        return False
+
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cleaned.upper())
+    if not tokens or tokens[0] not in _SQL_READONLY_STARTERS:
+        return False
+    if tokens[0] == "WITH" and "SELECT" not in tokens:
+        return False
+    for tok in tokens:
+        if tok in _SQL_FORBIDDEN_KEYWORDS:
+            return False
+        if any(tok.startswith(pref) for pref in _SQL_FORBIDDEN_PREFIXES):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -131,13 +273,21 @@ def _grant_matches_address(grant: dict[str, Any], addr: ToolAddress) -> bool:
     return g_up == addr.integration
 
 
-def _is_read_only_tool(tool_name: str, tool_meta: dict[str, Any] | None) -> bool:
-    """Prefer downstream MCP `annotations.readOnlyHint`; fall back to name prefix only if omitted."""
+def _is_read_only_tool(
+    tool_name: str,
+    tool_meta: dict[str, Any] | None,
+    tool_args: dict[str, Any] | None = None,
+) -> bool:
+    """Prefer downstream MCP `annotations.readOnlyHint`; fall back to name prefix or strictly read-only SQL."""
+    lower = tool_name.lower()
+    if lower in SQL_QUERY_TOOLS and isinstance(tool_args, dict):
+        sql = tool_args.get("query") if isinstance(tool_args.get("query"), str) else tool_args.get("sql")
+        if isinstance(sql, str) and is_strictly_readonly_sql(sql):
+            return True
     if isinstance(tool_meta, dict):
         annotations = tool_meta.get("annotations")
         if isinstance(annotations, dict) and "readOnlyHint" in annotations:
             return bool(annotations["readOnlyHint"])
-    lower = tool_name.lower()
     return any(lower.startswith(h) for h in READ_HINTS)
 
 
@@ -146,6 +296,7 @@ def evaluate_rbac_and_tier(
     raw_tool_name: str,
     registry: IntegrationRegistry | None = None,
     tool_meta: dict[str, Any] | None = None,
+    tool_args: dict[str, Any] | None = None,
 ) -> PolicyDecision:
     addr = parse_tool_address(raw_tool_name)
     matching = [g for g in grants if _grant_matches_address(g, addr)]
@@ -194,10 +345,12 @@ def evaluate_rbac_and_tier(
                 reason=f"Tool '{addr.canonical_uri}' requires explicit human confirmation by policy.",
             )
 
-        # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint)
+        # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint or strictly read-only SQL)
         auto_pats = list(grant.get("auto_approve") or [])
         auto_reads = bool(grant.get("auto_approve_reads", True))
-        if (auto_pats and _matches_any(addr.tool, auto_pats)) or (auto_reads and _is_read_only_tool(addr.tool, tool_meta)):
+        if (auto_pats and _matches_any(addr.tool, auto_pats)) or (
+            auto_reads and _is_read_only_tool(addr.tool, tool_meta, tool_args=tool_args)
+        ):
             return PolicyDecision(
                 allowed_by_rbac=True,
                 tier="silent_allow",

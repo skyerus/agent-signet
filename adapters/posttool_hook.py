@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -27,7 +28,12 @@ OBSERVE_TOOLS = frozenset(
         "navigate_page",
         "new_page",
         "select_page",
+        "close_page",
         "take_screenshot",
+        "click",
+        "fill",
+        "fill_form",
+        "press_key",
     }
 )
 
@@ -43,6 +49,44 @@ def _strip_chrome_prefix(name: str) -> str:
         if low.startswith(prefix):
             return low[len(prefix) :]
     return ""
+
+
+def _coerce_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        return "\n".join(parts)
+    if isinstance(val, dict):
+        for k in ("output", "text", "content", "result"):
+            if k in val:
+                txt = _coerce_text(val[k])
+                if txt:
+                    return txt
+    return ""
+
+
+def _maybe_expand_truncated_output(text: str) -> str:
+    """If a harness truncated a large snapshot to an output file on disk, read the full snapshot."""
+    if not text or ("uid=" in text and len(text) > 2000):
+        return text
+    m = re.search(r"file://(/[^\s\"'<>]+\.txt)", text)
+    if not m:
+        return text
+    p = Path(m.group(1))
+    try:
+        if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+            return p.read_text("utf-8", errors="replace")[:200000]
+    except OSError:
+        pass
+    return text
 
 
 def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
@@ -71,13 +115,13 @@ def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
             continue
         rec_type = str(rec.get("type") or "").upper()
         if step_idx is not None and rec.get("step_index") == step_idx:
-            content = rec.get("content")
-            if isinstance(content, str) and content.strip():
-                return content
+            txt = _coerce_text(rec.get("content"))
+            if txt.strip():
+                return _maybe_expand_truncated_output(txt)
         if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
-            content = rec.get("content")
-            if isinstance(content, str) and content.strip():
-                return content
+            txt = _coerce_text(rec.get("content"))
+            if txt.strip():
+                return _maybe_expand_truncated_output(txt)
     return ""
 
 
@@ -123,15 +167,25 @@ def main() -> int:
     if action in ("navigate_page", "new_page") and isinstance(tool_args.get("url"), str) and tool_args["url"].strip():
         obs_body["url"] = tool_args["url"].strip()
 
-    tool_out = str(payload.get("tool_response") or payload.get("toolResult") or "")
+    raw_out = payload.get("tool_response") or payload.get("toolResult")
+    tool_out = _maybe_expand_truncated_output(_coerce_text(raw_out)) if raw_out else ""
     if not tool_out:
         tool_out = _read_last_tool_output(transcript_path, step_idx)
 
-    if action == "take_snapshot" and tool_out:
-        obs_body["snapshot_text"] = tool_out[:200000]
-    elif action == "list_pages" and tool_out:
+    # Extract authoritative page list whenever present (list_pages, new_page, navigate_page, select_page, close_page)
+    if tool_out and (action == "list_pages" or "## Pages" in tool_out):
         obs_body["pages_text"] = tool_out[:20000]
-    elif action == "take_screenshot":
+        # For new_page (which has no input pageId), bind observation to the newly selected tab ID
+        if page_id == "default":
+            m_sel = re.search(r"^\s*(\d+):\s+\S+.*\[selected\]", tool_out, flags=re.IGNORECASE | re.MULTILINE)
+            if m_sel:
+                obs_body["page_id"] = m_sel.group(1)
+
+    # Extract accessibility snapshot whenever present (take_snapshot or click/fill with includeSnapshot=true)
+    if tool_out and (action == "take_snapshot" or "uid=" in tool_out):
+        obs_body["snapshot_text"] = tool_out[:200000]
+
+    if action == "take_screenshot":
         fp = str(tool_args.get("filePath") or "").strip()
         if fp and Path(fp).expanduser().is_file():
             try:

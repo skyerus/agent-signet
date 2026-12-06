@@ -83,6 +83,15 @@ CREATE TABLE IF NOT EXISTS audit_log (
     latency_ms INTEGER NOT NULL DEFAULT 0,
     args_preview TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS tool_schema_cache (
+    upstream_id TEXT PRIMARY KEY,
+    tools_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_escalations_status_created ON escalations(status, created_at DESC);
 """
 
 
@@ -93,10 +102,16 @@ class SignetStore:
         self._db_path = db_path
         self._box = secret_box
         self._lock = threading.Lock()
+        self._agent_auth_cache: dict[str, dict[str, Any]] = {}
+        self._upstream_cache: dict[str, dict[str, Any]] | None = None
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.executescript(SCHEMA)
             self._conn.commit()
         try:
@@ -228,22 +243,67 @@ class SignetStore:
                 """,
                 (uid, integration_id, instance_id, transport, json.dumps(config or {}), account_id, description, now, now),
             )
+            self._conn.execute("DELETE FROM tool_schema_cache WHERE upstream_id = ?", (uid,))
             self._conn.commit()
+            self._upstream_cache = None
         return self.get_upstream(uid)  # type: ignore
+
+    def _load_upstreams_locked(self) -> dict[str, dict[str, Any]]:
+        if self._upstream_cache is None:
+            rows = self._conn.execute("SELECT * FROM upstreams ORDER BY id").fetchall()
+            self._upstream_cache = {r["id"]: self._row_to_upstream(r) for r in rows}
+        return self._upstream_cache
 
     def get_upstream(self, upstream_id: str) -> dict[str, Any] | None:
         if "/" not in upstream_id:
             upstream_id = make_upstream_id(upstream_id, "default")
         with self._lock:
-            row = self._conn.execute("SELECT * FROM upstreams WHERE id = ?", (upstream_id,)).fetchone()
-        if row is None:
-            return None
-        return self._row_to_upstream(row)
+            cached = self._load_upstreams_locked().get(upstream_id)
+        return dict(cached) if cached is not None else None
 
     def list_upstreams(self) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM upstreams ORDER BY id").fetchall()
-        return [self._row_to_upstream(r) for r in rows]
+            return [dict(v) for v in self._load_upstreams_locked().values()]
+
+    # --- Persistent Downstream Tool Schema Cache ---
+
+    def get_cached_tools(self, upstream_id: str, max_age_seconds: float = 3600.0) -> list[dict[str, Any]] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tools_json, updated_at FROM tool_schema_cache WHERE upstream_id = ?",
+                (upstream_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        if max_age_seconds > 0 and (time.time() - float(row["updated_at"])) > max_age_seconds:
+            return None
+        try:
+            parsed = json.loads(row["tools_json"])
+            return parsed if isinstance(parsed, list) else None
+        except Exception:
+            return None
+
+    def set_cached_tools(self, upstream_id: str, tools: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO tool_schema_cache (upstream_id, tools_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(upstream_id) DO UPDATE SET
+                    tools_json=excluded.tools_json,
+                    updated_at=excluded.updated_at
+                """,
+                (upstream_id, json.dumps(tools, ensure_ascii=True), time.time()),
+            )
+            self._conn.commit()
+
+    def invalidate_cached_tools(self, upstream_id: str | None = None) -> None:
+        with self._lock:
+            if upstream_id:
+                self._conn.execute("DELETE FROM tool_schema_cache WHERE upstream_id = ?", (upstream_id,))
+            else:
+                self._conn.execute("DELETE FROM tool_schema_cache")
+            self._conn.commit()
 
     @staticmethod
     def _row_to_upstream(row: sqlite3.Row) -> dict[str, Any]:
@@ -292,6 +352,7 @@ class SignetStore:
                 (agent_id, name, description, t_hash, json.dumps(grants), escalation_mode, int(enforce_lease), now, now),
             )
             self._conn.commit()
+            self._agent_auth_cache.clear()
         return self.get_agent(agent_id), token  # type: ignore
 
     def update_agent_grants(self, agent_id: str, grants: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -301,6 +362,7 @@ class SignetStore:
                 (json.dumps(grants), time.time(), agent_id),
             )
             self._conn.commit()
+            self._agent_auth_cache.clear()
             if cur.rowcount == 0:
                 return None
         return self.get_agent(agent_id)
@@ -309,6 +371,7 @@ class SignetStore:
         with self._lock:
             cur = self._conn.execute("UPDATE agents SET active = 0, updated_at = ? WHERE id = ?", (time.time(), agent_id))
             self._conn.commit()
+            self._agent_auth_cache.clear()
             return cur.rowcount > 0
 
     def rotate_agent_token(self, agent_id: str, explicit_token: str | None = None) -> tuple[dict[str, Any], str] | None:
@@ -320,6 +383,7 @@ class SignetStore:
                 (t_hash, time.time(), agent_id),
             )
             self._conn.commit()
+            self._agent_auth_cache.clear()
             if cur.rowcount == 0:
                 return None
         agent = self.get_agent(agent_id)
@@ -337,8 +401,15 @@ class SignetStore:
             return None
         t_hash = hash_token(raw_token)
         with self._lock:
+            cached = self._agent_auth_cache.get(t_hash)
+            if cached is not None:
+                return dict(cached)
             row = self._conn.execute("SELECT * FROM agents WHERE token_hash = ? AND active = 1", (t_hash,)).fetchone()
-        return self._row_to_agent(row) if row else None
+            if row is None:
+                return None
+            agent = self._row_to_agent(row)
+            self._agent_auth_cache[t_hash] = agent
+            return dict(agent)
 
     def list_agents(self) -> list[dict[str, Any]]:
         with self._lock:
