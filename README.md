@@ -36,6 +36,7 @@ Running multiple coding and autonomous agents across laptops, containers, and re
 ### 01 · Encrypted vault, account RBAC, and Code Mode
 
 - **Secretless sandboxes.** Connect Gmail, GitHub, FreeAgent, Supabase, Netlify, Porkbun, Search Console, Analytics, or any custom MCP server once. The Hub handles OAuth2 auto-refresh (HTTP Basic, form body, and RFC 9728 discovery), `env_map` injection for npm/uvx MCP servers, and Hub-only `0600` `secret_files`.
+- **OS-native agent token storage.** Agent-to-Hub bearer tokens live in macOS Keychain (`security`), Windows DPAPI (`CryptProtectData`), desktop Linux `secret-tool`, or Linux `systemd-creds` (`LoadCredentialEncrypted=` / `$CREDENTIALS_DIRECTORY` in-memory tmpfs) with zero plaintext token files on disk, plus instant rotation (`agent-signet rotate-token` / `POST /admin/api/agents/<id>/rotate`).
 - **Binary per-account RBAC.** Grant `{"integration": "google-gmail", "instance": "work"}` and the agent sees only that account's tools. `personal` stays invisible, and ungranted accounts fail closed.
 - **2-tool Code Mode** (`adapters/codemode_bridge.py`) exposes `signet_search` and `signet_execute` in place of raw upstream schemas. `tools/list` reads a SQLite-backed `GET /v1/toc` without waiting on slow upstreams. Multi-step reads execute in an AST-guarded, secretless Python sandbox, and each mutating `signet.call(...)` inside it is judged with its concrete runtime arguments.
 
@@ -86,7 +87,7 @@ mcp:freeagent/company:list_invoices
 mcp:supabase/staging:list_tables
 ```
 
-Seventeen built-in manifests live in `integrations/`: `google-workspace`, `google-gmail`, `google-calendar`, `google-drive`, `google-search-console`, `google-analytics`, `google-veo`, `elevenlabs`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **Google Workspace** (`agent_signet.servers.google_workspace_mcp` — Drive with resumable uploads & sharing, Docs, Sheets, Calendar, Tasks, and generic `googleapis.com` APIs), **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`), **Gmail API v1** (`agent_signet.servers.gmail_mcp`), **Google Veo 3.1** (`agent_signet.servers.veo_mcp`), and **ElevenLabs TTS** (`agent_signet.servers.elevenlabs_mcp`).
+Seventeen built-in manifests live in `integrations/`: `google-workspace`, `google-gmail`, `google-calendar`, `google-drive`, `google-search-console`, `google-analytics`, `google-veo`, `elevenlabs`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **Google Workspace** (`agent_signet.servers.google_workspace_mcp`: Drive with resumable uploads & sharing, Docs, Sheets, Calendar, Tasks, and generic `googleapis.com` APIs), **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`), **Gmail API v1** (`agent_signet.servers.gmail_mcp`), **Google Veo 3.1** (`agent_signet.servers.veo_mcp`), and **ElevenLabs TTS** (`agent_signet.servers.elevenlabs_mcp`).
 
 ---
 
@@ -96,7 +97,7 @@ Open **`http://127.0.0.1:8787/`** and authenticate with your mode-`0600` `admin.
 
 - **Account onboarding.** Connect OAuth2 PKCE or API-key accounts directly into the encrypted SQLite Vault (`/admin/api/oauth/start` and `/oauth/callback`). Built-in presets cover Gmail, GitHub, FreeAgent, Slack, Linear, and custom providers. Raw tokens never touch agent configs.
 - **Live judge switcher.** Change between `agy-cli`, `codex-cli`, `claude-cli`, `ollama`, and API providers with no restart, and run live alignment and browser-judge probes.
-- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
+- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, rotate or revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
 
 ---
 
@@ -131,7 +132,7 @@ agent-signet connect \
   --hub-url http://127.0.0.1:8787
 ```
 
-On macOS this stores the agent token in Keychain (`security`), on Windows in user-bound DPAPI (`CryptProtectData`), and on desktop Linux in `secret-tool`. On headless servers, pass `--token-file ~/.agent-signet/dev-agent.token` (mode `0600`) instead. Rotate an agent token anytime with `agent-signet rotate-token --id dev-agent --store-keychain`.
+On macOS this stores the agent token in Keychain (`security`), on Windows in user-bound DPAPI (`CryptProtectData`), on desktop Linux in `secret-tool`, and on headless Linux servers in `systemd-creds` (`LoadCredentialEncrypted=` / `$CREDENTIALS_DIRECTORY`, with a mode-`0600` `--token-file` fallback where systemd credentials aren't available). Rotate an agent token anytime with `agent-signet rotate-token --id dev-agent --store-keychain`.
 
 **4. Switch judges without a restart.**
 
@@ -145,11 +146,14 @@ agent-signet judge test
 **5. Optional: run Local Guard or host the Hub remotely.**
 
 ```bash
-# Workstation Local Guard daemon (macOS LaunchAgent + hooks)
-./deploy/install-mac-guard.sh
+# Workstation Local Guard daemon (macOS LaunchAgent + hooks using Keychain)
+SIGNET_TOKEN_KEYCHAIN=dev-agent ./deploy/install-mac-guard.sh
 
 # Or run directly on Linux/macOS
 agent-signet guard serve --host 127.0.0.1 --port 8788
+
+# On a Linux VPS: migrate Hermes profile tokens to systemd LoadCredentialEncrypted=
+./deploy/install-linux-systemd-creds.sh
 
 # Optional: forward a remote systemd-hosted Hub over SSH
 SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
@@ -170,7 +174,7 @@ SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
 
 ## Running tests
 
-Nineteen end-to-end tests cover the Hub, Vault, RBAC, leases, Code Mode, Local Guard, browser judge, Google Veo MCP, and Web Control Plane:
+Twenty-three end-to-end tests cover the Hub, Vault, RBAC, leases, Code Mode, Local Guard, browser judge, OS Keychain/DPAPI and `systemd-creds` token storage/rotation, Google Workspace/Veo/ElevenLabs MCP servers, and Web Control Plane:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
