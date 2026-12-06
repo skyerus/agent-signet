@@ -730,28 +730,28 @@ let judgeLoaded = false;
 const OAUTH_PRESETS = {
   'google-workspace': {
     integ: 'google-workspace',
-    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
     token: 'https://oauth2.googleapis.com/token',
     scopes: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/presentations https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/userinfo.email',
     style: 'post',
   },
   'google-drive': {
     integ: 'google-drive',
-    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
     token: 'https://oauth2.googleapis.com/token',
     scopes: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email',
     style: 'post',
   },
   'google-calendar': {
     integ: 'google-calendar',
-    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
     token: 'https://oauth2.googleapis.com/token',
     scopes: 'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email',
     style: 'post',
   },
   'google-gmail': {
     integ: 'google-gmail',
-    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
     token: 'https://oauth2.googleapis.com/token',
     scopes: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send',
     style: 'post',
