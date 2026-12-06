@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import http.client
 import json
 import os
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -164,41 +166,125 @@ def _load_config() -> tuple[str, str]:
     return hub_url, token
 
 
+class _KeepAliveClient:
+    """Zero-dependency HTTP/1.1 keep-alive client avoiding per-request TCP/SSH tunnel handshakes."""
+
+    def __init__(self, base_url: str, token: str) -> None:
+        parsed = urllib.parse.urlparse(base_url)
+        self._scheme = parsed.scheme or "http"
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._token = token
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _connect(self, timeout: float) -> http.client.HTTPConnection:
+        if self._conn is not None:
+            self._conn.timeout = timeout
+            if self._conn.sock is not None:
+                try:
+                    self._conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
+            return self._conn
+        if self._scheme == "https":
+            self._conn = http.client.HTTPSConnection(self._host, self._port, timeout=timeout)
+        else:
+            self._conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def request_json(
+        self, method: str, path: str, payload: dict[str, Any] | None = None, timeout: float = 200.0
+    ) -> dict[str, Any]:
+        full_path = f"{self._base_path}{path}"
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._token}",
+            "Connection": "keep-alive",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            conn = self._connect(timeout)
+            try:
+                conn.request(method, full_path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.will_close:
+                    self.close()
+                if resp.status >= 400:
+                    detail = raw.decode("utf-8", errors="replace")[:300]
+                    raise RuntimeError(f"HTTP {resp.status}: {detail}")
+                return json.loads(raw.decode("utf-8")) if raw else {}
+            except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
+                self.close()
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise
+        raise last_exc or RuntimeError("HTTP request failed")
+
+
 class CodeModeBridge:
     def __init__(self, hub_url: str, token: str) -> None:
         self.hub_url = hub_url
         self.token = token
+        self._http = _KeepAliveClient(hub_url, token)
         self._rpc_id = 1
         self._cache_expires = 0.0
         self._cached_tools: list[dict[str, Any]] = []
+        self._upstream_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._wire_index: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._toc_cache: tuple[float, list[str]] | None = None
 
     def _post(self, path: str, payload: dict[str, Any], timeout: float = 200.0) -> dict[str, Any]:
-        req = urllib.request.Request(
-            f"{self.hub_url}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json", "Authorization": f"Bearer {self.token}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return self._http.request_json("POST", path, payload=payload, timeout=timeout)
+
+    def _index_tools(self, tools: list[dict[str, Any]], expires_at: float) -> None:
+        for t in tools:
+            name = str(t.get("name") or "")
+            if name:
+                self._wire_index[name] = (expires_at, t)
 
     def fetch_downstream_tools(self, force: bool = False, upstream_filter: str = "") -> list[dict[str, Any]]:
+        now = time.monotonic()
         if upstream_filter:
+            key = upstream_filter.strip().lower()
+            if not force:
+                cached = self._upstream_cache.get(key)
+                if cached and now < cached[0]:
+                    return cached[1]
             self._rpc_id += 1
             res = self._post(
                 "/mcp",
                 {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {"upstream": upstream_filter}},
                 timeout=45,
             )
-            return list((res.get("result") or {}).get("tools") or [])
-        now = time.monotonic()
+            tools = list((res.get("result") or {}).get("tools") or [])
+            exp = now + 120.0
+            self._upstream_cache[key] = (exp, tools)
+            self._index_tools(tools, exp)
+            return tools
         if not force and self._cached_tools and now < self._cache_expires:
             return self._cached_tools
         self._rpc_id += 1
         res = self._post("/mcp", {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {}}, timeout=45)
         tools = list((res.get("result") or {}).get("tools") or [])
+        exp = now + 120.0
         self._cached_tools = tools
-        self._cache_expires = now + 60.0
+        self._cache_expires = exp
+        self._index_tools(tools, exp)
         return tools
 
     @staticmethod
@@ -226,45 +312,45 @@ class CodeModeBridge:
             parts = wire.split("__")
             if len(parts) >= 3:
                 upstream_filter = f"{parts[0]}/{parts[1]}"
-        # Check already-cached tools first; otherwise fetch ONLY the targeted upstream so we never wake unrelated servers!
-        for t in self._cached_tools:
-            if t.get("name") == wire:
-                return wire, t
+        # O(1) indexed cache lookup first; otherwise fetch ONLY the targeted upstream (cached 120s)
+        now = time.monotonic()
+        indexed = self._wire_index.get(wire)
+        if indexed and now < indexed[0]:
+            return wire, indexed[1]
         for t in self.fetch_downstream_tools(upstream_filter=upstream_filter):
             if t.get("name") == wire:
                 return wire, t
         return wire, None
 
     def _get(self, path: str, timeout: float = 2.0) -> dict[str, Any]:
-        req = urllib.request.Request(
-            f"{self.hub_url}{path}",
-            headers={"Accept": "application/json", "Authorization": f"Bearer {self.token}"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return self._http.request_json("GET", path, payload=None, timeout=timeout)
 
     def build_meta_tools(self) -> list[dict[str, Any]]:
         """Build the 2 fixed Code Mode MCP tools using fast <5ms /v1/toc (never blocks tools/list on slow upstreams)."""
         toc_lines: list[str] = []
-        try:
-            toc_res = self._get("/v1/toc", timeout=1.5)
-            for item in toc_res.get("accounts") or []:
-                scope = str(item.get("scope") or "").strip()
-                desc = str(item.get("description") or "").strip()
-                if scope:
-                    toc_lines.append(f"  - {scope}" + (f" ({desc})" if desc else ""))
-        except Exception:
-            # Fallback to cached or live downstream tools only if /v1/toc is unavailable on an older Hub
+        now = time.monotonic()
+        if self._toc_cache and now < self._toc_cache[0]:
+            toc_lines = list(self._toc_cache[1])
+        else:
             try:
-                counts: dict[str, int] = {}
-                for t in self.fetch_downstream_tools():
-                    integ, inst, _ = self._parse_wire(str(t.get("name") or ""))
-                    key = f"{integ}/{inst}" if integ else "default"
-                    counts[key] = counts.get(key, 0) + 1
-                toc_lines = [f"  - {k} ({v} tools)" for k, v in sorted(counts.items())]
+                toc_res = self._get("/v1/toc", timeout=1.5)
+                for item in toc_res.get("accounts") or []:
+                    scope = str(item.get("scope") or "").strip()
+                    desc = str(item.get("description") or "").strip()
+                    if scope:
+                        toc_lines.append(f"  - {scope}" + (f" ({desc})" if desc else ""))
+                self._toc_cache = (now + 15.0, list(toc_lines))
             except Exception:
-                toc_lines = []
+                # Fallback to cached or live downstream tools only if /v1/toc is unavailable on an older Hub
+                try:
+                    counts: dict[str, int] = {}
+                    for t in self.fetch_downstream_tools():
+                        integ, inst, _ = self._parse_wire(str(t.get("name") or ""))
+                        key = f"{integ}/{inst}" if integ else "default"
+                        counts[key] = counts.get(key, 0) + 1
+                    toc_lines = [f"  - {k} ({v} tools)" for k, v in sorted(counts.items())]
+                except Exception:
+                    toc_lines = []
 
         toc = "\n".join(toc_lines) if toc_lines else "  (no integrations assigned yet)"
 

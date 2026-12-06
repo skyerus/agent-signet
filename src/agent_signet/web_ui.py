@@ -1415,18 +1415,26 @@ function renderAudit() {
   ` : '<div class="empty">No matching audit events.</div>';
 }
 
+let refreshInFlight = false;
+let lastIntegrationsDigest = '';
+let lastAuditDigest = '';
+let lastEscalationsDigest = '';
+let lastObsDigest = '';
+
 async function refreshAll() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
   try {
-    const [health, judge, escs, agents, integrations, upstreams, audit, browserObs] = await Promise.all([
-      fetch('/healthz').then(r => r.json()),
-      api('/admin/api/judge'),
-      api('/admin/api/escalations?status=pending'),
-      api('/admin/api/agents'),
-      api('/admin/api/integrations'),
-      api('/admin/api/upstreams'),
-      api('/admin/api/audit?limit=80'),
-      api('/admin/api/browser/observations'),
-    ]);
+    const overview = await api('/admin/api/overview?audit_limit=80');
+    const health = overview.health || {};
+    const judge = overview.judge || {};
+    const escs = overview.escalations || { escalations: [] };
+    const agents = overview.agents || { agents: [] };
+    const integrations = overview.integrations || { integrations: [] };
+    const upstreams = overview.upstreams || { upstreams: [] };
+    const audit = overview.audit || { entries: [] };
+    const browserObs = overview.browser_observations || { observations: [] };
+
     const pill = document.getElementById('status-pill');
     pill.textContent = `Connected / ${health.judge_provider}${health.judge_model ? ' (' + health.judge_model + ')' : ''}`;
     pill.className = 'pill ok';
@@ -1455,40 +1463,48 @@ async function refreshAll() {
       judgeLoaded = true;
     }
 
-    const escEl = document.getElementById('escalations-list');
-    escEl.innerHTML = escs.escalations.length ? escs.escalations.map(e => `
-      <div class="card pending">
-        <div class="meta">
-          <strong>${escHtml(e.agent_id)}</strong>
-          <code>${escHtml(e.tool_uri)}</code>
-          <span>ID <code>${escHtml(e.id)}</code></span>
+    const escDigest = JSON.stringify(escs.escalations || []);
+    if (escDigest !== lastEscalationsDigest) {
+      lastEscalationsDigest = escDigest;
+      const escEl = document.getElementById('escalations-list');
+      escEl.innerHTML = escs.escalations.length ? escs.escalations.map(e => `
+        <div class="card pending">
+          <div class="meta">
+            <strong>${escHtml(e.agent_id)}</strong>
+            <code>${escHtml(e.tool_uri)}</code>
+            <span>ID <code>${escHtml(e.id)}</code></span>
+          </div>
+          <div><strong>Why flagged:</strong> ${escHtml(e.judge_reason)}</div>
+          ${e.user_summary ? `<div style="margin-top:4px;color:var(--muted);font-size:12.5px;">User context: ${escHtml(e.user_summary)}</div>` : ''}
+          <pre>${escHtml(JSON.stringify(e.tool_args, null, 2))}</pre>
+          <div class="row">
+            <button class="approve" onclick="resolveEsc('${escHtml(e.id)}', true)">Approve once</button>
+            <button class="deny" onclick="resolveEsc('${escHtml(e.id)}', false)">Deny</button>
+          </div>
         </div>
-        <div><strong>Why flagged:</strong> ${escHtml(e.judge_reason)}</div>
-        ${e.user_summary ? `<div style="margin-top:4px;color:var(--muted);font-size:12.5px;">User context: ${escHtml(e.user_summary)}</div>` : ''}
-        <pre>${escHtml(JSON.stringify(e.tool_args, null, 2))}</pre>
-        <div class="row">
-          <button class="approve" onclick="resolveEsc('${escHtml(e.id)}', true)">Approve once</button>
-          <button class="deny" onclick="resolveEsc('${escHtml(e.id)}', false)">Deny</button>
-        </div>
-      </div>
-    `).join('') : '<div class="empty">No pending escalations. Aligned actions are auto-approving cleanly.</div>';
+      `).join('') : '<div class="empty">No pending escalations. Aligned actions are auto-approving cleanly.</div>';
+    }
 
     const obsList = browserObs.observations || [];
     document.getElementById('browser-status').textContent = `${obsList.length} cached session(s)`;
-    const bEl = document.getElementById('browser-obs-list');
-    bEl.innerHTML = obsList.length ? `<div class="grid2">` + obsList.map(o => `
-      <div class="card">
-        <div class="meta">
-          <span class="tag browser">${escHtml(o.scope_key)}</span>
-          <code>page:${escHtml(o.page_id)}</code>
-          <span>${o.age_seconds}s ago</span>
+    const obsDigest = JSON.stringify(obsList);
+    if (obsDigest !== lastObsDigest) {
+      lastObsDigest = obsDigest;
+      const bEl = document.getElementById('browser-obs-list');
+      bEl.innerHTML = obsList.length ? `<div class="grid2">` + obsList.map(o => `
+        <div class="card">
+          <div class="meta">
+            <span class="tag browser">${escHtml(o.scope_key)}</span>
+            <code>page:${escHtml(o.page_id)}</code>
+            <span>${o.age_seconds}s ago</span>
+          </div>
+          <div style="font-size:13px;word-break:break-all;">${escHtml(o.url || '(no URL yet)')}</div>
+          <div style="font-size:12px;color:var(--subtle);margin-top:4px;">
+            DOM elements: ${o.element_count} / Screenshot: ${o.has_screenshot ? 'cached (' + escHtml(o.capture_sha256.slice(0,8)) + ')' : 'none'}
+          </div>
         </div>
-        <div style="font-size:13px;word-break:break-all;">${escHtml(o.url || '(no URL yet)')}</div>
-        <div style="font-size:12px;color:var(--subtle);margin-top:4px;">
-          DOM elements: ${o.element_count} / Screenshot: ${o.has_screenshot ? 'cached (' + escHtml(o.capture_sha256.slice(0,8)) + ')' : 'none'}
-        </div>
-      </div>
-    `).join('') + `</div>` : '<div class="empty">No active browser snapshots or captures cached (90s ephemeral TTL).</div>';
+      `).join('') + `</div>` : '<div class="empty">No active browser snapshots or captures cached (90s ephemeral TTL).</div>';
+    }
 
     agentsCache = agents.agents || [];
     upstreamsCache = upstreams.upstreams || [];
@@ -1501,37 +1517,53 @@ async function refreshAll() {
       }
     }
 
-    const upByInteg = {};
-    for (const u of upstreamsCache) {
-      (upByInteg[u.integration_id] = upByInteg[u.integration_id] || []).push(u);
-    }
-    const intEl = document.getElementById('integrations-list');
-    intEl.innerHTML = `<div class="grid2">` + integrations.integrations.map(i => {
-      const insts = upByInteg[i.id] || [];
-      return `
-        <div class="card">
-          <div class="meta">
-            <strong>${escHtml(i.display_name)}</strong>
-            <code>mcp:${escHtml(i.id)}</code>
-            <span class="tag cap">${escHtml(i.source)}</span>
+    const intDigest = JSON.stringify([integrations.integrations || [], upstreamsCache.map(u => [u.integration_id, u.id])]);
+    if (intDigest !== lastIntegrationsDigest) {
+      lastIntegrationsDigest = intDigest;
+      const upByInteg = {};
+      for (const u of upstreamsCache) {
+        (upByInteg[u.integration_id] = upByInteg[u.integration_id] || []).push(u);
+      }
+      const intEl = document.getElementById('integrations-list');
+      intEl.innerHTML = `<div class="grid2">` + integrations.integrations.map(i => {
+        const insts = upByInteg[i.id] || [];
+        return `
+          <div class="card">
+            <div class="meta">
+              <strong>${escHtml(i.display_name)}</strong>
+              <code>mcp:${escHtml(i.id)}</code>
+              <span class="tag cap">${escHtml(i.source)}</span>
+            </div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">${escHtml(i.description || '')}</div>
+            ${i.plain_english_guidance ? `<div style="font-size:12.5px;color:var(--subtle);margin-bottom:6px;">${escHtml(i.plain_english_guidance)}</div>` : ''}
+            <div style="font-size:12px;color:var(--subtle);">Active instances: ${insts.length ? insts.map(u => `<code>${escHtml(u.id)}</code>`).join(', ') : 'none yet'}</div>
           </div>
-          <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">${escHtml(i.description || '')}</div>
-          ${i.plain_english_guidance ? `<div style="font-size:12.5px;color:var(--subtle);margin-bottom:6px;">${escHtml(i.plain_english_guidance)}</div>` : ''}
-          <div style="font-size:12px;color:var(--subtle);">Active instances: ${insts.length ? insts.map(u => `<code>${escHtml(u.id)}</code>`).join(', ') : 'none yet'}</div>
-        </div>
-      `;
-    }).join('') + `</div>`;
+        `;
+      }).join('') + `</div>`;
+    }
 
-    auditCache = audit.entries || [];
-    renderAudit();
+    const entries = audit.entries || [];
+    const auditDigest = JSON.stringify(entries.map(r => [r.id, r.decision, r.latency_ms]));
+    if (auditDigest !== lastAuditDigest) {
+      lastAuditDigest = auditDigest;
+      auditCache = entries;
+      renderAudit();
+    }
   } catch (err) {
     document.getElementById('status-pill').textContent = 'Auth required';
     document.getElementById('status-pill').className = 'pill';
+  } finally {
+    refreshInFlight = false;
   }
 }
 
-if (tokenInput.value) refreshAll();
-setInterval(() => { if (tokenInput.value) refreshAll(); }, 4000);
+if (tokenInput.value && !document.hidden) refreshAll();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && tokenInput.value) refreshAll();
+});
+setInterval(() => {
+  if (!document.hidden && tokenInput.value) refreshAll();
+}, 10000);
 </script>
 </body>
 </html>

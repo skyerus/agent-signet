@@ -303,18 +303,43 @@ def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[st
     return url, title, elements
 
 
+_VALID_PAGE_URL_RE = re.compile(
+    r"^(?:https?://|about:|chrome://|chrome-extension://|edge://|file://|data:|blob:|view-source:)",
+    re.IGNORECASE,
+)
+
+
 def parse_pages_list(text: str) -> dict[str, dict[str, Any]]:
-    """Extract {page_id: {url, title, selected}} from chrome_devtools list_pages output."""
+    """Extract {page_id: {url, title, selected}} from chrome_devtools list_pages / ## Pages output."""
     pages: dict[str, dict[str, Any]] = {}
     if not text:
         return pages
+
+    # Prefer the explicit `## Pages` section when embedded in a larger tool output
+    lines = text.splitlines()
+    in_pages_section = False
+    section_lines: list[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped.lower().startswith("## pages"):
+            in_pages_section = True
+            continue
+        if in_pages_section:
+            if stripped.startswith("## "):
+                break
+            section_lines.append(ln)
+    scan_lines = section_lines if section_lines else lines
+
     # Format e.g.: `0: https://example.com [selected]` or `1: about:blank`
     line_re = re.compile(r"^\s*(\d+):\s+(\S+)(.*)$")
-    for line in text.splitlines():
+    for line in scan_lines:
         m = line_re.match(line)
         if not m:
             continue
-        pid, url, rest = m.group(1), m.group(2), m.group(3) or ""
+        pid, raw_url, rest = m.group(1), m.group(2), m.group(3) or ""
+        url = raw_url.strip("<>()[]\"',")
+        if not _VALID_PAGE_URL_RE.match(url):
+            continue
         pages[pid] = {
             "url": url,
             "selected": "[selected]" in rest.lower(),
@@ -422,12 +447,15 @@ class BrowserObservationStore:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._obs: dict[tuple[str, str], BrowserObservation] = {}
-        self._pages_by_scope: dict[str, dict[str, dict[str, Any]]] = {}
+        self._pages_by_scope: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
 
     def _prune_locked(self, now: float) -> None:
         expired = [k for k, v in self._obs.items() if (now - v.updated_at) > self._ttl]
         for k in expired:
             self._obs.pop(k, None)
+        expired_scopes = [sc for sc, (ts, _) in self._pages_by_scope.items() if (now - ts) > self._ttl]
+        for sc in expired_scopes:
+            self._pages_by_scope.pop(sc, None)
 
     def record(
         self,
@@ -449,9 +477,33 @@ class BrowserObservationStore:
         with self._lock:
             self._prune_locked(now)
             if pages:
-                merged_pages = dict(self._pages_by_scope.get(scope) or {})
-                merged_pages.update(pages)
-                self._pages_by_scope[scope] = merged_pages
+                # Replace with authoritative live page list so closed/reused tabs cannot stay poisoned
+                clean_pages = dict(pages)
+                self._pages_by_scope[scope] = (now, clean_pages)
+                # Drop observations for closed numeric tabs that no longer exist
+                for sc, old_pid in list(self._obs.keys()):
+                    if sc == scope and old_pid.isdigit() and old_pid not in clean_pages:
+                        self._obs.pop((sc, old_pid), None)
+                # Sync URLs on every live tab; invalidate stale DOM elements if a tab navigated
+                for tab_pid, pinfo in clean_pages.items():
+                    tab_url = str(pinfo.get("url") or "").strip()
+                    if not tab_url:
+                        continue
+                    tab_obs = self._obs.get((scope, tab_pid))
+                    if tab_obs is None:
+                        tab_obs = BrowserObservation(scope_key=scope, page_id=tab_pid, url=tab_url, updated_at=now)
+                        self._obs[(scope, tab_pid)] = tab_obs
+                    else:
+                        if tab_obs.url and tab_obs.url != tab_url:
+                            tab_obs.elements = {}
+                            tab_obs.title = ""
+                        tab_obs.url = tab_url
+                        tab_obs.updated_at = now
+                # If caller passed page_id="default" (e.g. new_page/list_pages), bind to the [selected] tab if present
+                if pid == "default":
+                    selected_pid = next((k for k, v in clean_pages.items() if v.get("selected")), "")
+                    if selected_pid:
+                        pid = selected_pid
 
             obs = self._obs.get((scope, pid))
             if obs is None:
@@ -459,14 +511,17 @@ class BrowserObservationStore:
                 self._obs[(scope, pid)] = obs
 
             if url:
+                if obs.url and obs.url != url and not elements:
+                    obs.elements = {}
+                    obs.title = ""
                 obs.url = url
             if title:
                 obs.title = title
             if elements:
                 obs.elements = dict(elements)
             if pages:
-                obs.pages = dict(self._pages_by_scope.get(scope) or {})
-                if pid in pages and pages[pid].get("url") and not obs.url:
+                obs.pages = dict(self._pages_by_scope.get(scope, (now, {}))[1])
+                if pid in pages and pages[pid].get("url"):
                     obs.url = str(pages[pid]["url"])
             if screenshot_b64:
                 obs.screenshot_b64 = screenshot_b64
@@ -489,19 +544,34 @@ class BrowserObservationStore:
             obs = self._obs.get((scope, pid))
             if obs is not None:
                 return obs
-            # Fallback to default page_id or most recently updated observation in this scope
+            # If caller named a specific tab ID, check authoritative page table first — NEVER leak a different tab's URL!
+            scoped_pages = self._pages_by_scope.get(scope)
+            if scoped_pages and pid in scoped_pages[1]:
+                pinfo = scoped_pages[1][pid]
+                return BrowserObservation(
+                    scope_key=scope,
+                    page_id=pid,
+                    url=str(pinfo.get("url") or ""),
+                    pages=dict(scoped_pages[1]),
+                    updated_at=scoped_pages[0],
+                )
             default_obs = self._obs.get((scope, "default"))
             if default_obs is not None:
                 return default_obs
-            candidates = [v for (sc, _), v in self._obs.items() if sc == scope]
-            if candidates:
-                return max(candidates, key=lambda v: v.updated_at)
+            # Only fall back to most recently updated observation when no specific tab ID was requested
+            if pid == "default":
+                candidates = [v for (sc, _), v in self._obs.items() if sc == scope]
+                if candidates:
+                    return max(candidates, key=lambda v: v.updated_at)
             return None
 
     def get_page_info(self, scope_key: str, page_id: str) -> dict[str, Any]:
+        now = time.time()
         scope = (scope_key or "default").strip()
         with self._lock:
-            pages = self._pages_by_scope.get(scope) or {}
+            self._prune_locked(now)
+            entry = self._pages_by_scope.get(scope)
+            pages = entry[1] if entry else {}
             return dict(pages.get(str(page_id)) or {})
 
     def list_summaries(self) -> list[dict[str, Any]]:

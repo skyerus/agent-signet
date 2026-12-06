@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -139,3 +143,104 @@ class ExecutionContextStore:
         dead = [k for k, (exp, _) in self._contexts.items() if exp <= now]
         for k in dead:
             self._contexts.pop(k, None)
+
+
+def compute_image_sha256(b64_data: str) -> str:
+    """Compute SHA-256 hex digest of a base64-encoded image payload."""
+    try:
+        raw = base64.b64decode(b64_data, validate=False)
+    except Exception:
+        raw = b64_data.encode("ascii", errors="ignore")
+    return hashlib.sha256(raw).hexdigest()
+
+
+class ImageBlobCache:
+    """
+    Thread-safe ephemeral content-addressed cache for trusted user_images.
+
+    Eliminates repeated multi-MB base64 uploads over SSH/HTTP on consecutive hook calls
+    by letting hooks send 64-byte SHA-256 refs after the first upload. If a ref is
+    missing (e.g. after server restart or TTL eviction), callers report `missing_refs`
+    so the hook transparently re-uploads once (100% fail-closed).
+    """
+
+    def __init__(self, max_items: int = 64, ttl_seconds: float = 3600.0) -> None:
+        self._max_items = max_items
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._blobs: OrderedDict[str, tuple[float, dict[str, str]]] = OrderedDict()
+        self.instance_id: str = secrets.token_hex(8)
+
+    def _prune_locked(self, now: float) -> None:
+        dead = [h for h, (exp, _) in self._blobs.items() if exp <= now]
+        for h in dead:
+            self._blobs.pop(h, None)
+
+    def put_images(self, images: list[dict[str, str]] | None) -> list[str]:
+        """Store images by SHA-256 and return their digests."""
+        if not images:
+            return []
+        now = time.monotonic()
+        hashes: list[str] = []
+        with self._lock:
+            self._prune_locked(now)
+            for item in images:
+                if not isinstance(item, dict):
+                    continue
+                mime = str(item.get("mime_type") or "").strip().lower()
+                data = str(item.get("data") or "").strip()
+                if not mime.startswith("image/") or not data:
+                    continue
+                digest = compute_image_sha256(data)
+                self._blobs[digest] = (now + self._ttl, {"mime_type": mime, "data": data})
+                self._blobs.move_to_end(digest)
+                hashes.append(digest)
+            while len(self._blobs) > self._max_items:
+                self._blobs.popitem(last=False)
+        return hashes
+
+    def resolve_and_merge(
+        self,
+        inline_images: list[dict[str, str]] | None,
+        image_refs: list[str] | None,
+    ) -> tuple[list[dict[str, str]], list[str], list[str]]:
+        """
+        Ingest any inline images and resolve any SHA-256 refs.
+
+        Returns `(combined_images, cached_hashes, missing_refs)` preserving ref order.
+        """
+        uploaded_hashes = self.put_images(inline_images)
+        now = time.monotonic()
+        resolved: list[dict[str, str]] = []
+        seen: set[str] = set()
+        missing: list[str] = []
+
+        with self._lock:
+            self._prune_locked(now)
+            for ref in image_refs or []:
+                h = str(ref or "").strip().lower()
+                if not h or h in seen:
+                    continue
+                entry = self._blobs.get(h)
+                if entry is None:
+                    missing.append(h)
+                    continue
+                exp, blob = entry
+                if exp <= now:
+                    self._blobs.pop(h, None)
+                    missing.append(h)
+                    continue
+                self._blobs.move_to_end(h)
+                resolved.append(dict(blob))
+                seen.add(h)
+
+            for h in uploaded_hashes:
+                if h in seen:
+                    continue
+                entry = self._blobs.get(h)
+                if entry is not None:
+                    resolved.append(dict(entry[1]))
+                    seen.add(h)
+
+        all_cached = list(dict.fromkeys([*(r for r in (image_refs or []) if str(r).strip().lower() in seen), *uploaded_hashes]))
+        return resolved, all_cached, missing

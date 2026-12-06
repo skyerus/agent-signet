@@ -35,6 +35,7 @@ from urllib.parse import urlparse
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
 from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_pages_list
+from .leases import ImageBlobCache
 
 GUARD_SYSTEM_PROMPT = """You are a strict local security guardian for a developer's AI coding assistant (similar to Codex Guardian).
 You receive ONLY:
@@ -354,6 +355,7 @@ class LocalGuardEngine:
         self.judge = AlignmentJudge(resolved)
         self.browser = BrowserJudgeEngine(self.judge)
         self.denials = PriorDenialMemory(persist_path=config_path.with_name("guard_denials.json"))
+        self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
 
     def _load_persisted_config(self) -> dict[str, Any]:
         if not self.config_path.is_file():
@@ -685,11 +687,14 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
 
         def _send_json(self, status: int, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
@@ -733,7 +738,28 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
             if path == "/v1/guard/evaluate":
                 tool_name = str(body.get("tool_name") or "")
                 raw_imgs = body.get("user_images")
-                user_images = [i for i in raw_imgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_imgs, list) else None
+                inline_imgs = [i for i in raw_imgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_imgs, list) else []
+                raw_refs = body.get("user_image_refs")
+                img_refs = [str(r).strip().lower() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else []
+                cached_hashes: list[str] = []
+                if inline_imgs or img_refs:
+                    resolved_imgs, cached_hashes, missing_refs = engine.image_cache.resolve_and_merge(inline_imgs, img_refs)
+                    if missing_refs:
+                        self._send_json(
+                            200,
+                            {
+                                "decision": "ask",
+                                "stage": "image_cache_miss",
+                                "needs_images": missing_refs,
+                                "server_instance_id": engine.image_cache.instance_id,
+                                "reason": "Re-uploading uncached user images.",
+                                "latency_ms": 0,
+                            },
+                        )
+                        return
+                    user_images: list[dict[str, str]] | None = resolved_imgs or None
+                else:
+                    user_images = None
                 result = engine.evaluate(
                     tool_name=tool_name,
                     tool_args=body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {},
@@ -746,6 +772,9 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     artifact_dir=str(body.get("artifact_dir") or ""),
                     preceding_assistant_proposal=str(body.get("preceding_assistant_proposal") or ""),
                 )
+                if cached_hashes:
+                    result["cached_image_hashes"] = cached_hashes
+                    result["server_instance_id"] = engine.image_cache.instance_id
                 print(
                     f"[guard] tool={tool_name} stage={result.get('stage')} decision={result.get('decision')} "
                     f"latency={result.get('latency_ms')}ms reason={str(result.get('reason') or '')[:140]}",

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ def builtin_integrations_dir() -> Path:
 
 
 class IntegrationRegistry:
-    """Loads built-in and user-local declarative integration manifests."""
+    """Loads built-in and user-local declarative integration manifests (mtime-cached)."""
 
     def __init__(self, data_dir: Path, extra_dirs: list[Path] | None = None) -> None:
         self._data_dir = data_dir
@@ -37,6 +38,9 @@ class IntegrationRegistry:
         env_dir = os.environ.get("SIGNET_INTEGRATIONS_DIR", "").strip()
         if env_dir:
             self._extra_dirs.append(Path(env_dir).expanduser())
+        self._lock = threading.Lock()
+        self._cache_sig: tuple[tuple[str, int], ...] | None = None
+        self._cache_by_id: dict[str, dict[str, Any]] = {}
 
     @property
     def user_dir(self) -> Path:
@@ -49,29 +53,46 @@ class IntegrationRegistry:
         dirs.append(("user", self._user_dir))
         return dirs
 
-    def list_all(self) -> list[dict[str, Any]]:
-        merged: dict[str, dict[str, Any]] = {}
-        for source, directory in self._search_dirs():
-            if not directory.is_dir():
-                continue
-            for path in sorted(directory.glob("*.json")):
-                try:
-                    data = json.loads(path.read_text("utf-8"))
-                    if not isinstance(data, dict) or not data.get("id"):
-                        continue
-                    data = dict(data)
-                    data["source"] = source
-                    data["protocol"] = str(data.get("protocol") or "mcp")
-                    merged[str(data["id"])] = data
-                except Exception:
+    def _dir_signature(self) -> tuple[tuple[str, int], ...]:
+        sig: list[tuple[str, int]] = []
+        for _, directory in self._search_dirs():
+            try:
+                st = directory.stat()
+                sig.append((str(directory), st.st_mtime_ns))
+            except OSError:
+                sig.append((str(directory), -1))
+        return tuple(sig)
+
+    def _load_index(self) -> dict[str, dict[str, Any]]:
+        sig = self._dir_signature()
+        with self._lock:
+            if self._cache_sig == sig:
+                return self._cache_by_id
+            merged: dict[str, dict[str, Any]] = {}
+            for source, directory in self._search_dirs():
+                if not directory.is_dir():
                     continue
-        return [merged[k] for k in sorted(merged.keys())]
+                for path in sorted(directory.glob("*.json")):
+                    try:
+                        data = json.loads(path.read_text("utf-8"))
+                        if not isinstance(data, dict) or not data.get("id"):
+                            continue
+                        data = dict(data)
+                        data["source"] = source
+                        data["protocol"] = str(data.get("protocol") or "mcp")
+                        merged[str(data["id"])] = data
+                    except Exception:
+                        continue
+            self._cache_sig = sig
+            self._cache_by_id = merged
+            return merged
+
+    def list_all(self) -> list[dict[str, Any]]:
+        idx = self._load_index()
+        return [idx[k] for k in sorted(idx.keys())]
 
     def get(self, integration_id: str) -> dict[str, Any] | None:
-        for item in self.list_all():
-            if item["id"] == integration_id:
-                return item
-        return None
+        return self._load_index().get(integration_id)
 
     def save_user_manifest(self, manifest: dict[str, Any]) -> dict[str, Any]:
         """Validate and persist a custom integration manifest in the user's local integrations dir."""
@@ -94,4 +115,6 @@ class IntegrationRegistry:
         out_path = self._user_dir / f"{iid}.json"
         out_path.write_text(json.dumps(cleaned, indent=2) + "\n", encoding="utf-8")
         cleaned["source"] = "user"
+        with self._lock:
+            self._cache_sig = None
         return cleaned

@@ -24,7 +24,7 @@ from .browser import HAS_PIL, BrowserJudgeEngine, parse_a11y_snapshot, parse_pag
 from .crypto import SecretBox, load_or_create_master_key
 from .escalations import EscalationManager
 from .guard import PriorDenialMemory
-from .leases import ExecutionContextStore, LeaseStore
+from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
 from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address
 from .registry import IntegrationRegistry
 from .storage import SignetStore
@@ -138,6 +138,7 @@ class SignetContext:
         self.registry = IntegrationRegistry(data_dir=data_dir)
         self.leases = LeaseStore(default_ttl_seconds=lease_ttl_seconds)
         self.exec_contexts = ExecutionContextStore(default_ttl_seconds=90.0)
+        self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
 
         if judge_config is not None:
             resolved_judge = judge_config
@@ -194,19 +195,25 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
         def _send_json(self, status: int, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _send_html(self, status: int, html: str) -> None:
             body = html.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _bearer_token(self) -> str:
             auth = self.headers.get("Authorization") or ""
@@ -285,6 +292,51 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             if path.startswith("/admin/api/"):
                 if not self._require_admin():
+                    return
+                if path == "/admin/api/overview":
+                    jcfg = ctx.judge.config
+                    limit = int((qs.get("audit_limit") or ["80"])[0])
+                    integrations_list = ctx.registry.list_all()
+                    accounts_list = ctx.store.list_accounts()
+                    upstreams_list = ctx.store.list_upstreams()
+                    agents_list = ctx.store.list_agents()
+                    pending_escs = ctx.store.list_escalations(status="pending")
+                    obs_summaries = ctx.browser.observations.list_summaries()
+                    self._send_json(
+                        200,
+                        {
+                            "health": {
+                                "status": "ok",
+                                "service": "agent-signet",
+                                "judge_provider": jcfg.provider,
+                                "judge_model": jcfg.model,
+                                "vision_crosshair": HAS_PIL,
+                                "integrations": len(integrations_list),
+                                "accounts": len(accounts_list),
+                                "upstreams": len(upstreams_list),
+                                "agents": len(agents_list),
+                                "pending_escalations": len(pending_escs),
+                                "browser_observations": len(obs_summaries),
+                                "active_stdio_upstreams": ctx.upstreams.active_stdio_count(),
+                            },
+                            "judge": {
+                                "judge": jcfg.to_public_dict(),
+                                "available_providers": detect_available_providers(),
+                            },
+                            "escalations": {"escalations": pending_escs},
+                            "agents": {"agents": agents_list},
+                            "integrations": {
+                                "integrations": integrations_list,
+                                "user_dir": str(ctx.registry.user_dir),
+                            },
+                            "upstreams": {"upstreams": upstreams_list},
+                            "audit": {"entries": ctx.store.list_audit(limit=limit)},
+                            "browser_observations": {
+                                "vision_crosshair": HAS_PIL,
+                                "observations": obs_summaries,
+                            },
+                        },
+                    )
                     return
                 if path == "/admin/api/judge":
                     self._send_json(
@@ -641,7 +693,34 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
             user_messages = body.get("user_messages") if isinstance(body.get("user_messages"), list) else []
             raw_uimgs = body.get("user_images")
-            user_images = [i for i in raw_uimgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_uimgs, list) else None
+            inline_uimgs = [i for i in raw_uimgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_uimgs, list) else []
+            raw_urefs = body.get("user_image_refs")
+            urefs = [str(r).strip().lower() for r in raw_urefs if str(r or "").strip()] if isinstance(raw_urefs, list) else []
+            cached_image_hashes: list[str] = []
+            if inline_uimgs or urefs:
+                resolved_uimgs, cached_image_hashes, missing_refs = ctx.image_cache.resolve_and_merge(inline_uimgs, urefs)
+                if missing_refs:
+                    self._send_json(
+                        200,
+                        {
+                            "decision": "ask",
+                            "tier": "image_cache_miss",
+                            "needs_images": missing_refs,
+                            "server_instance_id": ctx.image_cache.instance_id,
+                            "reason": "Re-uploading uncached user images.",
+                        },
+                    )
+                    return
+                user_images: list[dict[str, str]] | None = resolved_uimgs or None
+            else:
+                user_images = None
+
+            def _with_img_meta(resp_dict: dict[str, Any]) -> dict[str, Any]:
+                if cached_image_hashes:
+                    resp_dict["cached_image_hashes"] = cached_image_hashes
+                    resp_dict["server_instance_id"] = ctx.image_cache.instance_id
+                return resp_dict
+
             conversation_id = str(body.get("conversation_id") or "").strip()
             execution_id = str(body.get("execution_id") or "").strip()
             preceding_assistant_proposal = str(body.get("preceding_assistant_proposal") or "").strip()
@@ -673,13 +752,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx.store.record_audit(agent["id"], "evaluate", "mcp:signet/codemode:signet_execute", "allow", "Registered ephemeral Code Mode execution context; nested writes will be judged per call.", "codemode_exec", latency)
                 self._send_json(
                     200,
-                    {
-                        "decision": "allow",
-                        "tier": "codemode_exec",
-                        "execution_id": exec_id,
-                        "reason": "Code Mode execution context registered; every nested write call will be judged individually.",
-                        "tool_uri": "mcp:signet/codemode:signet_execute",
-                    },
+                    _with_img_meta(
+                        {
+                            "decision": "allow",
+                            "tier": "codemode_exec",
+                            "execution_id": exec_id,
+                            "reason": "Code Mode execution context registered; every nested write call will be judged individually.",
+                            "tool_uri": "mcp:signet/codemode:signet_execute",
+                        }
+                    ),
                 )
                 return
 
@@ -697,13 +778,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             parsed_addr = parse_tool_address(tool_name)
             tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
-            policy = evaluate_rbac_and_tier(agent["grants"], tool_name, registry=ctx.registry, tool_meta=tool_meta)
+            policy = evaluate_rbac_and_tier(
+                agent["grants"], tool_name, registry=ctx.registry, tool_meta=tool_meta, tool_args=tool_args
+            )
             uri = policy.address.canonical_uri
 
             if not policy.allowed_by_rbac:
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "deny", policy.reason, "rbac", latency, tool_args)
-                self._send_json(200, {"decision": "deny", "tier": "rbac", "reason": policy.reason, "tool_uri": uri})
+                self._send_json(200, _with_img_meta({"decision": "deny", "tier": "rbac", "reason": policy.reason, "tool_uri": uri}))
                 return
 
             if policy.tier == "silent_allow":
@@ -712,7 +795,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "allow", policy.reason, "silent_allow", latency, tool_args)
                 self._send_json(
                     200,
-                    {"decision": "allow", "tier": "silent_allow", "reason": policy.reason, "lease_ttl_seconds": 30, "tool_uri": uri},
+                    _with_img_meta(
+                        {"decision": "allow", "tier": "silent_allow", "reason": policy.reason, "lease_ttl_seconds": 30, "tool_uri": uri}
+                    ),
                 )
                 return
 
@@ -779,7 +864,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "allow", verdict_reason, tier_label, latency, tool_args)
                 self._send_json(
                     200,
-                    {"decision": "allow", "tier": tier_label, "reason": verdict_reason, "lease_ttl_seconds": 30, "tool_uri": uri},
+                    _with_img_meta(
+                        {"decision": "allow", "tier": tier_label, "reason": verdict_reason, "lease_ttl_seconds": 30, "tool_uri": uri}
+                    ),
                 )
                 return
 
@@ -787,7 +874,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "deny", verdict_reason, tier_label, latency, tool_args)
-                self._send_json(200, {"decision": "deny", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri})
+                self._send_json(200, _with_img_meta({"decision": "deny", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri}))
                 return
 
             if esc_mode == "conversational_deny":
@@ -798,14 +885,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 )
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "deny", conv_reason, tier_label, latency, tool_args)
-                self._send_json(200, {"decision": "deny", "tier": tier_label, "reason": conv_reason, "tool_uri": uri})
+                self._send_json(200, _with_img_meta({"decision": "deny", "tier": tier_label, "reason": conv_reason, "tool_uri": uri}))
                 return
 
             if esc_mode == "harness_ask":
                 ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "ask", verdict_reason, tier_label, latency, tool_args)
-                self._send_json(200, {"decision": "ask", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri})
+                self._send_json(200, _with_img_meta({"decision": "ask", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri}))
                 return
 
             user_summary = " | ".join(str(m).strip()[:120] for m in user_messages[-3:] if str(m).strip())
@@ -935,7 +1022,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
                 parsed_addr = parse_tool_address(vname)
                 tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
-                policy = evaluate_rbac_and_tier(agent["grants"], vname, registry=ctx.registry, tool_meta=tool_meta)
+                policy = evaluate_rbac_and_tier(
+                    agent["grants"], vname, registry=ctx.registry, tool_meta=tool_meta, tool_args=args
+                )
                 addr = policy.address
                 uri = addr.canonical_uri
 
@@ -1155,6 +1244,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     account_id=body.get("account_id"),
                     description=str(body.get("description") or (manifest or {}).get("description") or ""),
                 )
+                ctx.upstreams.invalidate_tool_cache(up["id"])
                 self._send_json(200, {"upstream": up})
                 return
 
