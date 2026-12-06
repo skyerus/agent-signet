@@ -1,11 +1,15 @@
-# Agent Signet
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+  <img alt="Agent Signet" src="assets/logo-dark.svg" width="260">
+</picture>
 
 [![CI](https://github.com/skyerus/agent-signet/actions/workflows/ci.yml/badge.svg)](https://github.com/skyerus/agent-signet/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-11151b?style=flat-square&labelColor=0b0e12)
 ![Zero dependencies](https://img.shields.io/badge/dependencies-zero-11151b?style=flat-square&labelColor=0b0e12)
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-11151b?style=flat-square&labelColor=0b0e12)
 
-Self-hosted credential vault and conversation-grounded alignment judge for AI agents.
+**Self-hosted credential vault and conversation-grounded alignment judge for AI agents.**
 
 Connect your accounts once, keep every agent sandbox secretless, and judge every write against what you actually said. Works across Antigravity, Codex, Claude Code, Hermes, OpenClaw, and T3 Code.
 
@@ -68,35 +72,7 @@ Run everything on a single workstation, or host the Hub on a Linux server so bot
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  subgraph Harnesses["01 / Agent harnesses"]
-    I["Interactive harnesses\nAntigravity, Codex, Claude, T3 Code"]
-    H["Headless agents\nCron, CI, containers, Hermes"]
-  end
-
-  subgraph LocalGate["02 / Local gate and Code Mode"]
-    LG["Local Guard :8788\nStage A fast path + hard rails\nStage B remote SSH & browser judge"]
-    CM["Code Mode bridge\nsignet_search / signet_execute\nAST Python sandbox"]
-  end
-
-  subgraph Hub["03 / Signet Hub :8787 (localhost or server)"]
-    TOC["/v1/toc\nSQLite account ToC"]
-    EVAL["/v1/evaluate & /v1/browser/*\nBinary RBAC + 30s / 15s leases\nDefault: conversational_deny"]
-    MCP["/mcp + Encrypted Vault\nConsumes lease, injects secrets"]
-  end
-
-  J["Shared Alignment Judge\nagy-cli / codex-cli / claude-cli / ollama / API\nUSER_EXPLICIT messages only"]
-  UP["Upstream accounts\nGmail, GitHub, FreeAgent, Supabase, Netlify + 9 more"]
-
-  I -->|"remote SSH / browser"| LG
-  I -->|"signet_* MCP"| CM
-  CM -->|"HTTP loopback or tunnel"| Hub
-  H -->|"0600 token (loopback or tunnel)"| Hub
-  LG -.->|"Stage B"| J
-  EVAL -.->|"writes & browser actions"| J
-  MCP -->|"OAuth2 / API keys stay in Hub"| UP
-```
+![Agent Signet architecture diagram showing interactive harnesses routing remote shell and browser calls to the optional Local Guard on port 8788, account calls through the Code Mode bridge to the Signet Hub on port 8787 (localhost or remote server), headless agents connecting with 0600 tokens, and the Hub managing the encrypted Vault, RBAC, Code Mode, leases, and upstream accounts behind one shared Alignment Judge engine.](assets/architecture.svg)
 
 ### Integration ontology: `mcp:<integration>/<instance>:<tool>`
 
