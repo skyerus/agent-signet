@@ -446,8 +446,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     default_t = (manifest or {}).get("default_transport") or {}
                     transport = str(flow.get("transport") or default_t.get("type") or "http")
                     ucfg = dict(flow.get("upstream_config") or {})
-                    if not ucfg and default_t.get("url"):
-                        ucfg = {"url": default_t["url"]}
+                    if not ucfg:
+                        if transport == "stdio" and default_t.get("command"):
+                            ucfg = {
+                                "command": default_t["command"],
+                                "args": list(default_t.get("args") or []),
+                            }
+                        elif default_t.get("url"):
+                            ucfg = {"url": default_t["url"]}
                     ctx.store.upsert_upstream(
                         integration_id=integ,
                         instance_id=inst,
