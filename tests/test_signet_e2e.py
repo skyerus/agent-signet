@@ -635,6 +635,40 @@ for line in sys.stdin:
         )
         self.assertFalse(replay_verify["valid"])
 
+        # 3c. Synthetic Antigravity `toolSummary` in evaluate args must not break MCP verify-lease
+        _, ev_summary = http_json(
+            f"{self.base_url}/v1/browser/evaluate",
+            {
+                "tool_name": "mcp_riptide_hermes_browser_chrome_input",
+                "tool_args": {**click_args, "toolSummary": "Click dashboard button"},
+                "user_messages": ["Click the button on localhost:3000"],
+                "scope_key": "sess-vps",
+            },
+            token=self.personal_token,
+        )
+        self.assertEqual(ev_summary["decision"], "allow")
+        _, ok_verify_summary = http_json(
+            f"{self.base_url}/v1/browser/verify-lease",
+            {"tool_name": "chrome_input", "tool_args": click_args, "capture_sha256": cap_sha},
+            token=self.personal_token,
+        )
+        self.assertTrue(ok_verify_summary["valid"])
+
+        # And pretool_hook strips synthetic `toolSummary` when parsing Antigravity toolCall payloads
+        import importlib.util
+        hook_spec = importlib.util.spec_from_file_location("signet_pretool_hook", str(ROOT / "adapters" / "pretool_hook.py"))
+        assert hook_spec and hook_spec.loader
+        hook_mod = importlib.util.module_from_spec(hook_spec)
+        hook_spec.loader.exec_module(hook_mod)
+        _, parsed_name, parsed_args, *_ = hook_mod.parse_harness_stdin({
+            "toolCall": {
+                "name": "mcp_riptide_hermes_browser_chrome_input",
+                "args": {**click_args, "toolSummary": "Click dashboard button"},
+            }
+        })
+        self.assertEqual(parsed_name, "mcp_riptide_hermes_browser_chrome_input")
+        self.assertEqual(parsed_args, click_args)
+
         # 4. DOM snapshot grounding (`chrome_devtools`): "Delete repository" escalates, sensitive upload hard-rails
         http_json(
             f"{self.base_url}/v1/browser/observe",

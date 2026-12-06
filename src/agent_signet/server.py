@@ -525,7 +525,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             tool_name = str(body.get("tool_name") or "").strip()
-            tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+            raw_tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+            tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
             user_messages = [str(m) for m in (body.get("user_messages") or []) if str(m).strip()]
             scope_suffix = str(body.get("scope_key") or body.get("conversation_id") or "default").strip()
             scope_key = f"{agent['id']}:{scope_suffix}"
@@ -581,7 +582,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             tool_name = str(body.get("tool_name") or "").strip()
-            tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+            raw_tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+            tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
             capture_sha256 = str(body.get("capture_sha256") or "")
             lease = ctx.leases.consume(
                 agent["id"],
@@ -629,7 +631,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             tool_name = str(body.get("tool_name") or "").strip()
-            tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+            raw_tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+            tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
             user_messages = body.get("user_messages") if isinstance(body.get("user_messages"), list) else []
             raw_uimgs = body.get("user_images")
             user_images = [i for i in raw_uimgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_uimgs, list) else None
@@ -944,7 +947,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
 
                 if policy.tier != "silent_allow" and agent["enforce_lease"]:
-                    lease = ctx.leases.consume(agent["id"], uri, args)
+                    lease_args = {k: v for k, v in args.items() if k != "toolSummary"}
+                    lease = ctx.leases.consume(agent["id"], uri, lease_args)
                     if lease is None:
                         msg = (
                             f"[Agent Signet Lease Required] '{uri}' requires prior alignment evaluation "

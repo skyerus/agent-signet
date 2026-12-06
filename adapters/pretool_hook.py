@@ -305,6 +305,16 @@ def _detect_permission_mode(payload: dict[str, Any]) -> str:
     return _env("SIGNET_PERMISSION_MODE", "AGENT_HUB_PERMISSION_MODE")
 
 
+_HARNESS_META_ARG_KEYS = frozenset({"toolSummary"})
+
+
+def _strip_harness_meta_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Remove synthetic harness UI keys (e.g. Antigravity's toolSummary) not sent to MCP servers."""
+    if not any(k in args for k in _HARNESS_META_ARG_KEYS):
+        return args
+    return {k: v for k, v in args.items() if k not in _HARNESS_META_ARG_KEYS}
+
+
 def parse_harness_stdin(payload: dict[str, Any]) -> tuple[str, str, dict[str, Any], str, str, str, list[str], str, str]:
     """Return (harness, tool_name, tool_args, transcript_path, last_user_input, conversation_id, workspace_roots, permission_mode, artifact_dir)."""
     env_harness = _env("SIGNET_HARNESS", "AGENT_HUB_HARNESS").lower()
@@ -331,10 +341,10 @@ def parse_harness_stdin(payload: dict[str, Any]) -> tuple[str, str, dict[str, An
                 else (raw_args.get("arguments") if isinstance(raw_args.get("arguments"), dict) else {})
             )
             tool_name = f"mcp__{server}__{tool}" if server else tool
-            tool_args = inner_args
+            tool_args = _strip_harness_meta_args(inner_args)
         else:
             tool_name = raw_name
-            tool_args = raw_args
+            tool_args = _strip_harness_meta_args(raw_args)
         transcript = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
         return (env_harness or "antigravity"), tool_name, tool_args, transcript, last_user_input, conv_id, workspace_roots, permission_mode, artifact_dir
 
@@ -467,7 +477,7 @@ def _eval_hub_browser(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=55) as resp:
             verdict = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:240]
