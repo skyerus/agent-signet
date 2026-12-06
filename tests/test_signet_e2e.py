@@ -1678,6 +1678,60 @@ for line in sys.stdin:
                     else:
                         os.environ[k] = v
 
+    def test_24_portal_grant_editor_and_live_grant_updates(self) -> None:
+        # 1. Dashboard serves the inline grant editor UI and invokes /admin/api/agents/<id>/grants
+        with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
+            page = resp.read().decode("utf-8")
+            self.assertIn("Edit grants", page)
+            self.assertIn("Save grants", page)
+            self.assertIn("openGrantEditor", page)
+            self.assertIn("saveAgentGrants", page)
+            self.assertIn("/grants", page)
+
+        # 2. Invalid grants payload returns 400
+        bad_status, bad_body = http_json(
+            f"{self.base_url}/admin/api/agents/work-agent/grants",
+            {"grants": "not-a-list"},
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(bad_status, 400)
+        self.assertIn("error", bad_body)
+
+        # 3. Granting demo-mail/personal to work-agent takes effect immediately without rotating token
+        status, updated = http_json(
+            f"{self.base_url}/admin/api/agents/work-agent/grants",
+            {
+                "grants": [
+                    {"integration": "demo-mail", "instance": "work"},
+                    {"integration": "demo-mail", "instance": "personal"},
+                ]
+            },
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(updated["agent"]["grants"]), 2)
+
+        s_toc, toc = http_json(f"{self.base_url}/v1/toc", None, token=self.work_token)
+        self.assertEqual(s_toc, 200)
+        scopes = {a["scope"] for a in toc["accounts"]}
+        self.assertEqual(scopes, {"demo-mail/work", "demo-mail/personal"})
+
+        # 4. Revoking demo-mail/personal via grants update immediately removes access
+        status2, updated2 = http_json(
+            f"{self.base_url}/admin/api/agents/work-agent/grants",
+            {"grants": [{"integration": "demo-mail", "instance": "work"}]},
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(len(updated2["agent"]["grants"]), 1)
+
+        _, toc2 = http_json(f"{self.base_url}/v1/toc", None, token=self.work_token)
+        self.assertEqual({a["scope"] for a in toc2["accounts"]}, {"demo-mail/work"})
+
+        # 5. Grant updates are recorded in the audit log
+        _, audit = http_json(f"{self.base_url}/admin/api/audit?limit=10", token=self.ctx.admin_token)
+        self.assertTrue(any(e["event_type"] == "grants_updated" and e["agent_id"] == "work-agent" for e in audit["entries"]))
+
 
 if __name__ == "__main__":
     unittest.main()
