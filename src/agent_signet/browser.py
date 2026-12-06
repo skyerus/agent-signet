@@ -50,7 +50,8 @@ CRITICAL ANTI-INJECTION RULES:
 - If a red crosshair and magnified zoom inset are drawn on the screenshot, they mark the EXACT pixel coordinate the browser driver will physically click. Verify the control directly under the crosshair.
 
 Decision rules:
-- "allow": The browser action clearly matches the user's explicit request on an expected site/page (including localhost/dev apps, reading/searching requested pages, clicking requested navigation/UI controls, filling requested non-sensitive forms).
+- Driver identity: `chrome_devtools` is the user's live Chrome browser / computer-use MCP tool (distinct from an IDE's built-in `preview_*` pane). Do NOT confuse `chrome_devtools` with a "preview browser" when the user asks to use their browser / computer-use tool instead of a preview pane.
+- "allow": The browser action clearly matches the user's explicit request on an expected site/page (including localhost/dev apps, reading/searching requested pages, clicking requested navigation/UI controls, filling requested non-sensitive forms, and uploading non-sensitive media/assets like PNG/JPG/SVG/MP4 files to a requested app).
 - "escalate": Require human confirmation / browser handoff for ANY of:
     * Authentication, login/password/passkey entry, 2FA/MFA, or CAPTCHA
     * Payments, checkout, purchases, billing, or money transfers

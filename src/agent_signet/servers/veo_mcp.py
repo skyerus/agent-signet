@@ -34,9 +34,14 @@ CACHE_DIR = Path(tempfile.gettempdir()) / "agent-signet-veo-cache"
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "list_models",
-        "description": "List available Google Veo video generation models on the connected Gemini API account.",
+        "description": "List available Google Veo video generation models (or all Gemini models when include_all=true) on the connected Gemini API account.",
         "annotations": {"readOnlyHint": True},
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_all": {"type": "boolean", "description": "If true, return all model IDs instead of filtering to video/Veo models."},
+            },
+        },
     },
     {
         "name": "generate_video",
@@ -160,18 +165,24 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         key = _api_key()
         if name == "list_models":
-            res = _api_json("GET", "/models?pageSize=200")
+            include_all = bool(args.get("include_all"))
             models = []
-            for m in res.get("models") or []:
-                mid = str(m.get("name") or "")
-                methods = m.get("supportedGenerationMethods") or []
-                if "veo" in mid.lower() or "predictLongRunning" in methods:
-                    models.append({
-                        "id": mid.removeprefix("models/"),
-                        "display_name": m.get("displayName"),
-                        "description": m.get("description"),
-                        "methods": methods,
-                    })
+            page_token = ""
+            for _ in range(10):
+                q = f"/models?pageSize=200" + (f"&pageToken={urllib.parse.quote(page_token)}" if page_token else "")
+                res = _api_json("GET", q)
+                for m in res.get("models") or []:
+                    mid = str(m.get("name") or "")
+                    methods = m.get("supportedGenerationMethods") or []
+                    if include_all or "veo" in mid.lower() or "video" in mid.lower() or "predictLongRunning" in methods or "predict" in methods:
+                        models.append({
+                            "id": mid.removeprefix("models/"),
+                            "display_name": m.get("displayName"),
+                            "methods": methods,
+                        })
+                page_token = str(res.get("nextPageToken") or "")
+                if not page_token:
+                    break
             data: Any = {"count": len(models), "models": models}
 
         elif name == "generate_video":
