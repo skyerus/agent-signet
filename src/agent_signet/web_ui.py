@@ -460,6 +460,159 @@ DASHBOARD_HTML = """<!doctype html>
   .empty { color: var(--subtle); font-size: 13px; }
   .hidden { display: none; }
 
+  /* Agent grants display & inline editor */
+  .grant-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 10px 0 4px;
+  }
+  .grant-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 3px 8px;
+  }
+  .grant-chip::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex: none;
+  }
+  .grant-note {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 5px 0 0;
+  }
+  .grant-saved {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ok);
+  }
+  .grant-editor {
+    margin-top: 14px;
+    padding: 16px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  .grant-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .grant-toolbar input {
+    flex: 1 1 200px;
+    min-width: 0;
+    background: var(--paper);
+  }
+  .grant-count {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .grant-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    max-height: 360px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .grant-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    cursor: pointer;
+    transition: border-color 160ms var(--ease), background 160ms var(--ease);
+  }
+  .grant-item:hover {
+    border-color: var(--line-strong);
+  }
+  .grant-item.checked {
+    border-color: rgba(56, 184, 116, 0.42);
+    background: rgba(56, 184, 116, 0.06);
+  }
+  .grant-item input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    margin: 2px 0 0;
+    padding: 0;
+    flex: none;
+    accent-color: var(--ok);
+    cursor: pointer;
+  }
+  .grant-item-body {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .grant-item-id {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink);
+    word-break: break-word;
+  }
+  .grant-item-desc {
+    font-size: 12px;
+    color: var(--subtle);
+    line-height: 1.35;
+  }
+  .grant-custom {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+  }
+  .grant-custom summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    color: var(--muted);
+    user-select: none;
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .grant-custom summary:hover { color: var(--ink); }
+  .grant-custom-form {
+    margin-top: 12px;
+  }
+  .grant-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+  }
+  button.subtle {
+    padding: 5px 11px;
+    font-size: 12px;
+    border-color: var(--line);
+    color: var(--muted);
+  }
+  button.subtle:hover {
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+
   footer {
     max-width: 1240px;
     margin: 0 auto;
@@ -507,6 +660,7 @@ DASHBOARD_HTML = """<!doctype html>
     .field { min-width: 0; }
     .grid2 { grid-template-columns: minmax(0, 1fr); }
     .grid2 .card:nth-child(2) { border-top: 1px solid var(--line); padding-top: 16px; }
+    .grant-grid { grid-template-columns: minmax(0, 1fr); max-height: 300px; }
     .tabs { gap: 14px; }
     button { padding: 7px 13px; font-size: 12.5px; }
   }
@@ -724,8 +878,15 @@ const tokenInput = document.getElementById('admin-token');
 tokenInput.value = localStorage.getItem('agent_signet_admin_token') || '';
 let providersCache = [];
 let auditCache = [];
+let agentsCache = [];
+let upstreamsCache = [];
 let auditFilter = 'all';
 let judgeLoaded = false;
+let editingAgentId = null;
+let editingDraft = [];
+let grantFilterText = '';
+let lastSavedAgent = null;
+let lastAgentsDigest = '';
 
 const OAUTH_PRESETS = {
   'google-workspace': {
@@ -943,10 +1104,284 @@ async function resolveEsc(id, approve) {
   await refreshAll();
 }
 
-async function revokeAgent(id) {
+async function revokeAgent(btn) {
+  const id = typeof btn === 'string' ? btn : btn.dataset.agentId;
   if (!confirm(`Revoke agent "${id}"? Its token will stop working immediately.`)) return;
   await api(`/admin/api/agents/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: '{}' });
+  if (editingAgentId === id) closeGrantEditor();
   await refreshAll();
+}
+
+function grantKey(g) {
+  if (g.integration) return `${g.integration}/${g.instance || '*'}`;
+  return String(g.upstream || '*');
+}
+
+function findGrantIndex(list, integration, instance) {
+  const exact = `${integration}/${instance}`;
+  return list.findIndex(g =>
+    (g.integration === integration && (g.instance || '*') === instance) ||
+    (!g.integration && g.upstream === exact)
+  );
+}
+
+function openGrantEditor(btn) {
+  const id = btn.dataset.agentId;
+  const agent = agentsCache.find(a => a.id === id);
+  if (!agent) return;
+  editingAgentId = id;
+  editingDraft = JSON.parse(JSON.stringify(agent.grants || []));
+  grantFilterText = '';
+  renderAgents();
+  const filterEl = document.getElementById('grant-filter-input');
+  if (filterEl) filterEl.focus();
+}
+
+function closeGrantEditor() {
+  editingAgentId = null;
+  editingDraft = [];
+  grantFilterText = '';
+  renderAgents();
+}
+
+function onGrantFilter(el) {
+  grantFilterText = (el.value || '').trim().toLowerCase();
+  renderGrantEditorGrid();
+}
+
+function onGrantToggle(cb) {
+  const integ = cb.dataset.integ;
+  const inst = cb.dataset.inst;
+  const idx = findGrantIndex(editingDraft, integ, inst);
+  if (cb.checked && idx === -1) {
+    editingDraft.push({ integration: integ, instance: inst });
+  } else if (!cb.checked && idx !== -1) {
+    editingDraft.splice(idx, 1);
+  }
+  const label = cb.closest('.grant-item');
+  if (label) label.classList.toggle('checked', cb.checked);
+  updateGrantCount();
+}
+
+function onCustomGrantToggle(cb) {
+  const key = cb.dataset.grantKey;
+  if (!cb.checked) {
+    editingDraft = editingDraft.filter(g => grantKey(g) !== key);
+    renderGrantEditorGrid();
+  }
+}
+
+function selectVisibleGrants(enable) {
+  const visible = upstreamsCache.filter(u => matchesGrantFilter(u.id, u.description || ''));
+  for (const u of visible) {
+    const idx = findGrantIndex(editingDraft, u.integration_id, u.instance_id);
+    if (enable && idx === -1) {
+      editingDraft.push({ integration: u.integration_id, instance: u.instance_id });
+    } else if (!enable && idx !== -1) {
+      editingDraft.splice(idx, 1);
+    }
+  }
+  renderGrantEditorGrid();
+}
+
+function addCustomGrant() {
+  const integEl = document.getElementById('gc-integ');
+  const instEl = document.getElementById('gc-inst');
+  const hardEl = document.getElementById('gc-hard');
+  const policyEl = document.getElementById('gc-policy');
+  const msg = document.getElementById('grant-msg');
+  const integ = (integEl?.value || '').trim();
+  const inst = (instEl?.value || '').trim() || '*';
+  if (!integ) {
+    if (msg) msg.textContent = 'Integration ID is required (e.g. sentry or *).';
+    return;
+  }
+  const grant = { integration: integ, instance: inst };
+  const hardList = (hardEl?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (hardList.length) grant.hard_confirm = hardList;
+  const policyText = (policyEl?.value || '').trim();
+  if (policyText) grant.plain_english = policyText;
+
+  const key = grantKey(grant);
+  const existingIdx = editingDraft.findIndex(g => grantKey(g) === key);
+  if (existingIdx !== -1) editingDraft[existingIdx] = grant;
+  else editingDraft.push(grant);
+
+  if (integEl) integEl.value = '';
+  if (instEl) instEl.value = '*';
+  if (hardEl) hardEl.value = '';
+  if (policyEl) policyEl.value = '';
+  if (msg) msg.textContent = `Added mcp:${key} to draft.`;
+  renderGrantEditorGrid();
+}
+
+async function saveAgentGrants(btn) {
+  const id = btn.dataset.agentId;
+  const msg = document.getElementById('grant-msg');
+  if (msg) msg.textContent = 'Saving...';
+  btn.disabled = true;
+  try {
+    const res = await api(`/admin/api/agents/${encodeURIComponent(id)}/grants`, {
+      method: 'POST',
+      body: JSON.stringify({ grants: editingDraft }),
+    });
+    const count = (res.agent?.grants || []).length;
+    if (res.agent) {
+      const idx = agentsCache.findIndex(a => a.id === id);
+      if (idx !== -1) agentsCache[idx] = res.agent;
+    }
+    lastSavedAgent = { id, count, at: Date.now() };
+    editingAgentId = null;
+    editingDraft = [];
+    grantFilterText = '';
+    lastAgentsDigest = '';
+    renderAgents();
+    refreshAll();
+  } catch (err) {
+    btn.disabled = false;
+    if (msg) msg.textContent = 'Error: ' + err.message;
+  }
+}
+
+function matchesGrantFilter(idText, descText) {
+  if (!grantFilterText) return true;
+  const hay = (idText + ' ' + descText).toLowerCase();
+  return hay.includes(grantFilterText);
+}
+
+function updateGrantCount() {
+  const el = document.getElementById('grant-count');
+  if (el) el.textContent = `${editingDraft.length} selected / ${upstreamsCache.length} upstreams`;
+}
+
+function renderGrantEditorGrid() {
+  const grid = document.getElementById('grant-editor-grid');
+  if (!grid) return;
+  const upstreamIds = new Set(upstreamsCache.map(u => `${u.integration_id}/${u.instance_id}`));
+  const items = [];
+
+  for (const u of upstreamsCache) {
+    if (!matchesGrantFilter(u.id, u.description || '')) continue;
+    const idx = findGrantIndex(editingDraft, u.integration_id, u.instance_id);
+    const checked = idx !== -1;
+    const g = checked ? editingDraft[idx] : null;
+    const extraTags = [];
+    if (g?.hard_confirm?.length) extraTags.push(`<span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>`);
+    if (g?.plain_english) extraTags.push(`<span class="tag cap">custom policy</span>`);
+    items.push(`
+      <label class="grant-item${checked ? ' checked' : ''}">
+        <input type="checkbox" data-integ="${escHtml(u.integration_id)}" data-inst="${escHtml(u.instance_id)}" ${checked ? 'checked' : ''} onchange="onGrantToggle(this)" />
+        <span class="grant-item-body">
+          <span class="grant-item-id">mcp:${escHtml(u.id)}</span>
+          ${u.description ? `<span class="grant-item-desc">${escHtml(u.description)}</span>` : ''}
+          ${extraTags.length ? `<span class="row" style="gap:5px;margin-top:3px;">${extraTags.join('')}</span>` : ''}
+        </span>
+      </label>
+    `);
+  }
+
+  for (const g of editingDraft) {
+    const key = grantKey(g);
+    if (upstreamIds.has(key)) continue;
+    if (!matchesGrantFilter(key, g.plain_english || 'custom wildcard')) continue;
+    const extraTags = ['<span class="tag cap">custom / wildcard</span>'];
+    if (g.hard_confirm?.length) extraTags.push(`<span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>`);
+    items.push(`
+      <label class="grant-item checked">
+        <input type="checkbox" data-grant-key="${escHtml(key)}" checked onchange="onCustomGrantToggle(this)" />
+        <span class="grant-item-body">
+          <span class="grant-item-id">mcp:${escHtml(key)}</span>
+          ${g.plain_english ? `<span class="grant-item-desc">${escHtml(g.plain_english)}</span>` : ''}
+          <span class="row" style="gap:5px;margin-top:3px;">${extraTags.join('')}</span>
+        </span>
+      </label>
+    `);
+  }
+
+  grid.innerHTML = items.length ? items.join('') : '<div class="empty">No matching upstreams.</div>';
+  updateGrantCount();
+}
+
+function renderAgents() {
+  const agentsEl = document.getElementById('agents-list');
+  const upDesc = {};
+  for (const u of upstreamsCache) upDesc[u.id] = u.description || '';
+
+  agentsEl.innerHTML = agentsCache.length ? agentsCache.map(a => {
+    const isEditing = editingAgentId === a.id;
+    const savedRecently = lastSavedAgent && lastSavedAgent.id === a.id && (Date.now() - lastSavedAgent.at) < 12000;
+    const grants = a.grants || [];
+    const customNotes = grants.filter(g => g.plain_english || g.hard_confirm?.length || g.deny?.length || g.allow?.length);
+
+    return `
+      <div class="card" data-agent-card="${escHtml(a.id)}">
+        <div class="meta">
+          <strong>${escHtml(a.id)}</strong>
+          <span>${escHtml(a.name)}</span>
+          <span class="tag ${a.active ? 'allow' : 'deny'}">${a.active ? 'active' : 'revoked'}</span>
+          <span>escalation: <code>${escHtml(a.escalation_mode)}</code></span>
+          <span>strict lease: <code>${a.enforce_lease}</code></span>
+          <span><code>${grants.length}</code> ${grants.length === 1 ? 'account' : 'accounts'}</span>
+          ${savedRecently ? `<span class="grant-saved">Saved (${lastSavedAgent.count})</span>` : ''}
+        </div>
+        ${!isEditing ? `
+          ${grants.length ? `
+            <div class="grant-chips">
+              ${grants.map(g => {
+                const target = grantKey(g);
+                const tip = upDesc[target] ? ` title="${escHtml(upDesc[target])}"` : '';
+                return `<span class="grant-chip"${tip}>mcp:${escHtml(target)}</span>`;
+              }).join('')}
+            </div>
+          ` : '<div class="empty" style="margin:8px 0 4px;">No Vault accounts granted.</div>'}
+          ${customNotes.map(g => {
+            const target = grantKey(g);
+            const parts = [];
+            if (g.hard_confirm?.length) parts.push(`<span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>`);
+            if (g.deny?.length) parts.push(`<span class="tag deny">deny: ${escHtml(g.deny.join(', '))}</span>`);
+            if (g.allow?.length) parts.push(`<span class="tag cap">allow: ${escHtml(g.allow.join(', '))}</span>`);
+            if (g.plain_english) parts.push(escHtml(g.plain_english));
+            return `<div class="grant-note"><code>mcp:${escHtml(target)}</code> ${parts.join(' ')}</div>`;
+          }).join('')}
+          ${a.active ? `
+            <div class="row" style="margin-top:12px;">
+              <button data-agent-id="${escHtml(a.id)}" onclick="openGrantEditor(this)">Edit grants</button>
+              <button class="deny" data-agent-id="${escHtml(a.id)}" onclick="revokeAgent(this)">Revoke token</button>
+            </div>
+          ` : ''}
+        ` : `
+          <div class="grant-editor" id="grant-editor-panel">
+            <div class="grant-toolbar">
+              <input id="grant-filter-input" type="search" placeholder="Filter accounts (e.g. sentry, github, supabase)..." value="${escHtml(grantFilterText)}" oninput="onGrantFilter(this)" />
+              <span id="grant-count" class="grant-count"></span>
+              <button type="button" class="subtle" onclick="selectVisibleGrants(true)">Select all</button>
+              <button type="button" class="subtle" onclick="selectVisibleGrants(false)">Clear</button>
+            </div>
+            <div id="grant-editor-grid" class="grant-grid"></div>
+            <details class="grant-custom">
+              <summary>+ Add custom or wildcard grant</summary>
+              <div class="grant-custom-form">
+                <div class="form-grid" style="margin-bottom:10px;">
+                  <div class="field"><label>Integration ID</label><input id="gc-integ" placeholder="sentry / github / *" /></div>
+                  <div class="field"><label>Instance slug</label><input id="gc-inst" placeholder="rack / personal / *" value="*" /></div>
+                  <div class="field"><label>Hard-confirm tools (optional)</label><input id="gc-hard" placeholder="delete_*, resolve_issue" /></div>
+                  <div class="field"><label>Policy note (optional)</label><input id="gc-policy" placeholder="Custom guidance for Alignment Judge" /></div>
+                </div>
+                <button type="button" class="subtle" onclick="addCustomGrant()">Add to draft</button>
+              </div>
+            </details>
+            <div class="grant-actions">
+              <button class="approve" data-agent-id="${escHtml(a.id)}" onclick="saveAgentGrants(this)">Save grants</button>
+              <button type="button" onclick="closeGrantEditor()">Cancel</button>
+              <span id="grant-msg" class="empty"></span>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }).join('') : '<div class="empty">No agents configured yet.</div>';
+
+  if (editingAgentId) renderGrantEditorGrid();
 }
 
 function renderAudit() {
@@ -1055,27 +1490,19 @@ async function refreshAll() {
       </div>
     `).join('') + `</div>` : '<div class="empty">No active browser snapshots or captures cached (90s ephemeral TTL).</div>';
 
-    const agentsEl = document.getElementById('agents-list');
-    agentsEl.innerHTML = agents.agents.length ? agents.agents.map(a => `
-      <div class="card">
-        <div class="meta">
-          <strong>${escHtml(a.id)}</strong>
-          <span>${escHtml(a.name)}</span>
-          <span class="tag ${a.active ? 'allow' : 'deny'}">${a.active ? 'active' : 'revoked'}</span>
-          <span>escalation: <code>${escHtml(a.escalation_mode)}</code></span>
-          <span>strict lease: <code>${a.enforce_lease}</code></span>
-        </div>
-        ${a.grants.map(g => {
-          const target = g.integration ? `${g.integration}/${g.instance || '*'}` : (g.upstream || '*');
-          const extra = g.hard_confirm?.length ? ` <span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>` : '';
-          return `<div style="font-size:13px;margin:4px 0;color:var(--muted);"><code>mcp:${escHtml(target)}</code>${extra} — ${escHtml(g.plain_english || 'all downstream tools, judge-gated writes')}</div>`;
-        }).join('')}
-        ${a.active ? `<div style="margin-top:10px;"><button class="deny" onclick="revokeAgent('${escHtml(a.id)}')">Revoke token</button></div>` : ''}
-      </div>
-    `).join('') : '<div class="empty">No agents configured yet.</div>';
+    agentsCache = agents.agents || [];
+    upstreamsCache = upstreams.upstreams || [];
+    if (!editingAgentId) {
+      const savedActive = lastSavedAgent && (Date.now() - lastSavedAgent.at) < 12000 ? `${lastSavedAgent.id}:${lastSavedAgent.count}` : '';
+      const digest = JSON.stringify([agentsCache, upstreamsCache.map(u => [u.id, u.description || '']), savedActive]);
+      if (digest !== lastAgentsDigest) {
+        lastAgentsDigest = digest;
+        renderAgents();
+      }
+    }
 
     const upByInteg = {};
-    for (const u of upstreams.upstreams) {
+    for (const u of upstreamsCache) {
       (upByInteg[u.integration_id] = upByInteg[u.integration_id] || []).push(u);
     }
     const intEl = document.getElementById('integrations-list');

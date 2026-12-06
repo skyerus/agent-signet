@@ -1172,17 +1172,39 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             parts = [p for p in path.split("/") if p]
             if len(parts) == 5 and parts[2] == "agents" and parts[4] == "grants":
-                updated = ctx.store.update_agent_grants(parts[3], list(body.get("grants") or []))
+                agent_id = urllib.parse.unquote(parts[3])
+                raw_grants = body.get("grants")
+                if not isinstance(raw_grants, list) or not all(isinstance(g, dict) for g in raw_grants):
+                    self._send_json(400, {"error": "'grants' must be a list of grant objects"})
+                    return
+                updated = ctx.store.update_agent_grants(agent_id, raw_grants)
+                if updated:
+                    targets = [
+                        f"{g.get('integration')}/{g.get('instance') or '*'}"
+                        if g.get("integration")
+                        else str(g.get("upstream") or "*")
+                        for g in raw_grants
+                    ]
+                    preview = ", ".join(targets[:12]) + ("..." if len(targets) > 12 else "")
+                    ctx.store.record_audit(
+                        agent_id,
+                        "grants_updated",
+                        f"agent:{agent_id}",
+                        "allow",
+                        f"Updated grants ({len(raw_grants)}): {preview}" if preview else "Cleared all grants",
+                        "admin",
+                        0,
+                    )
                 self._send_json(200 if updated else 404, {"agent": updated} if updated else {"error": "Agent not found"})
                 return
 
             if len(parts) == 5 and parts[2] == "agents" and parts[4] == "revoke":
-                ok = ctx.store.revoke_agent(parts[3])
+                ok = ctx.store.revoke_agent(urllib.parse.unquote(parts[3]))
                 self._send_json(200 if ok else 404, {"revoked": ok})
                 return
 
             if len(parts) == 5 and parts[2] == "agents" and parts[4] == "rotate":
-                rotated = ctx.store.rotate_agent_token(parts[3])
+                rotated = ctx.store.rotate_agent_token(urllib.parse.unquote(parts[3]))
                 if not rotated:
                     self._send_json(404, {"error": "Agent not found"})
                     return
