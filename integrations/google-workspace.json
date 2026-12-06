@@ -1,0 +1,31 @@
+{
+  "id": "google-workspace",
+  "display_name": "Google Workspace (Global Google Suite)",
+  "protocol": "mcp",
+  "category": "productivity",
+  "description": "Unified Google Workspace & Google APIs integration covering Drive (with resumable uploads & sharing), Docs, Sheets, Calendar, Tasks, and generic googleapis.com endpoints.",
+  "auth": {
+    "type": "oauth2",
+    "provider": "google",
+    "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent",
+    "token_url": "https://oauth2.googleapis.com/token",
+    "default_scopes": [
+      "https://www.googleapis.com/auth/drive",
+      "https://www.googleapis.com/auth/documents",
+      "https://www.googleapis.com/auth/spreadsheets",
+      "https://www.googleapis.com/auth/presentations",
+      "https://www.googleapis.com/auth/calendar",
+      "https://www.googleapis.com/auth/tasks",
+      "https://www.googleapis.com/auth/userinfo.email"
+    ]
+  },
+  "default_transport": {
+    "type": "stdio",
+    "command": "python3",
+    "args": [
+      "-m",
+      "agent_signet.servers.google_workspace_mcp"
+    ]
+  },
+  "plain_english_guidance": "Allow listing, searching, and reading Google Drive files, Docs, Sheets, Calendar events, Tasks, and read-only googleapis.com queries freely. Only allow uploading, creating, editing, moving, sharing (especially public anyone-with-link sharing), trashing, or mutating Google API resources when clearly aligned with the user's explicit request."
+}

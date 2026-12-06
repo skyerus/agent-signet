@@ -1435,6 +1435,153 @@ for line in sys.stdin:
         self.assertTrue(bad_res["result"].get("isError"))
         self.assertIn("Invalid media_id", bad_res["result"]["content"][0]["text"])
 
+    def test_21_google_workspace_manifest_stdio_resumable_upload_and_ssrf_guard(self) -> None:
+        from unittest.mock import patch
+        from agent_signet.servers import google_workspace_mcp as gw
+
+        # 1. Built-in google-workspace & google-drive manifests auto-hydrate stdio transport
+        status, acc_res = http_json(
+            f"{self.base_url}/admin/api/accounts",
+            {
+                "id": "gw-test",
+                "provider": "google-workspace",
+                "label": "Test Google Workspace",
+                "auth_type": "oauth2",
+                "secrets": {"access_token": "ya29.fake_test_token", "scope": "https://www.googleapis.com/auth/drive"},
+            },
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(acc_res["account"]["id"], "gw-test")
+
+        status, up_gw = http_json(
+            f"{self.base_url}/admin/api/upstreams",
+            {"integration_id": "google-workspace", "instance_id": "personal", "account_id": "gw-test"},
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(up_gw["upstream"]["transport"], "stdio")
+        self.assertEqual(up_gw["upstream"]["config"]["args"], ["-m", "agent_signet.servers.google_workspace_mcp"])
+
+        status, up_drv = http_json(
+            f"{self.base_url}/admin/api/upstreams",
+            {"integration_id": "google-drive", "instance_id": "personal", "account_id": "gw-test"},
+            token=self.ctx.admin_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            up_drv["upstream"]["config"]["args"],
+            ["-m", "agent_signet.servers.google_workspace_mcp", "--products", "drive"],
+        )
+
+        # 2. Scoped agent sees unified google-workspace tools with strict readOnlyHint separation
+        _, gw_tok = self.ctx.store.create_agent(
+            agent_id="gw-agent",
+            name="Google Workspace Test Agent",
+            grants=[{"integration": "google-workspace", "instance": "personal"}],
+        )
+        status, list_res = http_json(
+            f"{self.base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            token=gw_tok,
+        )
+        self.assertEqual(status, 200)
+        tools = {t["name"]: t for t in list_res["result"]["tools"]}
+        for ro in ("drive_list_files", "drive_get_file", "drive_read_text", "docs_get", "sheets_read_range", "calendar_list_events", "google_api_get"):
+            wire = f"google-workspace__personal__{ro}"
+            self.assertIn(wire, tools)
+            self.assertTrue(tools[wire]["annotations"]["readOnlyHint"], wire)
+        for wr in ("drive_create_upload_session", "drive_share_file", "drive_upload_text", "drive_trash_file", "calendar_create_event", "google_api_mutate"):
+            wire = f"google-workspace__personal__{wr}"
+            self.assertIn(wire, tools)
+            self.assertFalse(tools[wire]["annotations"]["readOnlyHint"], wire)
+
+        # 3. Product-scoped google-drive agent sees Drive tools only (not Calendar/Sheets/generic)
+        _, drv_tok = self.ctx.store.create_agent(
+            agent_id="drv-agent",
+            name="Drive Only Test Agent",
+            grants=[{"integration": "google-drive", "instance": "personal"}],
+        )
+        status, drv_list = http_json(
+            f"{self.base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            token=drv_tok,
+        )
+        self.assertEqual(status, 200)
+        drv_tools = {t["name"] for t in drv_list["result"]["tools"]}
+        self.assertIn("google-drive__personal__drive_create_upload_session", drv_tools)
+        self.assertIn("google-drive__personal__drive_share_file", drv_tools)
+        self.assertNotIn("google-drive__personal__calendar_create_event", drv_tools)
+        self.assertNotIn("google-drive__personal__google_api_mutate", drv_tools)
+
+        # 4. SSRF & path-traversal guards reject non-googleapis.com hosts and unsafe IDs
+        status, ssrf_res = http_json(
+            f"{self.base_url}/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "google-workspace__personal__google_api_get", "arguments": {"url": "https://evil.example.com/steal"}},
+            },
+            token=gw_tok,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(ssrf_res["result"].get("isError"))
+        self.assertIn("googleapis.com", ssrf_res["result"]["content"][0]["text"])
+
+        status, bad_id = http_json(
+            f"{self.base_url}/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "google-workspace__personal__drive_get_file", "arguments": {"file_id": "../../etc/passwd"}},
+            },
+            token=gw_tok,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(bad_id["result"].get("isError"))
+        self.assertIn("Invalid file_id", bad_id["result"]["content"][0]["text"])
+
+        # 5. Option A resumable upload session + share flow (mocked HTTP)
+        all_names = {t["name"] for t in gw.select_tools()}
+        calls: list[tuple[str, str, dict[str, Any] | None, Any, dict[str, str] | None]] = []
+
+        def fake_req(method: str, url: str, *, query=None, body=None, raw_bytes=None, extra_headers=None, timeout=30.0):
+            calls.append((method, url, query, body, extra_headers))
+            if "/upload/drive/v3/files" in url:
+                return 200, {"location": "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=ADPycd_test_123"}, b""
+            if url.endswith("/permissions"):
+                return 200, {}, json.dumps({"id": "anyoneWithLink", "type": "anyone", "role": "reader"}).encode("utf-8")
+            return 200, {}, json.dumps({"id": "file_abc", "name": "rack-release-film.mp4", "webViewLink": "https://drive.google.com/file/d/file_abc/view"}).encode("utf-8")
+
+        with patch.object(gw, "_google_request", side_effect=fake_req):
+            sess = gw._handle_call(
+                "drive_create_upload_session",
+                {"name": "rack-release-film.mp4", "mime_type": "video/mp4", "folder_id": "folder_123"},
+                all_names,
+            )
+            self.assertFalse(sess.get("isError"))
+            sess_data = json.loads(sess["content"][0]["text"])
+            self.assertIn("upload_id=ADPycd_test_123", sess_data["upload_url"])
+            self.assertEqual(calls[0][0], "POST")
+            self.assertEqual(calls[0][4]["X-Upload-Content-Type"], "video/mp4")
+            self.assertEqual(calls[0][3]["parents"], ["folder_123"])
+
+            shared = gw._handle_call(
+                "drive_share_file",
+                {"file_id": "file_abc", "scope_type": "anyone", "role": "reader"},
+                all_names,
+            )
+            self.assertFalse(shared.get("isError"))
+            shared_data = json.loads(shared["content"][0]["text"])
+            self.assertEqual(shared_data["share_url"], "https://drive.google.com/file/d/file_abc/view")
+
+        # 6. Control Plane UI exposes 1-click Google Workspace preset
+        with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
+            html_page = resp.read().decode("utf-8")
+            self.assertIn("google-workspace", html_page)
+
 
 if __name__ == "__main__":
     unittest.main()

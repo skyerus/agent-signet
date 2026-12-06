@@ -3,20 +3,26 @@
   "display_name": "Google Calendar",
   "protocol": "mcp",
   "category": "productivity",
-  "description": "Google Calendar remote MCP integration.",
+  "description": "Google Calendar integration for viewing calendars, listing events, and creating scheduled events.",
   "auth": {
     "type": "oauth2",
     "provider": "google",
-    "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+    "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent",
     "token_url": "https://oauth2.googleapis.com/token",
     "default_scopes": [
-      "https://www.googleapis.com/auth/calendar.readonly",
-      "https://www.googleapis.com/auth/calendar.events"
+      "https://www.googleapis.com/auth/calendar",
+      "https://www.googleapis.com/auth/userinfo.email"
     ]
   },
   "default_transport": {
-    "type": "http",
-    "url": "https://calendarmcp.googleapis.com/mcp/v1"
+    "type": "stdio",
+    "command": "python3",
+    "args": [
+      "-m",
+      "agent_signet.servers.google_workspace_mcp",
+      "--products",
+      "calendar"
+    ]
   },
   "plain_english_guidance": "Allow viewing calendars and availability freely; only create, edit, or delete events when clearly requested by the user."
 }

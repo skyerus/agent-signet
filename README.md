@@ -84,7 +84,7 @@ mcp:freeagent/company:list_invoices
 mcp:supabase/staging:list_tables
 ```
 
-Sixteen built-in manifests live in `integrations/`: `google-gmail`, `google-calendar`, `google-drive`, `google-search-console`, `google-analytics`, `google-veo`, `elevenlabs`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`), **Gmail API v1** (`agent_signet.servers.gmail_mcp`), **Google Veo 3.1** (`agent_signet.servers.veo_mcp`), and **ElevenLabs TTS** (`agent_signet.servers.elevenlabs_mcp`).
+Seventeen built-in manifests live in `integrations/`: `google-workspace`, `google-gmail`, `google-calendar`, `google-drive`, `google-search-console`, `google-analytics`, `google-veo`, `elevenlabs`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **Google Workspace** (`agent_signet.servers.google_workspace_mcp` — Drive with resumable uploads & sharing, Docs, Sheets, Calendar, Tasks, and generic `googleapis.com` APIs), **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`), **Gmail API v1** (`agent_signet.servers.gmail_mcp`), **Google Veo 3.1** (`agent_signet.servers.veo_mcp`), and **ElevenLabs TTS** (`agent_signet.servers.elevenlabs_mcp`).
 
 ---
 

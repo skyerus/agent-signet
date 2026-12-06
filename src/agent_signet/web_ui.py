@@ -609,6 +609,9 @@ DASHBOARD_HTML = """<!doctype html>
           <div class="field">
             <label>Preset provider</label>
             <select id="oa-preset" onchange="applyOAuthPreset()">
+              <option value="google-workspace">Google Workspace — All Products (Drive, Docs, Sheets, Calendar, Tasks)</option>
+              <option value="google-drive">Google Drive (OAuth2)</option>
+              <option value="google-calendar">Google Calendar (OAuth2)</option>
               <option value="google-gmail">Google Gmail (OAuth2)</option>
               <option value="github">GitHub (OAuth2)</option>
               <option value="freeagent">FreeAgent (OAuth2)</option>
@@ -617,7 +620,7 @@ DASHBOARD_HTML = """<!doctype html>
               <option value="custom">Custom OAuth2 Provider</option>
             </select>
           </div>
-          <div class="field"><label>Integration ID</label><input id="oa-integ" value="google-gmail" /></div>
+          <div class="field"><label>Integration ID</label><input id="oa-integ" value="google-workspace" /></div>
           <div class="field"><label>Instance slug</label><input id="oa-inst" placeholder="personal / work" value="work" /></div>
           <div class="field"><label>Label</label><input id="oa-label" placeholder="Work Gmail" /></div>
         </div>
@@ -725,6 +728,27 @@ let auditFilter = 'all';
 let judgeLoaded = false;
 
 const OAUTH_PRESETS = {
+  'google-workspace': {
+    integ: 'google-workspace',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    token: 'https://oauth2.googleapis.com/token',
+    scopes: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/presentations https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/userinfo.email',
+    style: 'post',
+  },
+  'google-drive': {
+    integ: 'google-drive',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    token: 'https://oauth2.googleapis.com/token',
+    scopes: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email',
+    style: 'post',
+  },
+  'google-calendar': {
+    integ: 'google-calendar',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
+    token: 'https://oauth2.googleapis.com/token',
+    scopes: 'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email',
+    style: 'post',
+  },
   'google-gmail': {
     integ: 'google-gmail',
     auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent',
