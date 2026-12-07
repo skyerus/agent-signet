@@ -3,7 +3,7 @@
   "display_name": "FreeAgent Accounting",
   "protocol": "mcp",
   "category": "finance",
-  "description": "FreeAgent API v2 accounting integration (invoices, bills, expenses, bank transactions, P&L, balance sheet).",
+  "description": "FreeAgent API v2 accounting integration (company, users, contacts, invoices/PDFs, credit notes, estimates, recurring invoices, bills, expenses, attachments, bank accounts/feeds/transactions/explanations, projects/tasks/timeslips, journals, capital assets, UK VAT/CT/SA/payroll, P&L, balance sheet, trial balance, cashflow).",
   "auth": {
     "type": "oauth2",
     "provider": "freeagent",
