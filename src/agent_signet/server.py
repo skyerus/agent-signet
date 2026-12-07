@@ -602,7 +602,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             stage = str(result.get("stage") or "browser_judge")
             reason = str(result.get("reason") or "Evaluated by Agent Signet browser judge.")
             capture_sha256 = str(result.get("capture_sha256") or "")
-            lease_ttl = 15.0
+            lease_ttl = 30.0
             if decision == "allow":
                 lease_payload = {"tool_args": tool_args, "capture_sha256": capture_sha256}
                 ctx.leases.mint(
@@ -648,7 +648,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 f"browser:{tool_name}",
                 {"tool_args": tool_args, "capture_sha256": capture_sha256},
             )
-            if lease is None and capture_sha256:
+            if lease is None:
                 # Also check normalized base tool name (e.g. `chrome_input` vs `mcp_riptide_hermes_browser_chrome_input`)
                 base = tool_name.split("__")[-1]
                 for prefix in ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__"):
@@ -660,11 +660,25 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     if lease is not None:
                         break
             if lease is None:
+                reason = (
+                    "No active Signet browser alignment lease for this action and capture "
+                    f"(capture_sha256={'present' if capture_sha256 else 'empty'})."
+                )
+                ctx.store.record_audit(
+                    agent["id"],
+                    "browser_verify_lease",
+                    f"browser:{tool_name}",
+                    "deny",
+                    reason,
+                    "lease_mismatch",
+                    0,
+                    tool_args,
+                )
                 self._send_json(
                     200,
                     {
                         "valid": False,
-                        "reason": "No active Signet browser alignment lease for this action and capture.",
+                        "reason": reason,
                     },
                 )
                 return

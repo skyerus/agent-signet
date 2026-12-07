@@ -647,12 +647,46 @@ for line in sys.stdin:
             token=self.personal_token,
         )
         self.assertEqual(ev_summary["decision"], "allow")
+        self.assertEqual(ev_summary["lease_ttl_seconds"], 30.0)
         _, ok_verify_summary = http_json(
             f"{self.base_url}/v1/browser/verify-lease",
             {"tool_name": "chrome_input", "tool_args": click_args, "capture_sha256": cap_sha},
             token=self.personal_token,
         )
         self.assertTrue(ok_verify_summary["valid"])
+
+        # 3d. Non-coordinate prefixed browser tool with empty capture_sha256 still resolves prefix lease
+        key_args = {"action": "key", "keys": "return"}
+        _, ev_key = http_json(
+            f"{self.base_url}/v1/browser/evaluate",
+            {
+                "tool_name": "mcp_riptide_hermes_browser_chrome_input",
+                "tool_args": key_args,
+                "user_messages": ["Press return to open localhost:3000"],
+                "scope_key": "sess-no-screenshot",
+            },
+            token=self.personal_token,
+        )
+        self.assertEqual(ev_key["decision"], "allow")
+        self.assertEqual(ev_key["capture_sha256"], "")
+        _, ok_verify_key = http_json(
+            f"{self.base_url}/v1/browser/verify-lease",
+            {"tool_name": "chrome_input", "tool_args": key_args, "capture_sha256": ""},
+            token=self.personal_token,
+        )
+        self.assertTrue(ok_verify_key["valid"])
+
+        # Failed verify-lease records an audit trail entry for observability
+        _, fail_verify = http_json(
+            f"{self.base_url}/v1/browser/verify-lease",
+            {"tool_name": "chrome_input", "tool_args": key_args, "capture_sha256": ""},
+            token=self.personal_token,
+        )
+        self.assertFalse(fail_verify["valid"])
+        audit_entries = self.ctx.store.list_audit(limit=10)
+        self.assertTrue(
+            any(e.get("event_type") == "browser_verify_lease" and e.get("decision") == "deny" for e in audit_entries)
+        )
 
         # And pretool_hook strips synthetic `toolSummary` when parsing Antigravity toolCall payloads
         import importlib.util
