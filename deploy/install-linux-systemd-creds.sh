@@ -95,6 +95,64 @@ if not encrypted_creds:
     print("No Hermes signet.token or encrypted credentials found; nothing to do.")
     sys.exit(0)
 
+# Update Gemini/Antigravity & Riptide host configs that still point at migrated plaintext signet.token files
+token_file_to_cred = {
+    str(pdir / "signet.token"): f"signet-{re.sub(r'[^A-Za-z0-9._-]', '-', slug)}"
+    for slug, pdir in profiles
+    if (credstore / f"signet-{re.sub(r'[^A-Za-z0-9._-]', '-', slug)}.cred").is_file()
+}
+import json as _json
+
+gemini_hooks = pathlib.Path("/root/.gemini/config/hooks.json")
+if gemini_hooks.is_file():
+    raw_hooks = gemini_hooks.read_text("utf-8")
+    updated_hooks = raw_hooks.replace(
+        'SIGNET_TOKEN_FILE="${SIGNET_TOKEN_FILE:-/root/.hermes/signet.token}"',
+        'SIGNET_TOKEN_CREDENTIAL="${SIGNET_TOKEN_CREDENTIAL:-signet-main}"',
+    )
+    if updated_hooks != raw_hooks:
+        shutil.copy2(gemini_hooks, gemini_hooks.with_name(f"hooks.json.bak.creds.{ts}"))
+        gemini_hooks.write_text(updated_hooks, encoding="utf-8")
+        print(f"Updated {gemini_hooks}")
+
+gemini_mcp = pathlib.Path("/root/.gemini/config/mcp_config.json")
+if gemini_mcp.is_file():
+    try:
+        mcp_data = _json.loads(gemini_mcp.read_text("utf-8"))
+        changed = False
+        for srv in (mcp_data.get("mcpServers") or {}).values():
+            env = srv.get("env") if isinstance(srv, dict) else None
+            if isinstance(env, dict) and env.get("SIGNET_TOKEN_FILE") in token_file_to_cred:
+                cred = token_file_to_cred[env.pop("SIGNET_TOKEN_FILE")]
+                env["SIGNET_TOKEN_CREDENTIAL"] = cred
+                changed = True
+        if changed:
+            shutil.copy2(gemini_mcp, gemini_mcp.with_name(f"mcp_config.json.bak.creds.{ts}"))
+            gemini_mcp.write_text(_json.dumps(mcp_data, indent=2) + "\n", encoding="utf-8")
+            print(f"Updated {gemini_mcp}")
+    except Exception as exc:
+        print(f"WARNING: could not migrate {gemini_mcp}: {exc}")
+
+riptide_runtime = pathlib.Path("/etc/riptide/hermes-execution-runtime.json")
+if riptide_runtime.is_file():
+    try:
+        rt_data = _json.loads(riptide_runtime.read_text("utf-8"))
+        changed = False
+        for srv in rt_data.get("mcp_servers") or []:
+            env = srv.get("env") if isinstance(srv, dict) else None
+            if isinstance(env, list):
+                for item in env:
+                    if isinstance(item, dict) and item.get("name") == "SIGNET_TOKEN_FILE" and item.get("value") in token_file_to_cred:
+                        item["name"] = "SIGNET_TOKEN_CREDENTIAL"
+                        item["value"] = token_file_to_cred[item["value"]]
+                        changed = True
+        if changed:
+            shutil.copy2(riptide_runtime, riptide_runtime.with_name(f"hermes-execution-runtime.json.bak.creds.{ts}"))
+            riptide_runtime.write_text(_json.dumps(rt_data, indent=2) + "\n", encoding="utf-8")
+            print(f"Updated {riptide_runtime}")
+    except Exception as exc:
+        print(f"WARNING: could not migrate {riptide_runtime}: {exc}")
+
 # Verify every encrypted credential decrypts and authenticates against the local Signet Hub BEFORE touching services
 for cred_name, cred_path, _ in encrypted_creds:
     tok = token_store.load_token(cred_name)

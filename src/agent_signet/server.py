@@ -740,6 +740,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
                 code_str = str(tool_args.get("code") or "")
                 exec_id = execution_id or hashlib.sha256(code_str.encode("utf-8")).hexdigest()[:32]
+                raw_ttl = body.get("ttl_seconds")
+                ctx_ttl: float | None = None
+                if isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
+                    ctx_ttl = min(float(raw_ttl), 600.0)
                 ctx.exec_contexts.put(
                     agent["id"],
                     exec_id,
@@ -747,6 +751,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     conversation_id=conversation_id,
                     user_images=user_images,
                     preceding_assistant_proposal=preceding_assistant_proposal,
+                    ttl_seconds=ctx_ttl,
                 )
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", "mcp:signet/codemode:signet_execute", "allow", "Registered ephemeral Code Mode execution context; nested writes will be judged per call.", "codemode_exec", latency)
@@ -765,8 +770,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             # If invoked from inside Code Mode, hydrate verified context from ephemeral ExecutionContextStore
-            if execution_id:
-                exec_ctx = ctx.exec_contexts.get_context(agent["id"], execution_id)
+            # (prefer exact per-call execution_id from PreToolUse hook; fall back to trusted host turn:<conversation_id>)
+            if execution_id or conversation_id:
+                exec_ctx = (
+                    ctx.exec_contexts.get_context(agent["id"], execution_id)
+                    if execution_id
+                    else {"user_messages": [], "conversation_id": "", "user_images": [], "preceding_assistant_proposal": ""}
+                )
+                if not exec_ctx["user_messages"] and conversation_id:
+                    exec_ctx = ctx.exec_contexts.get_context(agent["id"], f"turn:{conversation_id}")
                 if not user_messages:
                     user_messages = exec_ctx["user_messages"]
                 if not conversation_id:

@@ -2067,6 +2067,45 @@ for line in sys.stdin:
         finally:
             bridge._http.close()
 
+    def test_30_turn_scoped_codemode_context_fallback(self) -> None:
+        # Trusted host runtime registers verified user/cron prompt under execution_id="turn:<conv_id>"
+        conv_id = "cron-session-30"
+        status, reg = http_json(
+            f"{self.base_url}/v1/evaluate",
+            {
+                "tool_name": "mcp__agent-signet__signet_execute",
+                "tool_args": {"code": ""},
+                "execution_id": f"turn:{conv_id}",
+                "conversation_id": conv_id,
+                "user_messages": ["Create a calendar event for weekly reconciliation with title Weekly Sync."],
+                "ttl_seconds": 300,
+            },
+            token=self.work_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(reg["decision"], "allow")
+
+        # CodeModeBridge calls /v1/evaluate with execution_id=sha256(code)[:32] + SIGNET_CONVERSATION_ID
+        sys.path.insert(0, str(ROOT / "adapters"))
+        import codemode_bridge  # type: ignore
+
+        old_conv = os.environ.get("SIGNET_CONVERSATION_ID")
+        os.environ["SIGNET_CONVERSATION_ID"] = conv_id
+        bridge = codemode_bridge.CodeModeBridge(self.base_url, self.work_token)
+        try:
+            res = bridge._execute_nested_call(
+                "demo-mail/work:create_event",
+                {"title": "Weekly Sync", "when": "2026-12-08T09:00:00Z"},
+                "unregistered-exec-hash-30",
+            )
+            self.assertTrue(res["ok"], f"Expected turn-scoped fallback to allow aligned write, got: {res}")
+        finally:
+            bridge._http.close()
+            if old_conv is None:
+                os.environ.pop("SIGNET_CONVERSATION_ID", None)
+            else:
+                os.environ["SIGNET_CONVERSATION_ID"] = old_conv
+
 
 if __name__ == "__main__":
     unittest.main()
