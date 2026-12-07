@@ -106,9 +106,10 @@ import json as _json
 gemini_hooks = pathlib.Path("/root/.gemini/config/hooks.json")
 if gemini_hooks.is_file():
     raw_hooks = gemini_hooks.read_text("utf-8")
-    updated_hooks = raw_hooks.replace(
-        'SIGNET_TOKEN_FILE="${SIGNET_TOKEN_FILE:-/root/.hermes/signet.token}"',
-        'SIGNET_TOKEN_CREDENTIAL="${SIGNET_TOKEN_CREDENTIAL:-signet-main}"',
+    updated_hooks = re.sub(
+        r'SIGNET_TOKEN_FILE=\\?"\$\{SIGNET_TOKEN_FILE:-/root/\.hermes/signet\.token\}\\?"',
+        lambda m: m.group(0).replace("SIGNET_TOKEN_FILE", "SIGNET_TOKEN_CREDENTIAL").replace("/root/.hermes/signet.token", "signet-main"),
+        raw_hooks,
     )
     if updated_hooks != raw_hooks:
         shutil.copy2(gemini_hooks, gemini_hooks.with_name(f"hooks.json.bak.creds.{ts}"))
