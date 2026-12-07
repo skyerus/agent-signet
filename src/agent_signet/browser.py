@@ -443,7 +443,7 @@ def annotate_coordinate_target(
 class BrowserObservationStore:
     """Thread-safe ephemeral cache of trusted browser runtime observations (snapshots + screenshots)."""
 
-    def __init__(self, ttl_seconds: float = 90.0) -> None:
+    def __init__(self, ttl_seconds: float = 180.0) -> None:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._obs: dict[tuple[str, str], BrowserObservation] = {}
@@ -624,7 +624,7 @@ class BrowserJudgeEngine:
         self,
         judge: AlignmentJudge,
         observations: BrowserObservationStore | None = None,
-        screenshot_max_age_seconds: float = 90.0,
+        screenshot_max_age_seconds: float = 180.0,
     ) -> None:
         self.judge = judge
         self.observations = observations if observations is not None else BrowserObservationStore(ttl_seconds=screenshot_max_age_seconds)
