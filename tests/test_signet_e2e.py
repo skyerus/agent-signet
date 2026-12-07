@@ -2140,6 +2140,67 @@ for line in sys.stdin:
             else:
                 os.environ["SIGNET_CONVERSATION_ID"] = old_conv
 
+    def test_31_codemode_long_call_upstream_timeout_and_removed_tool_dispatch(self) -> None:
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(ROOT / "adapters"))
+        import codemode_bridge  # type: ignore
+
+        bridge = codemode_bridge.CodeModeBridge(self.base_url, self.personal_token)
+        try:
+            # 1. Slow upstream call exceeding local sandbox budget (0.3s) but under upstream timeout completes cleanly
+            real_post = bridge._post
+
+            def slow_ok_post(path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+                if path == "/mcp" and payload.get("method") == "tools/call":
+                    time.sleep(0.55)
+                return real_post(path, payload, timeout=timeout)
+
+            with patch.object(codemode_bridge, "DEFAULT_EXEC_TIMEOUT", 0.3), patch.object(bridge, "_post", side_effect=slow_ok_post):
+                out = bridge.handle_execute({"code": "res = signet.call('demo-mail/personal:list_messages')\nprint('ok', len(res.get('messages', [])))"})
+                self.assertFalse(out.get("isError"), f"Slow upstream call should not trip local exec timeout: {out}")
+                self.assertIn("ok ", out["content"][0]["text"])
+
+            # 2. Call exceeding upstream timeout returns clear [Upstream Timeout], never a lease refusal
+            def timeout_post(path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+                if path == "/mcp" and payload.get("method") == "tools/call":
+                    raise TimeoutError("The read operation timed out")
+                return real_post(path, payload, timeout=timeout)
+
+            with patch.object(bridge, "_post", side_effect=timeout_post):
+                out_to = bridge.handle_execute({"code": "print(signet.call('demo-mail/personal:list_messages'))"})
+                self.assertTrue(out_to.get("isError"))
+                err_txt = out_to["content"][0]["text"]
+                self.assertIn("[Upstream Timeout]", err_txt)
+                self.assertNotIn("Lease Required", err_txt)
+
+            # 3. Remove-then-call within cache TTL fails live at upstream and invalidates stale search cache
+            stale_tool = {
+                "name": "demo-mail__personal__list_ephemeral_removed_tool",
+                "description": "[demo-mail/personal] Temporary read tool about to be removed",
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": True},
+            }
+            live_tools = bridge.fetch_downstream_tools(force=True)
+            bridge._cached_tools = [*live_tools, stale_tool]
+            bridge._cache_expires = time.monotonic() + 120.0
+            bridge._index_tools(bridge._cached_tools, bridge._cache_expires)
+
+            # Confirm stale tool is currently visible in cached broad search
+            pre_search = bridge.handle_search({"query": "list_ephemeral_removed_tool"})
+            self.assertIn("list_ephemeral_removed_tool", pre_search["content"][0]["text"])
+
+            # Calling it dispatches live to Hub/upstream -> fails live at upstream AND invalidates bridge cache
+            rm_out = bridge.handle_execute({"code": "print(signet.call('demo-mail/personal:list_ephemeral_removed_tool'))"})
+            self.assertTrue(rm_out.get("isError"))
+            self.assertIn("Unknown", rm_out["content"][0]["text"])
+
+            # Very next broad search sees the live tool list without waiting for the cache TTL
+            post_search = bridge.handle_search({"query": "list_ephemeral_removed_tool"})
+            self.assertNotIn("list_ephemeral_removed_tool", post_search["content"][0]["text"])
+        finally:
+            bridge._http.close()
+
 
 if __name__ == "__main__":
     unittest.main()

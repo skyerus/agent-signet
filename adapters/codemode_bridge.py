@@ -43,7 +43,8 @@ SAFE_IMPORTS = frozenset(
 )
 FORBIDDEN_CALLS = frozenset({"open", "eval", "exec", "compile", "__import__", "input", "breakpoint", "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "type"})
 MAX_STDOUT_CHARS = 32_000
-DEFAULT_EXEC_TIMEOUT = 60.0
+DEFAULT_EXEC_TIMEOUT = float(os.environ.get("SIGNET_EXEC_TIMEOUT") or 60.0)
+DEFAULT_UPSTREAM_TIMEOUT = float(os.environ.get("SIGNET_UPSTREAM_TIMEOUT") or 200.0)
 
 # Child runner executed in a clean, secretless Python subprocess.
 # Communicates tool calls with the parent bridge over stdin/stdout JSON frames;
@@ -248,8 +249,22 @@ class CodeModeBridge:
         self._wire_index: dict[str, tuple[float, dict[str, Any]]] = {}
         self._toc_cache: tuple[float, list[str]] | None = None
 
-    def _post(self, path: str, payload: dict[str, Any], timeout: float = 200.0) -> dict[str, Any]:
-        return self._http.request_json("POST", path, payload=payload, timeout=timeout)
+    def _post(self, path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        eff_timeout = DEFAULT_UPSTREAM_TIMEOUT if timeout is None else timeout
+        return self._http.request_json("POST", path, payload=payload, timeout=eff_timeout)
+
+    def _invalidate_cache(self, upstream_scope: str = "") -> None:
+        self._cached_tools = []
+        self._cache_expires = 0.0
+        key = upstream_scope.strip().lower()
+        if key:
+            self._upstream_cache.pop(key, None)
+            prefix = key.replace("/", "__") + "__"
+            for wire in [w for w in self._wire_index if w.lower().startswith(prefix)]:
+                self._wire_index.pop(wire, None)
+        else:
+            self._upstream_cache.clear()
+            self._wire_index.clear()
 
     def _index_tools(self, tools: list[dict[str, Any]], expires_at: float) -> None:
         for t in tools:
@@ -369,6 +384,7 @@ class CodeModeBridge:
                         "query": {"type": "string", "description": "Keyword filter (e.g. 'invoice', 'email', 'issue'). Leave empty to list all."},
                         "integration": {"type": "string", "description": "Optional filter by '<integration>/<instance>' (e.g. 'github/personal')."},
                         "limit": {"type": "integer", "description": "Max tools to return (default 20)."},
+                        "refresh": {"type": "boolean", "description": "Bypass local bridge cache and query the Hub live (default false)."},
                     },
                 },
             },
@@ -394,11 +410,12 @@ class CodeModeBridge:
         query = str(args.get("query") or "").strip().lower()
         integ_filter = str(args.get("integration") or "").strip().lower()
         limit = max(1, min(int(args.get("limit") or 20), 60))
+        force = bool(args.get("refresh"))
 
         tokens = [tok for tok in query.split() if tok]
         matches: list[str] = []
 
-        for t in self.fetch_downstream_tools(upstream_filter=integ_filter):
+        for t in self.fetch_downstream_tools(force=force, upstream_filter=integ_filter):
             wire = str(t.get("name") or "")
             integ, inst, tool_name = self._parse_wire(wire)
             scope = f"{integ}/{inst}"
@@ -469,7 +486,10 @@ class CodeModeBridge:
                 if rpc == "call":
                     tool_ref = str(msg.get("tool") or "")
                     call_args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
+                    t_call = time.monotonic()
                     reply = self._execute_nested_call(tool_ref, call_args, exec_id)
+                    # Do not charge blocking upstream RPC wait time against the local sandbox CPU budget.
+                    deadline += time.monotonic() - t_call
                     proc.stdin.write(json.dumps(reply, ensure_ascii=True) + "\n")
                     proc.stdin.flush()
                 elif rpc == "done":
@@ -526,18 +546,35 @@ class CodeModeBridge:
 
         # Call Hub /mcp (which enforces RBAC + consumes the 30s lease for writes + injects Vault creds)
         self._rpc_id += 1
+        call_timeout = DEFAULT_UPSTREAM_TIMEOUT
+        integ, inst, _ = self._parse_wire(wire)
+        scope = f"{integ}/{inst}" if integ else ""
         try:
             res = self._post(
                 "/mcp",
                 {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/call", "params": {"name": wire, "arguments": call_args}},
+                timeout=call_timeout,
             )
         except Exception as exc:
+            msg_low = str(exc).lower()
+            if isinstance(exc, TimeoutError) or "timed out" in msg_low or "timeout" in msg_low:
+                return {
+                    "ok": False,
+                    "error": f"[Upstream Timeout] Tool call '{tool_ref}' exceeded the {int(call_timeout)}s upstream timeout (not a lease or alignment refusal): {exc}",
+                }
             return {"ok": False, "error": f"Agent Signet MCP call failed: {exc}"}
+
+        if isinstance(res.get("error"), dict):
+            err_msg = str(res["error"].get("message") or res["error"])
+            self._invalidate_cache(scope)
+            return {"ok": False, "error": err_msg}
 
         result = res.get("result") or {}
         if result.get("isError"):
             content = result.get("content") or []
             msg = content[0].get("text") if content and isinstance(content[0], dict) else str(result)
+            if any(tok in msg.lower() for tok in ("unknown tool", "not found", "not registered", "removed")):
+                self._invalidate_cache(scope)
             return {"ok": False, "error": msg}
 
         content = result.get("content") or []
