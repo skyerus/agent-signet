@@ -23,6 +23,7 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "list_invoices", "description": "List FreeAgent invoices (optional view: recent_open_or_overdue, open_or_overdue, draft, scheduled_to_email, thank_you_emails, reminder_emails, last_12_months).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"view": {"type": "string"}, "per_page": {"type": "integer"}, "page": {"type": "integer"}}}},
     {"name": "list_contacts", "description": "List FreeAgent contacts (clients/suppliers).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"view": {"type": "string"}, "per_page": {"type": "integer"}}}},
     {"name": "list_bank_accounts", "description": "List FreeAgent bank accounts.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"view": {"type": "string"}}}},
+    {"name": "list_bank_feeds", "description": "List FreeAgent bank feeds and their states.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
     {"name": "list_bank_transactions", "description": "List bank transactions for a bank_account URL (optional from_date, to_date, view: unexplained/explained).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"bank_account": {"type": "string"}, "from_date": {"type": "string"}, "to_date": {"type": "string"}, "view": {"type": "string"}, "per_page": {"type": "integer"}}, "required": ["bank_account"]}},
     {"name": "list_bills", "description": "List FreeAgent bills (supplier invoices).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"view": {"type": "string"}, "from_date": {"type": "string"}, "to_date": {"type": "string"}, "per_page": {"type": "integer"}}}},
     {"name": "list_expenses", "description": "List FreeAgent expenses.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"from_date": {"type": "string"}, "to_date": {"type": "string"}, "per_page": {"type": "integer"}}}},
@@ -62,6 +63,8 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             data = _fa_request("GET", "/contacts", {"view": args.get("view"), "per_page": args.get("per_page", 50)})
         elif name == "list_bank_accounts":
             data = _fa_request("GET", "/bank_accounts", {"view": args.get("view")})
+        elif name == "list_bank_feeds":
+            data = _fa_request("GET", "/bank_feeds")
         elif name == "list_bank_transactions":
             data = _fa_request("GET", "/bank_transactions", {
                 "bank_account": args["bank_account"],
