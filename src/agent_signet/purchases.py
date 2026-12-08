@@ -127,7 +127,9 @@ def build_cart_mandate(
     grounded_url: str = "",
     shipping_address: str = "",
     payment_method: str = "",
-    ttl_seconds: int = 180,
+    ttl_seconds: int = 90,
+    review_ttl_seconds: int | None = None,
+    await_ttl_seconds: int = 1800,
 ) -> tuple[dict[str, Any], str]:
     """Validate and construct a canonical AP2-style Cart Mandate plus its SHA-256 digest."""
     clean_merchant = _clean_text(merchant, field="merchant", max_len=120, required=True)
@@ -149,10 +151,16 @@ def build_cart_mandate(
     clean_origin = extract_origin(clean_url)
 
     try:
-        ttl = int(ttl_seconds)
+        review_ttl = int(review_ttl_seconds if review_ttl_seconds is not None else ttl_seconds)
     except (TypeError, ValueError):
-        ttl = 180
-    ttl = max(30, min(300, ttl))
+        review_ttl = 90
+    review_ttl = max(30, min(300, review_ttl))
+
+    try:
+        await_ttl = int(await_ttl_seconds)
+    except (TypeError, ValueError):
+        await_ttl = 1800
+    await_ttl = max(review_ttl, min(3600, await_ttl))
 
     now = int(time.time())
     mandate_id = "pm_" + secrets.token_urlsafe(16)
@@ -176,7 +184,8 @@ def build_cart_mandate(
         },
         "nonce": secrets.token_hex(16),
         "created_at": now,
-        "expires_at": now + ttl,
+        "review_ttl_seconds": review_ttl,
+        "expires_at": now + await_ttl,
     }
     digest = hashlib.sha256(canonical_json(mandate).encode("utf-8")).hexdigest()
     return mandate, digest
@@ -244,7 +253,7 @@ def verify_p256_signature(message: bytes, signature_b64: str, public_key_b64: st
 class PurchaseScreenshotStore:
     """Short-lived in-memory cache of trusted checkout screenshots attached to pending mandates."""
 
-    def __init__(self, max_items: int = 32, ttl_seconds: float = 360.0) -> None:
+    def __init__(self, max_items: int = 32, ttl_seconds: float = 3600.0) -> None:
         self._max_items = max_items
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
@@ -311,7 +320,9 @@ class PurchaseMandateManager:
         observation: Any,
         shipping_address: str = "",
         payment_method: str = "",
-        ttl_seconds: int = 180,
+        ttl_seconds: int = 90,
+        review_ttl_seconds: int | None = None,
+        await_ttl_seconds: int = 1800,
     ) -> dict[str, Any]:
         if observation is None or not getattr(observation, "screenshot_sha256", ""):
             raise ValueError("No trusted browser checkout screenshot cached for this capture_sha256")
@@ -332,6 +343,8 @@ class PurchaseMandateManager:
             shipping_address=shipping_address,
             payment_method=payment_method,
             ttl_seconds=ttl_seconds,
+            review_ttl_seconds=review_ttl_seconds,
+            await_ttl_seconds=await_ttl_seconds,
         )
         record = self._store.create_purchase_mandate(mandate, digest)
         self._screenshots.put(
@@ -351,7 +364,13 @@ class PurchaseMandateManager:
         )
         return self._format_public(record, include_screenshot=False)
 
-    def get(self, mandate_id: str, *, include_screenshot: bool = False) -> dict[str, Any] | None:
+    def get(
+        self,
+        mandate_id: str,
+        *,
+        include_screenshot: bool = False,
+        mark_viewed: bool = False,
+    ) -> dict[str, Any] | None:
         if not MANDATE_ID_RE.fullmatch(mandate_id or ""):
             return None
         record = self._store.get_purchase_mandate(mandate_id)
@@ -359,6 +378,8 @@ class PurchaseMandateManager:
             return None
         if record["status"] == "pending" and time.time() > float(record["expires_at"]):
             record = self._store.expire_purchase_mandate(mandate_id) or record
+        elif mark_viewed and record["status"] == "pending" and record.get("viewed_at") is None:
+            record = self._store.mark_purchase_mandate_viewed(mandate_id) or record
         return self._format_public(record, include_screenshot=include_screenshot)
 
     def approve(
@@ -540,6 +561,8 @@ class PurchaseMandateManager:
             "capture_sha256": mandate["capture_sha256"],
             "action": mandate["action"],
             "created_at": record["created_at"],
+            "viewed_at": record.get("viewed_at"),
+            "review_ttl_seconds": record.get("review_ttl_seconds", 90),
             "expires_at": record["expires_at"],
             "resolved_at": record["resolved_at"],
             "consumed_at": record["consumed_at"],

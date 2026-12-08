@@ -109,6 +109,8 @@ CREATE TABLE IF NOT EXISTS purchase_mandates (
     resolution_note TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL,
+    viewed_at REAL,
+    review_ttl_seconds INTEGER NOT NULL DEFAULT 90,
     resolved_at REAL,
     consumed_at REAL
 );
@@ -137,11 +139,19 @@ class SignetStore:
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.executescript(SCHEMA)
+            self._migrate_purchase_mandates_locked()
             self._conn.commit()
         try:
             db_path.chmod(0o600)
         except OSError:
             pass
+
+    def _migrate_purchase_mandates_locked(self) -> None:
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(purchase_mandates)").fetchall()}
+        if "viewed_at" not in cols:
+            self._conn.execute("ALTER TABLE purchase_mandates ADD COLUMN viewed_at REAL")
+        if "review_ttl_seconds" not in cols:
+            self._conn.execute("ALTER TABLE purchase_mandates ADD COLUMN review_ttl_seconds INTEGER NOT NULL DEFAULT 90")
 
     def close(self) -> None:
         with self._lock:
@@ -562,15 +572,16 @@ class SignetStore:
     def create_purchase_mandate(self, mandate: dict[str, Any], mandate_sha256: str) -> dict[str, Any]:
         mandate_id = str(mandate["mandate_id"])
         action = mandate["action"]
+        review_ttl = int(mandate.get("review_ttl_seconds") or 90)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO purchase_mandates (
                     id, agent_id, mandate_sha256, mandate_json, status,
                     grounded_url, grounded_origin, capture_sha256,
-                    action_tool, action_args_json, created_at, expires_at
+                    action_tool, action_args_json, created_at, expires_at, review_ttl_seconds
                 )
-                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mandate_id,
@@ -584,10 +595,34 @@ class SignetStore:
                     json.dumps(action["tool_args"], sort_keys=True, separators=(",", ":"), ensure_ascii=True),
                     float(mandate["created_at"]),
                     float(mandate["expires_at"]),
+                    review_ttl,
                 ),
             )
             self._conn.commit()
         return self.get_purchase_mandate(mandate_id)  # type: ignore[return-value]
+
+    def mark_purchase_mandate_viewed(self, mandate_id: str) -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT expires_at, viewed_at, review_ttl_seconds, status FROM purchase_mandates WHERE id = ?",
+                (mandate_id,),
+            ).fetchone()
+            if row is None or row["status"] != "pending":
+                return self.get_purchase_mandate(mandate_id)
+            if row["viewed_at"] is None:
+                review_ttl = int(row["review_ttl_seconds"] or 90)
+                new_expires = min(float(row["expires_at"]), now + review_ttl)
+                self._conn.execute(
+                    """
+                    UPDATE purchase_mandates
+                    SET viewed_at = ?, expires_at = ?
+                    WHERE id = ? AND status = 'pending' AND viewed_at IS NULL
+                    """,
+                    (now, new_expires, mandate_id),
+                )
+                self._conn.commit()
+        return self.get_purchase_mandate(mandate_id)
 
     def get_purchase_mandate(self, mandate_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -696,6 +731,8 @@ class SignetStore:
             "resolution_note": row["resolution_note"],
             "created_at": row["created_at"],
             "expires_at": row["expires_at"],
+            "viewed_at": row["viewed_at"],
+            "review_ttl_seconds": row["review_ttl_seconds"],
             "resolved_at": row["resolved_at"],
             "consumed_at": row["consumed_at"],
         }

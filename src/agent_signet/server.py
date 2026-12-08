@@ -392,7 +392,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if path.startswith("/admin/api/purchases/mandates/"):
                     mandate_id = urllib.parse.unquote(path[len("/admin/api/purchases/mandates/") :]).strip("/")
                     include_shot = (qs.get("include_screenshot") or ["0"])[0] in ("1", "true", "yes")
-                    mandate = ctx.purchases.get(mandate_id, include_screenshot=include_shot)
+                    mark_viewed = (qs.get("mark_viewed") or ["0"])[0] in ("1", "true", "yes")
+                    mandate = ctx.purchases.get(mandate_id, include_screenshot=include_shot, mark_viewed=mark_viewed)
                     if mandate is None:
                         self._send_json(404, {"error": "Purchase mandate not found"})
                         return
@@ -802,7 +803,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     observation=obs,
                     shipping_address=body.get("shipping_address") or "",
                     payment_method=body.get("payment_method") or "",
-                    ttl_seconds=body.get("ttl_seconds", 180),
+                    ttl_seconds=body.get("ttl_seconds", 90),
+                    review_ttl_seconds=body.get("review_ttl_seconds"),
+                    await_ttl_seconds=body.get("await_ttl_seconds", 1800),
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
