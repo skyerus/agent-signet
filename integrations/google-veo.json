@@ -1,9 +1,9 @@
 {
   "id": "google-veo",
-  "display_name": "Google Veo (Gemini Video API)",
+  "display_name": "Google Veo & Nano Banana (Gemini Media API)",
   "protocol": "mcp",
   "category": "media",
-  "description": "Google Veo 3.1 text-to-video and first/last-frame video generation via the Gemini Developer API.",
+  "description": "Google Veo 3.1 video generation and Nano Banana 3 (gemini-nano-banana-3) image generation/editing via the Gemini Developer API.",
   "auth": {
     "type": "api_key",
     "header": "x-goog-api-key",
@@ -14,5 +14,5 @@
     "command": "python3",
     "args": ["-m", "agent_signet.servers.veo_mcp"]
   },
-  "plain_english_guidance": "Allow listing models, polling generation jobs, and downloading completed clips freely; only allow generate_video (which incurs paid API credits) when the user explicitly asked to generate video clips."
+  "plain_english_guidance": "Allow listing models, polling generation jobs, and downloading completed clips or cached images freely; only allow generate_video or generate_image (which incur paid API credits) when the user explicitly asked to generate media."
 }

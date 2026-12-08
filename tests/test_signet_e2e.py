@@ -1392,9 +1392,13 @@ for line in sys.stdin:
         self.assertIn("google-veo__default__generate_video", tools)
         self.assertIn("google-veo__default__poll_video", tools)
         self.assertIn("google-veo__default__download_video", tools)
+        self.assertIn("google-veo__default__generate_image", tools)
+        self.assertIn("google-veo__default__download_image", tools)
         self.assertFalse(tools["google-veo__default__generate_video"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["google-veo__default__poll_video"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["google-veo__default__download_video"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["google-veo__default__generate_image"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["google-veo__default__download_image"]["annotations"]["readOnlyHint"])
 
         # 3. download_video rejects non-googleapis URLs (SSRF / API-key exfiltration guard)
         status, dl_res = http_json(

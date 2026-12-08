@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """
-Zero-dependency Google Veo (Gemini Developer API) stdio MCP server hosted inside Agent Signet.
+Zero-dependency Google Veo & Nano Banana (Gemini Media API) stdio MCP server hosted inside Agent Signet.
 
 Receives `GEMINI_API_KEY` (or `api_key`) strictly from Agent Signet's encrypted Vault via
 process env — agent sandboxes never see the API key.
 
 Tools:
-  - list_models    [read-only]  List available Veo video models.
+  - list_models    [read-only]  List available Veo video & Nano Banana image models.
   - generate_video [judged]     Start a Veo text-to-video or frames-to-video generation job.
   - poll_video     [read-only]  Poll a long-running operation and return status + video URIs.
   - download_video [read-only]  Download a completed video inside the Hub and read base64 chunks.
+  - generate_image [judged]     Generate or edit images with Nano Banana 3 (gemini-nano-banana-3).
+  - download_image [read-only]  Read cached generated image bytes from the Hub in base64 chunks.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -29,17 +32,26 @@ from typing import Any
 
 BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_MODEL = "veo-3.1-fast-generate-preview"
+DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3"
 CACHE_DIR = Path(tempfile.gettempdir()) / "agent-signet-veo-cache"
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_MIME_EXTENSIONS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "list_models",
-        "description": "List available Google Veo video generation models (or all Gemini models when include_all=true) on the connected Gemini API account.",
+        "description": "List available Google Veo video and Nano Banana image generation models (or all Gemini models when include_all=true) on the connected Gemini API account.",
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "include_all": {"type": "boolean", "description": "If true, return all model IDs instead of filtering to video/Veo models."},
+                "include_all": {"type": "boolean", "description": "If true, return all model IDs instead of filtering to video/image generation models."},
             },
         },
     },
@@ -98,6 +110,69 @@ TOOLS: list[dict[str, Any]] = [
                 "offset_bytes": {"type": "integer", "description": "Byte offset for reading base64 chunks (default 0)."},
                 "max_bytes": {"type": "integer", "description": "Max raw bytes to return base64-encoded in this call (0 = metadata only, max 262144)."},
             },
+        },
+    },
+    {
+        "name": "generate_image",
+        "description": (
+            "Generate or edit images with Google Nano Banana 3 (default: gemini-nano-banana-3) via the Gemini Developer API. "
+            "Supports native RGBA alpha transparency, aspect_ratio, image_size (1K/2K/4K), and reference_images for editing. "
+            "Incurs paid API usage; caches generated images inside the Hub and returns media_id handles for download_image."
+        ),
+        "annotations": {"readOnlyHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Visual prompt describing the image to generate or edit."},
+                "model": {
+                    "type": "string",
+                    "description": f"Gemini image model ID (default: {DEFAULT_IMAGE_MODEL}; also gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-2.5-flash-image).",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Optional aspect ratio (e.g. 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9).",
+                },
+                "image_size": {
+                    "type": "string",
+                    "description": "Optional resolution tier (e.g. 1K, 2K, 4K).",
+                },
+                "reference_images": {
+                    "type": "array",
+                    "description": "Optional base64-encoded input images for editing or style/subject reference.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "data_b64": {"type": "string", "description": "Standard base64-encoded image bytes."},
+                            "mime_type": {"type": "string", "description": "MIME type (default image/png)."},
+                        },
+                        "required": ["data_b64"],
+                    },
+                },
+                "system_instruction": {"type": "string", "description": "Optional system instruction guiding style or brand constraints."},
+                "response_modalities": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Response modalities (default: ['TEXT', 'IMAGE']).",
+                },
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "download_image",
+        "description": (
+            "Read a generated image cached inside the Hub by media_id (from generate_image) in base64 chunks "
+            "(offset_bytes + max_bytes up to 262144 bytes per call)."
+        ),
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "media_id": {"type": "string", "description": "Cached media_id returned by generate_image."},
+                "offset_bytes": {"type": "integer", "description": "Byte offset for reading base64 chunks (default 0)."},
+                "max_bytes": {"type": "integer", "description": "Max raw bytes to return base64-encoded in this call (default 262144, 0 = metadata only, max 262144)."},
+            },
+            "required": ["media_id"],
         },
     },
 ]
@@ -174,7 +249,16 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 for m in res.get("models") or []:
                     mid = str(m.get("name") or "")
                     methods = m.get("supportedGenerationMethods") or []
-                    if include_all or "veo" in mid.lower() or "video" in mid.lower() or "predictLongRunning" in methods or "predict" in methods:
+                    if (
+                        include_all
+                        or "veo" in mid.lower()
+                        or "video" in mid.lower()
+                        or "image" in mid.lower()
+                        or "banana" in mid.lower()
+                        or "imagen" in mid.lower()
+                        or "predictLongRunning" in methods
+                        or "predict" in methods
+                    ):
                         models.append({
                             "id": mid.removeprefix("models/"),
                             "display_name": m.get("displayName"),
@@ -187,6 +271,8 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         elif name == "generate_video":
             model = str(args.get("model") or DEFAULT_MODEL).strip().removeprefix("models/")
+            if not _MODEL_ID_RE.fullmatch(model):
+                raise ValueError("Invalid model ID.")
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("prompt is required.")
@@ -274,6 +360,146 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             data = {
                 "media_id": media_id,
                 "mime_type": mime,
+                "size_bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "offset_bytes": offset,
+                "returned_bytes": len(chunk),
+                "eof": (offset + len(chunk)) >= len(raw),
+            }
+            if max_bytes > 0:
+                data["data_b64"] = base64.b64encode(chunk).decode("ascii")
+
+        elif name == "generate_image":
+            model = str(args.get("model") or DEFAULT_IMAGE_MODEL).strip().removeprefix("models/")
+            if not _MODEL_ID_RE.fullmatch(model):
+                raise ValueError("Invalid model ID.")
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("prompt is required.")
+
+            parts: list[dict[str, Any]] = []
+            raw_refs = args.get("reference_images")
+            if raw_refs is not None:
+                if not isinstance(raw_refs, list):
+                    raise ValueError("reference_images must be a list.")
+                if len(raw_refs) > 8:
+                    raise ValueError("At most 8 reference_images are supported per call.")
+                for idx, ref in enumerate(raw_refs):
+                    if not isinstance(ref, dict):
+                        raise ValueError(f"reference_images[{idx}] must be an object.")
+                    ref_b64 = str(ref.get("data_b64") or "").strip()
+                    if not ref_b64:
+                        raise ValueError(f"reference_images[{idx}].data_b64 is required.")
+                    try:
+                        base64.b64decode(ref_b64, validate=True)
+                    except (ValueError, binascii.Error) as exc:
+                        raise ValueError(f"reference_images[{idx}].data_b64 is not valid base64.") from exc
+                    parts.append({
+                        "inlineData": {
+                            "mimeType": str(ref.get("mime_type") or "image/png").strip() or "image/png",
+                            "data": ref_b64,
+                        }
+                    })
+            parts.append({"text": prompt})
+
+            raw_modalities = args.get("response_modalities")
+            if raw_modalities is None:
+                modalities = ["TEXT", "IMAGE"]
+            elif isinstance(raw_modalities, list) and raw_modalities and all(isinstance(m, str) and m.strip() for m in raw_modalities):
+                modalities = [m.strip().upper() for m in raw_modalities]
+            else:
+                raise ValueError("response_modalities must be a non-empty list of strings.")
+
+            gen_cfg: dict[str, Any] = {"responseModalities": modalities}
+            image_cfg: dict[str, Any] = {}
+            if args.get("aspect_ratio"):
+                image_cfg["aspectRatio"] = str(args["aspect_ratio"]).strip()
+            if args.get("image_size"):
+                image_cfg["imageSize"] = str(args["image_size"]).strip()
+            if image_cfg:
+                gen_cfg["imageConfig"] = image_cfg
+
+            body: dict[str, Any] = {
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": gen_cfg,
+            }
+            sys_inst = str(args.get("system_instruction") or "").strip()
+            if sys_inst:
+                body["systemInstruction"] = {"parts": [{"text": sys_inst}]}
+
+            res = _api_json("POST", f"/models/{model}:generateContent", body, timeout=180)
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            text_parts: list[str] = []
+            images: list[dict[str, Any]] = []
+            candidates = res.get("candidates") or []
+            finish_reason = candidates[0].get("finishReason") if candidates and isinstance(candidates[0], dict) else None
+
+            for cand in candidates:
+                if not isinstance(cand, dict):
+                    continue
+                content = cand.get("content") or {}
+                for part in content.get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if isinstance(part.get("text"), str) and part["text"]:
+                        text_parts.append(part["text"])
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inline, dict) and isinstance(inline.get("data"), str) and inline["data"]:
+                        raw = base64.b64decode(inline["data"])
+                        mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png").strip().lower()
+                        ext = _MIME_EXTENSIONS.get(mime, ".png")
+                        digest = hashlib.sha256(raw).hexdigest()
+                        media_id = digest[:24]
+                        img_path = CACHE_DIR / f"{media_id}.img"
+                        meta_path = CACHE_DIR / f"{media_id}.img.json"
+                        fd = os.open(img_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(raw)
+                        mfd = os.open(meta_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        with os.fdopen(mfd, "w", encoding="utf-8") as mh:
+                            json.dump({"mime_type": mime, "extension": ext, "sha256": digest, "size_bytes": len(raw)}, mh)
+                        images.append({
+                            "media_id": media_id,
+                            "mime_type": mime,
+                            "extension": ext,
+                            "size_bytes": len(raw),
+                            "sha256": digest,
+                        })
+
+            data = {
+                "model": model,
+                "finish_reason": finish_reason,
+                "text": "\n".join(text_parts),
+                "images": images,
+                "usage_metadata": res.get("usageMetadata"),
+            }
+
+        elif name == "download_image":
+            media_id = str(args.get("media_id") or "").strip()
+            if not re.fullmatch(r"[a-f0-9]{16,64}", media_id):
+                raise ValueError("Invalid media_id.")
+            img_path = CACHE_DIR / f"{media_id}.img"
+            meta_path = CACHE_DIR / f"{media_id}.img.json"
+            if not img_path.is_file():
+                raise FileNotFoundError(f"media_id not found in Hub cache: {media_id}")
+            raw = img_path.read_bytes()
+            mime = "image/png"
+            ext = ".png"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text("utf-8"))
+                    mime = str(meta.get("mime_type") or mime)
+                    ext = str(meta.get("extension") or ext)
+                except (OSError, ValueError):
+                    pass
+            offset = max(0, int(args.get("offset_bytes") or 0))
+            raw_max = args.get("max_bytes")
+            max_bytes = 262144 if raw_max is None else max(0, min(int(raw_max), 262144))
+            chunk = raw[offset : offset + max_bytes] if max_bytes > 0 else b""
+            data = {
+                "media_id": media_id,
+                "mime_type": mime,
+                "extension": ext,
                 "size_bytes": len(raw),
                 "sha256": hashlib.sha256(raw).hexdigest(),
                 "offset_bytes": offset,
