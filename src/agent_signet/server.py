@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers
-from .browser import HAS_PIL, BrowserJudgeEngine, parse_a11y_snapshot, parse_pages_list
+from .browser import HAS_PIL, BrowserJudgeEngine, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
 from .crypto import SecretBox, load_or_create_master_key
 from .escalations import EscalationManager
 from .guard import PriorDenialMemory
@@ -539,7 +539,31 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             title = str(body.get("title") or "").strip()
             elements = body.get("elements") if isinstance(body.get("elements"), dict) else None
             pages = body.get("pages") if isinstance(body.get("pages"), dict) else None
-            if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip():
+            screenshot_b64 = str(body.get("screenshot_b64") or "")
+            screenshot_mime = str(body.get("screenshot_mime") or "")
+            width = int(body.get("width") or 0)
+            height = int(body.get("height") or 0)
+
+            cua_raw = body.get("cua_observation")
+            if cua_raw is None and isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].lstrip().startswith("{"):
+                cua_raw = body["snapshot_text"]
+            if cua_raw:
+                parsed_cua = parse_cua_observation(cua_raw)
+                if parsed_cua:
+                    if page_id == "default" and parsed_cua.get("page_id"):
+                        page_id = str(parsed_cua["page_id"])
+                    url = url or str(parsed_cua.get("url") or "")
+                    title = title or str(parsed_cua.get("title") or "")
+                    elements = elements or parsed_cua.get("elements")
+                    if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
+                        screenshot_b64 = str(parsed_cua["screenshot_b64"])
+                        screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
+                    if not width and parsed_cua.get("width"):
+                        width = int(parsed_cua["width"])
+                    if not height and parsed_cua.get("height"):
+                        height = int(parsed_cua["height"])
+
+            if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip() and not elements:
                 s_url, s_title, s_els = parse_a11y_snapshot(body["snapshot_text"])
                 url = url or s_url
                 title = title or s_title
@@ -554,10 +578,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 title=title,
                 elements=elements,
                 pages=pages,
-                screenshot_b64=str(body.get("screenshot_b64") or ""),
-                screenshot_mime=str(body.get("screenshot_mime") or ""),
-                width=int(body.get("width") or 0),
-                height=int(body.get("height") or 0),
+                screenshot_b64=screenshot_b64,
+                screenshot_mime=screenshot_mime,
+                width=width,
+                height=height,
             )
             self._send_json(
                 200,
@@ -651,7 +675,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if lease is None:
                 # Also check normalized base tool name (e.g. `chrome_input` vs `mcp_riptide_hermes_browser_chrome_input`)
                 base = tool_name.split("__")[-1]
-                for prefix in ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__"):
+                for prefix in (
+                    "mcp_riptide_hermes_browser_",
+                    "mcp__riptide_hermes_browser__",
+                    "mcp_cua_driver_",
+                    "mcp__cua_driver__",
+                    "mcp_cua-driver_",
+                    "mcp__cua-driver__",
+                ):
                     lease = ctx.leases.consume(
                         agent["id"],
                         f"browser:{prefix}{base}",

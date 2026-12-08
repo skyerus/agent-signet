@@ -59,8 +59,40 @@ READONLY_CHROME_ACTIONS = frozenset(
 )
 
 
+READONLY_CUA_ACTIONS = frozenset(
+    {
+        "cua_observe",
+        "list_apps",
+        "list_windows",
+        "get_window_state",
+        "get_accessibility_tree",
+        "verify_state",
+        "parse_visual_regions",
+        "get_desktop_state",
+        "get_screen_size",
+        "get_cursor_position",
+        "zoom",
+        "get_browser_state",
+        "page",
+        "get_guide",
+        "get_config",
+        "health_report",
+        "check_for_update",
+        "get_recording_state",
+        "get_agent_cursor_state",
+        "get_session",
+        "list_sessions",
+        "debug_window_info",
+        "move_cursor",
+        "scroll",
+    }
+)
+
+
 def _is_readonly_chrome_tool(tool_name: str) -> bool:
     low = (tool_name or "").strip().lower()
+    if low == "cua_observe":
+        return True
     for prefix in (
         "mcp_chrome_devtools_",
         "mcp__chrome_devtools__",
@@ -69,6 +101,19 @@ def _is_readonly_chrome_tool(tool_name: str) -> bool:
     ):
         if low.startswith(prefix):
             return low[len(prefix) :] in READONLY_CHROME_ACTIONS
+    for prefix in (
+        "mcp_cua_driver_",
+        "mcp__cua_driver__",
+        "mcp_cua-driver_",
+        "mcp__cua-driver__",
+        "mcp_cua_",
+        "mcp__cua__",
+    ):
+        if low.startswith(prefix):
+            return low[len(prefix) :] in READONLY_CUA_ACTIONS
+    for prefix in ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__"):
+        if low.startswith(prefix) and low[len(prefix) :] == "cua_observe":
+            return True
     return False
 
 
@@ -575,9 +620,23 @@ def _is_signet_hub_tool(tool_name: str, server_filter: str) -> bool:
     return any(tool_name.startswith(p) for p in prefixes)
 
 
+def _is_cua_driver_mcp_tool(tool_name: str) -> bool:
+    low = (tool_name or "").strip().lower()
+    return low.startswith(
+        (
+            "mcp_cua_driver_",
+            "mcp__cua_driver__",
+            "mcp_cua-driver_",
+            "mcp__cua-driver__",
+            "mcp_cua_",
+            "mcp__cua__",
+        )
+    )
+
+
 def _is_hub_browser_tool(tool_name: str) -> bool:
     low = (tool_name or "").strip().lower()
-    return low in ("computer_use", "chrome_input", "chrome_handoff") or low.startswith(
+    return low in ("computer_use", "chrome_input", "chrome_handoff", "cua_observe", "cua_browser", "cua_desktop") or low.startswith(
         ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__")
     )
 
@@ -758,7 +817,8 @@ def main() -> int:
             user_messages = [_env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT")]
 
     # Route 1: Hub-hosted browser / computer-use tool -> Hub /v1/browser/evaluate
-    if _is_hub_browser_tool(tool_name):
+    # (Also route standalone cua-driver MCP calls to Hub on headless hosts without a Local Guard.)
+    if _is_hub_browser_tool(tool_name) or (not guard_url and _is_cua_driver_mcp_tool(tool_name)):
         token = _resolve_hub_token()
         if token:
             return _eval_hub_browser(hub_url, token, harness, tool_name, tool_args, user_messages, conv_id)
