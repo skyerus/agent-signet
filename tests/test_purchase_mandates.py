@@ -324,6 +324,7 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertEqual(st_dec, 200, dec_resp)
         self.assertEqual(dec_resp["mandate"]["status"], "declined")
 
+    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
     def test_review_countdown_starts_on_first_view_without_mutating_digest(self) -> None:
         capture_sha = self._observe_checkout("https://uk.missoma.com/checkout")
         st, resp = self._create_mandate(

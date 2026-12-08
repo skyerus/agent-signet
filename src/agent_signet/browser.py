@@ -801,6 +801,12 @@ class BrowserObservationStore:
         with self._lock:
             self._prune_locked(now)
             obs = self._obs.get((scope, pid))
+            if pid.startswith("win:"):
+                desktop_obs = self._obs.get((scope, "desktop"))
+                if obs is None and desktop_obs is not None:
+                    return desktop_obs
+                if obs is not None and desktop_obs is not None and desktop_obs.captured_at > obs.captured_at:
+                    return desktop_obs
             if obs is not None:
                 return obs
             # If caller named a specific tab ID, check authoritative page table first — NEVER leak a different tab's URL!
