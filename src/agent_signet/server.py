@@ -827,7 +827,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 agent_id=agent["id"],
                 capture_sha256=str(body.get("capture_sha256") or ""),
                 action_tool=str(body.get("action_tool") or ""),
-                action_args=body.get("action_args") if isinstance(body.get("action_args"), dict) else {},
+                action_args=body.get("action_args") if isinstance(body.get("action_args"), dict) else None,
             )
             self._send_json(
                 200,
