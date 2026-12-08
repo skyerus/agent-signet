@@ -315,6 +315,42 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertEqual(st_dec, 200, dec_resp)
         self.assertEqual(dec_resp["mandate"]["status"], "declined")
 
+    def test_review_countdown_starts_on_first_view_without_mutating_digest(self) -> None:
+        capture_sha = self._observe_checkout("https://uk.missoma.com/checkout")
+        st, resp = self._create_mandate(
+            capture_sha,
+            merchant="Missoma UK",
+            review_ttl_seconds=90,
+            await_ttl_seconds=1800,
+        )
+        self.assertEqual(st, 200, resp)
+        m = resp["mandate"]
+        mid = m["mandate_id"]
+        orig_sha = m["mandate_sha256"]
+        self.assertIsNone(m["viewed_at"])
+        self.assertGreater(m["expires_at"] - m["created_at"], 1700)
+
+        # First view starts the 90s countdown and keeps mandate_sha256 identical
+        st_v1, v1 = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mid}?include_screenshot=1&mark_viewed=1",
+            self.ctx.admin_token,
+        )
+        self.assertEqual(st_v1, 200, v1)
+        m1 = v1["mandate"]
+        self.assertEqual(m1["mandate_sha256"], orig_sha)
+        self.assertIsNotNone(m1["viewed_at"])
+        self.assertLessEqual(m1["expires_at"] - m1["viewed_at"], 91.0)
+        self.assertGreaterEqual(m1["expires_at"] - m1["viewed_at"], 88.0)
+
+        # Subsequent view is idempotent (cannot extend expires_at)
+        st_v2, v2 = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mid}?include_screenshot=1&mark_viewed=1",
+            self.ctx.admin_token,
+        )
+        self.assertEqual(st_v2, 200, v2)
+        self.assertEqual(v2["mandate"]["expires_at"], m1["expires_at"])
+        self.assertEqual(v2["mandate"]["viewed_at"], m1["viewed_at"])
+
 
 if __name__ == "__main__":
     unittest.main()
