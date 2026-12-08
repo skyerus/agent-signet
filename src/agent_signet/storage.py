@@ -90,8 +90,32 @@ CREATE TABLE IF NOT EXISTS tool_schema_cache (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS purchase_mandates (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    mandate_sha256 TEXT NOT NULL,
+    mandate_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', -- "pending" | "approved" | "declined" | "expired" | "consumed"
+    grounded_url TEXT NOT NULL DEFAULT '',
+    grounded_origin TEXT NOT NULL DEFAULT '',
+    capture_sha256 TEXT NOT NULL,
+    action_tool TEXT NOT NULL,
+    action_args_json TEXT NOT NULL,
+    auth_method TEXT NOT NULL DEFAULT '',
+    device_id TEXT NOT NULL DEFAULT '',
+    approver_key_sha256 TEXT NOT NULL DEFAULT '',
+    signature_b64 TEXT NOT NULL DEFAULT '',
+    public_key_b64 TEXT NOT NULL DEFAULT '',
+    resolution_note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    resolved_at REAL,
+    consumed_at REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_escalations_status_created ON escalations(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_purchase_mandates_status_created ON purchase_mandates(status, created_at DESC);
 """
 
 
@@ -532,3 +556,146 @@ class SignetStore:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+    # --- Purchase Cart Mandates ---
+
+    def create_purchase_mandate(self, mandate: dict[str, Any], mandate_sha256: str) -> dict[str, Any]:
+        mandate_id = str(mandate["mandate_id"])
+        action = mandate["action"]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO purchase_mandates (
+                    id, agent_id, mandate_sha256, mandate_json, status,
+                    grounded_url, grounded_origin, capture_sha256,
+                    action_tool, action_args_json, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mandate_id,
+                    str(mandate["agent_id"]),
+                    mandate_sha256,
+                    json.dumps(mandate, sort_keys=True, separators=(",", ":"), ensure_ascii=True),
+                    str(mandate.get("grounded_url") or ""),
+                    str(mandate.get("grounded_origin") or ""),
+                    str(mandate["capture_sha256"]),
+                    str(action["tool_name"]),
+                    json.dumps(action["tool_args"], sort_keys=True, separators=(",", ":"), ensure_ascii=True),
+                    float(mandate["created_at"]),
+                    float(mandate["expires_at"]),
+                ),
+            )
+            self._conn.commit()
+        return self.get_purchase_mandate(mandate_id)  # type: ignore[return-value]
+
+    def get_purchase_mandate(self, mandate_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM purchase_mandates WHERE id = ?", (mandate_id,)).fetchone()
+        return self._row_to_purchase_mandate(row) if row else None
+
+    def resolve_purchase_mandate(
+        self,
+        mandate_id: str,
+        *,
+        status: str,
+        auth_method: str = "",
+        device_id: str = "",
+        approver_key_sha256: str = "",
+        signature_b64: str = "",
+        public_key_b64: str = "",
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE purchase_mandates
+                SET status = ?, auth_method = ?, device_id = ?, approver_key_sha256 = ?,
+                    signature_b64 = ?, public_key_b64 = ?, resolution_note = ?, resolved_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (
+                    status,
+                    auth_method,
+                    device_id,
+                    approver_key_sha256,
+                    signature_b64,
+                    public_key_b64,
+                    note,
+                    time.time(),
+                    mandate_id,
+                ),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_purchase_mandate(mandate_id)
+
+    def expire_purchase_mandate(self, mandate_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE purchase_mandates
+                SET status = 'expired', resolution_note = 'Mandate expired before approval.', resolved_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (time.time(), mandate_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_purchase_mandate(mandate_id)
+
+    def consume_purchase_mandate(self, mandate_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE purchase_mandates
+                SET status = 'consumed', consumed_at = ?
+                WHERE id = ? AND status = 'approved'
+                """,
+                (time.time(), mandate_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_purchase_mandate(mandate_id)
+
+    def list_purchase_mandates(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM purchase_mandates WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM purchase_mandates ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [self._row_to_purchase_mandate(r) for r in rows]
+
+    @staticmethod
+    def _row_to_purchase_mandate(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "agent_id": row["agent_id"],
+            "mandate_sha256": row["mandate_sha256"],
+            "mandate": json.loads(row["mandate_json"]),
+            "status": row["status"],
+            "grounded_url": row["grounded_url"],
+            "grounded_origin": row["grounded_origin"],
+            "capture_sha256": row["capture_sha256"],
+            "action_tool": row["action_tool"],
+            "action_args": json.loads(row["action_args_json"]),
+            "auth_method": row["auth_method"],
+            "device_id": row["device_id"],
+            "approver_key_sha256": row["approver_key_sha256"],
+            "signature_b64": row["signature_b64"],
+            "public_key_b64": row["public_key_b64"],
+            "resolution_note": row["resolution_note"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "resolved_at": row["resolved_at"],
+            "consumed_at": row["consumed_at"],
+        }

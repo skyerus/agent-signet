@@ -68,6 +68,7 @@ READONLY_BROWSER_ACTIONS = frozenset(
         "capture",
         "handoff",
         "chrome_handoff",
+        "request_purchase_approval",
         "list_pages",
         "select_page",
         "take_snapshot",
@@ -830,6 +831,36 @@ class BrowserObservationStore:
             entry = self._pages_by_scope.get(scope)
             pages = entry[1] if entry else {}
             return dict(pages.get(str(page_id)) or {})
+
+    def find_by_capture_sha256(
+        self,
+        agent_id: str,
+        capture_sha256: str,
+        *,
+        scope_key: str | None = None,
+    ) -> BrowserObservation | None:
+        """Look up a fresh trusted browser observation matching an exact screenshot digest."""
+        target_sha = (capture_sha256 or "").strip().lower()
+        if not target_sha:
+            return None
+        prefix = f"{agent_id}:"
+        scope = (scope_key or "").strip()
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            matches: list[BrowserObservation] = []
+            for obs in self._obs.values():
+                if not obs.screenshot_sha256:
+                    continue
+                if scope and obs.scope_key != scope:
+                    continue
+                if not scope and not obs.scope_key.startswith(prefix):
+                    continue
+                if obs.screenshot_sha256.lower() == target_sha:
+                    matches.append(obs)
+            if not matches:
+                return None
+            return max(matches, key=lambda o: o.updated_at)
 
     def list_summaries(self) -> list[dict[str, Any]]:
         """Return sanitized metadata (no raw screenshot bytes) for active cached observations."""

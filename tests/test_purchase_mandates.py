@@ -1,0 +1,320 @@
+"""End-to-end tests for AP2-style Purchase Cart Mandates and P-256 cryptographic approval."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:
+    hashes = serialization = ec = decode_dss_signature = None  # type: ignore[assignment]
+    _HAS_CRYPTOGRAPHY = False
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from agent_signet.alignment import JudgeConfig
+from agent_signet.purchases import signing_message, verify_p256_signature
+from agent_signet.server import SignetContext, create_server
+
+
+def _http_json(url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="POST" if payload is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except Exception:
+            return exc.code, {"raw": raw}
+
+
+class TestPurchaseMandates(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ["SIGNET_QUIET"] = "1"
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.ctx = SignetContext(
+            data_dir=Path(cls.tmpdir.name),
+            judge_config=JudgeConfig(provider="mock"),
+            lease_ttl_seconds=30.0,
+        )
+        cls.server = create_server("127.0.0.1", 0, cls.ctx)
+        cls.port = cls.server.server_address[1]
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+        _, created = _http_json(
+            f"{cls.base}/admin/api/agents",
+            cls.ctx.admin_token,
+            {"id": "shopper", "name": "Shopper Agent", "grants": []},
+        )
+        cls.agent_token = created["token"]
+
+        _, other = _http_json(
+            f"{cls.base}/admin/api/agents",
+            cls.ctx.admin_token,
+            {"id": "other-agent", "name": "Other Agent", "grants": []},
+        )
+        cls.other_token = other["token"]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.ctx.close()
+        cls.tmpdir.cleanup()
+
+    def _observe_checkout(self, url: str = "https://www.amazon.co.uk/gp/buy/spc/handlers/display.html") -> str:
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-checkout-screenshot-" + os.urandom(8)
+        status, resp = _http_json(
+            f"{self.base}/v1/browser/observe",
+            self.agent_token,
+            {
+                "scope_key": "/root/.hermes",
+                "page_id": "tab:1",
+                "url": url,
+                "title": "Place your order - Amazon UK",
+                "screenshot_b64": base64.b64encode(png_bytes).decode("ascii"),
+                "screenshot_mime": "image/png",
+                "width": 1280,
+                "height": 800,
+            },
+        )
+        self.assertEqual(status, 200, resp)
+        return resp["capture_sha256"]
+
+    def _create_mandate(self, capture_sha256: str, **overrides) -> tuple[int, dict]:
+        payload = {
+            "scope_key": "/root/.hermes",
+            "merchant": "Amazon UK",
+            "items": [{"title": "AeroPress Coffee Maker", "quantity": 1, "unit_price": "£34.99"}],
+            "total_minor": 3499,
+            "currency": "GBP",
+            "total_display": "£34.99",
+            "shipping_address": "10 Downing Street, London",
+            "payment_method": "Visa •••• 4242",
+            "capture_sha256": capture_sha256,
+            "action_tool": "cua_browser",
+            "action_args": {"action": "click", "ref": "btn-place-order", "toolSummary": "Place order"},
+            **overrides,
+        }
+        return _http_json(f"{self.base}/v1/purchases/mandates", self.agent_token, payload)
+
+    def test_rejects_unobserved_capture_sha(self) -> None:
+        status, resp = self._create_mandate("0" * 32)
+        self.assertEqual(status, 400)
+        self.assertIn("capture_sha256", resp["error"])
+
+    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
+    def test_full_x963_der_secure_enclave_flow_and_fail_closed_consume(self) -> None:
+        capture_sha = self._observe_checkout()
+        status, resp = self._create_mandate(capture_sha)
+        self.assertEqual(status, 200, resp)
+        mandate = resp["mandate"]
+        mandate_id = mandate["mandate_id"]
+        mandate_sha = mandate["mandate_sha256"]
+        self.assertEqual(mandate["grounded_origin"], "https://www.amazon.co.uk")
+        self.assertEqual(mandate["status"], "pending")
+        self.assertEqual(mandate["action"]["tool_name"], "cua_browser")
+        self.assertNotIn("toolSummary", mandate["action"]["tool_args"])
+
+        # Admin read returns trusted screenshot
+        st_read, read_resp = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mandate_id}?include_screenshot=1",
+            self.ctx.admin_token,
+        )
+        self.assertEqual(st_read, 200, read_resp)
+        self.assertTrue(read_resp["mandate"]["screenshot_b64"])
+        self.assertEqual(read_resp["mandate"]["screenshot_mime"], "image/png")
+
+        # Cannot consume before approval
+        st_pre, pre_resp = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mandate_id}/consume",
+            self.agent_token,
+            {
+                "capture_sha256": capture_sha,
+                "action_tool": "cua_browser",
+                "action_args": {"action": "click", "ref": "btn-place-order"},
+            },
+        )
+        self.assertEqual(st_pre, 200)
+        self.assertFalse(pre_resp["ok"])
+
+        # Sign using iOS Secure Enclave format: raw 65-byte X9.63 public key + ASN.1 DER ECDSA signature
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub_x963 = priv.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        self.assertEqual(len(pub_x963), 65)
+        msg = signing_message(mandate_id, mandate_sha)
+        der_sig = priv.sign(msg, ec.ECDSA(hashes.SHA256()))
+
+        # Forged signature fails
+        bad_sig = bytearray(der_sig)
+        bad_sig[-1] ^= 0xFF
+        st_bad, _ = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mandate_id}/approve",
+            self.ctx.admin_token,
+            {
+                "mandate_sha256": mandate_sha,
+                "device_id": "iphone-test",
+                "auth_method": "face_id_secure_enclave",
+                "signature_b64": base64.b64encode(bytes(bad_sig)).decode("ascii"),
+                "public_key_b64": base64.b64encode(pub_x963).decode("ascii"),
+            },
+        )
+        self.assertEqual(st_bad, 400)
+
+        # Wrong mandate digest fails
+        st_wrong_hash, _ = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mandate_id}/approve",
+            self.ctx.admin_token,
+            {
+                "mandate_sha256": "f" * 64,
+                "device_id": "iphone-test",
+                "auth_method": "face_id_secure_enclave",
+                "signature_b64": base64.b64encode(der_sig).decode("ascii"),
+                "public_key_b64": base64.b64encode(pub_x963).decode("ascii"),
+            },
+        )
+        self.assertEqual(st_wrong_hash, 400)
+
+        # Valid approval succeeds
+        st_ok, ok_resp = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mandate_id}/approve",
+            self.ctx.admin_token,
+            {
+                "mandate_sha256": mandate_sha,
+                "device_id": "iphone-test",
+                "auth_method": "face_id_secure_enclave",
+                "signature_b64": base64.b64encode(der_sig).decode("ascii"),
+                "public_key_b64": base64.b64encode(pub_x963).decode("ascii"),
+            },
+        )
+        self.assertEqual(st_ok, 200, ok_resp)
+        self.assertEqual(ok_resp["mandate"]["status"], "approved")
+        self.assertTrue(ok_resp["mandate"]["approver_key_sha256"])
+
+        # Other agent cannot consume it
+        _, other_consume = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mandate_id}/consume",
+            self.other_token,
+            {
+                "capture_sha256": capture_sha,
+                "action_tool": "cua_browser",
+                "action_args": {"action": "click", "ref": "btn-place-order"},
+            },
+        )
+        self.assertFalse(other_consume["ok"])
+
+        # Drifted screenshot fails closed
+        _, drift_consume = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mandate_id}/consume",
+            self.agent_token,
+            {
+                "capture_sha256": "a" * 32,
+                "action_tool": "cua_browser",
+                "action_args": {"action": "click", "ref": "btn-place-order"},
+            },
+        )
+        self.assertFalse(drift_consume["ok"])
+
+        # Drifted click target fails closed
+        _, arg_drift = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mandate_id}/consume",
+            self.agent_token,
+            {
+                "capture_sha256": capture_sha,
+                "action_tool": "cua_browser",
+                "action_args": {"action": "click", "ref": "btn-different"},
+            },
+        )
+        self.assertFalse(arg_drift["ok"])
+
+        # Exact match consumes cleanly once
+        _, consume_ok = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mandate_id}/consume",
+            self.agent_token,
+            {
+                "capture_sha256": capture_sha,
+                "action_tool": "cua_browser",
+                "action_args": {"action": "click", "ref": "btn-place-order"},
+            },
+        )
+        self.assertTrue(consume_ok["ok"], consume_ok)
+        self.assertEqual(consume_ok["mandate"]["status"], "consumed")
+
+        # Replay consumption fails closed
+        _, replay = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mandate_id}/consume",
+            self.agent_token,
+            {
+                "capture_sha256": capture_sha,
+                "action_tool": "cua_browser",
+                "action_args": {"action": "click", "ref": "btn-place-order"},
+            },
+        )
+        self.assertFalse(replay["ok"])
+
+    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
+    def test_spki_and_raw_p1363_signature_verification(self) -> None:
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub_spki = priv.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        msg = signing_message("pm_test12345678", "ab" * 32)
+        der_sig = priv.sign(msg, ec.ECDSA(hashes.SHA256()))
+        r, s = decode_dss_signature(der_sig)
+        raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        key_fp = verify_p256_signature(
+            msg,
+            base64.b64encode(raw_sig).decode("ascii"),
+            base64.b64encode(pub_spki).decode("ascii"),
+        )
+        self.assertEqual(len(key_fp), 64)
+
+    def test_decline_mandate(self) -> None:
+        capture_sha = self._observe_checkout("https://www.johnlewis.com/checkout")
+        st, resp = self._create_mandate(capture_sha, merchant="John Lewis")
+        self.assertEqual(st, 200, resp)
+        mid = resp["mandate"]["mandate_id"]
+        st_dec, dec_resp = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mid}/decline",
+            self.ctx.admin_token,
+            {"note": "Changed my mind"},
+        )
+        self.assertEqual(st_dec, 200, dec_resp)
+        self.assertEqual(dec_resp["mandate"]["status"], "declined")
+
+
+if __name__ == "__main__":
+    unittest.main()
