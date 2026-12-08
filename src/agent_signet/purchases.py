@@ -424,6 +424,7 @@ class PurchaseMandateManager:
             signature_b64=signature_b64.strip(),
             public_key_b64=public_key_b64.strip(),
             note=note[:240],
+            execution_ttl_seconds=120.0,
         )
         if updated is None:
             raise ValueError("Purchase mandate is no longer pending")
@@ -432,7 +433,7 @@ class PurchaseMandateManager:
         action_tool = updated["action_tool"]
         action_args = updated["action_args"]
         capture_sha256 = updated["capture_sha256"]
-        lease_ttl = max(15.0, min(60.0, float(updated["expires_at"]) - time.time()))
+        lease_ttl = max(30.0, min(120.0, float(updated["expires_at"]) - time.time()))
         self._leases.mint(
             updated["agent_id"],
             f"browser:{action_tool}",
@@ -492,8 +493,8 @@ class PurchaseMandateManager:
         *,
         agent_id: str,
         capture_sha256: str,
-        action_tool: str,
-        action_args: dict[str, Any],
+        action_tool: str = "",
+        action_args: dict[str, Any] | None = None,
     ) -> tuple[bool, str, dict[str, Any] | None]:
         if not MANDATE_ID_RE.fullmatch(mandate_id or ""):
             return False, "Invalid mandate_id.", None
@@ -509,14 +510,18 @@ class PurchaseMandateManager:
         if not hmac.compare_digest(str(record["capture_sha256"]).lower(), str(capture_sha256 or "").strip().lower()):
             return False, "Live checkout screenshot changed since approval; re-approval is required.", None
 
-        try:
-            norm_tool = _normalize_action_tool(action_tool)
-            clean_args = _clean_action_args(action_args)
-        except ValueError as exc:
-            return False, str(exc), None
+        if action_tool or action_args:
+            try:
+                norm_tool = _normalize_action_tool(action_tool)
+                clean_args = _clean_action_args(action_args)
+            except ValueError as exc:
+                return False, str(exc), None
 
-        if norm_tool != record["action_tool"] or canonical_json(clean_args) != canonical_json(record["action_args"]):
-            return False, "Checkout action no longer matches the approved Cart Mandate.", None
+            if norm_tool != record["action_tool"] or canonical_json(clean_args) != canonical_json(record["action_args"]):
+                return False, "Checkout action no longer matches the approved Cart Mandate.", None
+        else:
+            norm_tool = record["action_tool"]
+            clean_args = record["action_args"]
 
         consumed = self._store.consume_purchase_mandate(mandate_id)
         if consumed is None:

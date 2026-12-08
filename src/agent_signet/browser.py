@@ -69,6 +69,7 @@ READONLY_BROWSER_ACTIONS = frozenset(
         "handoff",
         "chrome_handoff",
         "request_purchase_approval",
+        "execute_approved_purchase",
         "list_pages",
         "select_page",
         "take_snapshot",

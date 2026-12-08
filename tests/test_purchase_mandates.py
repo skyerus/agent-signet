@@ -351,6 +351,37 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertEqual(v2["mandate"]["expires_at"], m1["expires_at"])
         self.assertEqual(v2["mandate"]["viewed_at"], m1["viewed_at"])
 
+        # Approve grants a >=120s execution window and consume without action args returns signed action
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub_x963 = priv.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        der_sig = priv.sign(signing_message(mid, orig_sha), ec.ECDSA(hashes.SHA256()))
+        st_app, app_resp = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mid}/approve",
+            self.ctx.admin_token,
+            {
+                "mandate_sha256": orig_sha,
+                "device_id": "iphone-test",
+                "auth_method": "face_id_secure_enclave",
+                "signature_b64": base64.b64encode(der_sig).decode("ascii"),
+                "public_key_b64": base64.b64encode(pub_x963).decode("ascii"),
+            },
+        )
+        self.assertEqual(st_app, 200, app_resp)
+        self.assertGreaterEqual(app_resp["mandate"]["expires_at"] - app_resp["mandate"]["resolved_at"], 118.0)
+
+        st_con, con_resp = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mid}/consume",
+            self.agent_token,
+            {"capture_sha256": capture_sha},
+        )
+        self.assertEqual(st_con, 200, con_resp)
+        self.assertTrue(con_resp["ok"], con_resp)
+        self.assertEqual(con_resp["mandate"]["action"]["tool_name"], "cua_browser")
+        self.assertEqual(con_resp["mandate"]["action"]["tool_args"]["ref"], "btn-place-order")
+
 
 if __name__ == "__main__":
     unittest.main()

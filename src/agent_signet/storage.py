@@ -640,27 +640,54 @@ class SignetStore:
         signature_b64: str = "",
         public_key_b64: str = "",
         note: str = "",
+        execution_ttl_seconds: float | None = None,
     ) -> dict[str, Any] | None:
+        now = time.time()
         with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE purchase_mandates
-                SET status = ?, auth_method = ?, device_id = ?, approver_key_sha256 = ?,
-                    signature_b64 = ?, public_key_b64 = ?, resolution_note = ?, resolved_at = ?
-                WHERE id = ? AND status = 'pending'
-                """,
-                (
-                    status,
-                    auth_method,
-                    device_id,
-                    approver_key_sha256,
-                    signature_b64,
-                    public_key_b64,
-                    note,
-                    time.time(),
-                    mandate_id,
-                ),
-            )
+            if status == "approved" and execution_ttl_seconds is not None and execution_ttl_seconds > 0:
+                min_expires = now + float(execution_ttl_seconds)
+                cur = self._conn.execute(
+                    """
+                    UPDATE purchase_mandates
+                    SET status = ?, auth_method = ?, device_id = ?, approver_key_sha256 = ?,
+                        signature_b64 = ?, public_key_b64 = ?, resolution_note = ?, resolved_at = ?,
+                        expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (
+                        status,
+                        auth_method,
+                        device_id,
+                        approver_key_sha256,
+                        signature_b64,
+                        public_key_b64,
+                        note,
+                        now,
+                        min_expires,
+                        min_expires,
+                        mandate_id,
+                    ),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE purchase_mandates
+                    SET status = ?, auth_method = ?, device_id = ?, approver_key_sha256 = ?,
+                        signature_b64 = ?, public_key_b64 = ?, resolution_note = ?, resolved_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (
+                        status,
+                        auth_method,
+                        device_id,
+                        approver_key_sha256,
+                        signature_b64,
+                        public_key_b64,
+                        note,
+                        now,
+                        mandate_id,
+                    ),
+                )
             self._conn.commit()
             if cur.rowcount == 0:
                 return None
