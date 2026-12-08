@@ -9,6 +9,7 @@ encrypted Vault via process env (auto-refreshed by UpstreamManager).
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -23,7 +24,9 @@ BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 TOOLS: list[dict[str, Any]] = [
     {"name": "get_profile", "description": "Get verified Gmail mailbox address and message counts.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
     {"name": "list_messages", "description": "List recent Gmail messages with metadata (from, subject, date, snippet, attachments).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}}},
-    {"name": "read_message", "description": "Read a specific Gmail message body and headers by ID.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "read_message", "description": "Read a specific Gmail message body, headers, and attachment metadata by ID.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "list_attachments", "description": "List attachments on a Gmail message with attachment_id, filename, mime_type, size, and part_id.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}}, "required": ["message_id"]}},
+    {"name": "get_attachment", "description": "Download a Gmail message attachment by message_id and attachment_id (or filename/part_id). Returns metadata, sha256, standard base64 data (data_base64), and UTF-8 text for text MIME types.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}, "attachment_id": {"type": "string", "description": "Gmail attachment ID from read_message or list_attachments."}, "filename": {"type": "string", "description": "Attachment filename to match if attachment_id is omitted."}, "part_id": {"type": "string", "description": "MIME part ID to match if attachment_id is omitted."}, "max_bytes": {"type": "integer", "description": "Optional safety cap on decoded attachment bytes (default 10485760 = 10 MiB, max 26214400 = 25 MiB)."}}, "required": ["message_id"]}},
     {"name": "list_labels", "description": "List Gmail labels.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
     {"name": "create_draft", "description": "Create a Gmail draft without sending.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "subject", "body"]}},
     {"name": "send_email", "description": "Send an email from this connected Gmail account.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "subject", "body"]}},
@@ -53,6 +56,16 @@ def _gm_request(method: str, path: str, query: dict[str, Any] | None = None, bod
         return json.loads(raw) if raw.strip() else {"status": resp.status}
 
 
+DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+HARD_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+TEXT_MIME_TYPES = frozenset({"application/json", "application/xml"})
+
+
+def _b64url_decode(data: str) -> bytes:
+    pad = (-len(data)) % 4
+    return base64.urlsafe_b64decode(data + ("=" * pad))
+
+
 def _attachment_names(part: dict[str, Any]) -> list[str]:
     out = []
     if part.get("filename"):
@@ -61,6 +74,52 @@ def _attachment_names(part: dict[str, Any]) -> list[str]:
         if isinstance(ch, dict):
             out.extend(_attachment_names(ch))
     return out
+
+
+def _extract_attachments(part: dict[str, Any], *, include_raw_inline: bool = False) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    body = part.get("body") or {}
+    filename = str(part.get("filename") or "")
+    attachment_id = str(body.get("attachmentId") or "")
+    if filename or attachment_id:
+        hdrs = {str(h.get("name") or "").lower(): str(h.get("value") or "") for h in (part.get("headers") or []) if isinstance(h, dict)}
+        entry: dict[str, Any] = {
+            "part_id": str(part.get("partId") or ""),
+            "filename": filename,
+            "mime_type": str(part.get("mimeType") or ""),
+            "size": int(body.get("size") or 0),
+            "attachment_id": attachment_id,
+            "content_id": hdrs.get("content-id", ""),
+            "disposition": hdrs.get("content-disposition", ""),
+            "inline_data": bool(body.get("data")) and not bool(attachment_id),
+        }
+        if include_raw_inline and body.get("data"):
+            entry["_inline_b64url"] = str(body["data"])
+        out.append(entry)
+    for ch in part.get("parts") or []:
+        if isinstance(ch, dict):
+            out.extend(_extract_attachments(ch, include_raw_inline=include_raw_inline))
+    return out
+
+
+def _match_attachment(attachments: list[dict[str, Any]], *, attachment_id: str, filename: str, part_id: str) -> dict[str, Any] | None:
+    if attachment_id:
+        for item in attachments:
+            if item.get("attachment_id") == attachment_id:
+                return item
+    if part_id:
+        for item in attachments:
+            if item.get("part_id") == part_id:
+                return item
+    if filename:
+        for item in attachments:
+            if item.get("filename") == filename:
+                return item
+        lowered = filename.lower()
+        for item in attachments:
+            if str(item.get("filename") or "").lower() == lowered:
+                return item
+    return None
 
 
 def _extract_body_text(payload: dict[str, Any]) -> str:
@@ -144,7 +203,8 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 })
             data = {"count": len(items), "messages": items}
         elif name == "read_message":
-            full = _gm_request("GET", f"/messages/{args['id']}", {"format": "full"})
+            msg_id = urllib.parse.quote(str(args["id"]), safe="")
+            full = _gm_request("GET", f"/messages/{msg_id}", {"format": "full"})
             payload = full.get("payload") or {}
             hdrs = {h["name"].lower(): h["value"] for h in (payload.get("headers") or [])}
             data = {
@@ -155,8 +215,74 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "to": hdrs.get("to"),
                 "subject": hdrs.get("subject"),
                 "attachments": _attachment_names(payload),
+                "attachment_details": _extract_attachments(payload),
                 "body": _extract_body_text(payload)[:16000],
             }
+        elif name == "list_attachments":
+            raw_msg_id = str(args.get("message_id") or args.get("id") or "").strip()
+            if not raw_msg_id:
+                return {"isError": True, "content": [{"type": "text", "text": "list_attachments requires a non-empty 'message_id' argument."}]}
+            quoted_msg = urllib.parse.quote(raw_msg_id, safe="")
+            full = _gm_request("GET", f"/messages/{quoted_msg}", {"format": "full"})
+            payload = full.get("payload") or {}
+            attachments = _extract_attachments(payload)
+            data = {
+                "message_id": str(full.get("id") or raw_msg_id),
+                "count": len(attachments),
+                "attachments": attachments,
+            }
+        elif name == "get_attachment":
+            raw_msg_id = str(args.get("message_id") or args.get("id") or "").strip()
+            if not raw_msg_id:
+                return {"isError": True, "content": [{"type": "text", "text": "get_attachment requires a non-empty 'message_id' argument."}]}
+            attachment_id = str(args.get("attachment_id") or "").strip()
+            filename = str(args.get("filename") or "").strip()
+            part_id = str(args.get("part_id") or "").strip()
+            if not (attachment_id or filename or part_id):
+                return {"isError": True, "content": [{"type": "text", "text": "get_attachment requires at least one of 'attachment_id', 'filename', or 'part_id'."}]}
+            max_bytes = max(1, min(int(args.get("max_bytes") or DEFAULT_MAX_ATTACHMENT_BYTES), HARD_MAX_ATTACHMENT_BYTES))
+            quoted_msg = urllib.parse.quote(raw_msg_id, safe="")
+
+            matched: dict[str, Any] | None = None
+            if not attachment_id:
+                full = _gm_request("GET", f"/messages/{quoted_msg}", {"format": "full"})
+                payload = full.get("payload") or {}
+                candidates = _extract_attachments(payload, include_raw_inline=True)
+                matched = _match_attachment(candidates, attachment_id="", filename=filename, part_id=part_id)
+                if matched is None:
+                    available = [c["filename"] or f"part:{c['part_id']}" for c in candidates]
+                    return {"isError": True, "content": [{"type": "text", "text": f"Attachment not found on message {raw_msg_id}. Available attachments: {available}"}]}
+                attachment_id = str(matched.get("attachment_id") or "")
+
+            if attachment_id:
+                quoted_att = urllib.parse.quote(attachment_id, safe="")
+                att_resp = _gm_request("GET", f"/messages/{quoted_msg}/attachments/{quoted_att}")
+                raw_b64url = str(att_resp.get("data") or "")
+            elif matched and matched.get("_inline_b64url"):
+                raw_b64url = str(matched["_inline_b64url"])
+            else:
+                return {"isError": True, "content": [{"type": "text", "text": f"Attachment on message {raw_msg_id} has neither attachmentId nor inline data."}]}
+
+            raw_bytes = _b64url_decode(raw_b64url)
+            if len(raw_bytes) > max_bytes:
+                return {"isError": True, "content": [{"type": "text", "text": f"Attachment size ({len(raw_bytes)} bytes) exceeds max_bytes limit ({max_bytes} bytes)."}]}
+
+            resolved_filename = str((matched or {}).get("filename") or filename)
+            resolved_mime = str((matched or {}).get("mime_type") or "")
+            resolved_part_id = str((matched or {}).get("part_id") or part_id)
+            data = {
+                "message_id": raw_msg_id,
+                "attachment_id": attachment_id,
+                "part_id": resolved_part_id,
+                "filename": resolved_filename,
+                "mime_type": resolved_mime,
+                "size_bytes": len(raw_bytes),
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+            mime_lower = resolved_mime.lower()
+            if (mime_lower.startswith("text/") or mime_lower in TEXT_MIME_TYPES) and len(raw_bytes) <= 512_000:
+                data["text"] = raw_bytes.decode("utf-8", errors="replace")
         elif name == "create_draft":
             raw = _build_raw_mime(str(args["to"]), str(args["subject"]), str(args["body"]))
             data = _gm_request("POST", "/drafts", body={"message": {"raw": raw}})
