@@ -13,9 +13,15 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:
+    hashes = serialization = ec = decode_dss_signature = None  # type: ignore[assignment]
+    _HAS_CRYPTOGRAPHY = False
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -126,6 +132,7 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("capture_sha256", resp["error"])
 
+    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
     def test_full_x963_der_secure_enclave_flow_and_fail_closed_consume(self) -> None:
         capture_sha = self._observe_checkout()
         status, resp = self._create_mandate(capture_sha)
@@ -277,7 +284,8 @@ class TestPurchaseMandates(unittest.TestCase):
         )
         self.assertFalse(replay["ok"])
 
-    def test_spki_and_raw_p1363_signature_and_decline(self) -> None:
+    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
+    def test_spki_and_raw_p1363_signature_verification(self) -> None:
         priv = ec.generate_private_key(ec.SECP256R1())
         pub_spki = priv.public_key().public_bytes(
             serialization.Encoding.DER,
@@ -294,6 +302,7 @@ class TestPurchaseMandates(unittest.TestCase):
         )
         self.assertEqual(len(key_fp), 64)
 
+    def test_decline_mandate(self) -> None:
         capture_sha = self._observe_checkout("https://www.johnlewis.com/checkout")
         st, resp = self._create_mandate(capture_sha, merchant="John Lewis")
         self.assertEqual(st, 200, resp)
