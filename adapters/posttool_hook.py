@@ -38,7 +38,23 @@ OBSERVE_TOOLS = frozenset(
 )
 
 
-def _strip_chrome_prefix(name: str) -> str:
+OBSERVE_CUA_TOOLS = frozenset(
+    {
+        "get_window_state",
+        "get_desktop_state",
+        "get_browser_state",
+        "get_accessibility_tree",
+        "list_windows",
+        "browser_prepare",
+        "browser_navigate",
+        "page",
+        "zoom",
+        "cua_observe",
+    }
+)
+
+
+def _strip_browser_prefix(name: str) -> tuple[str, str]:
     low = (name or "").strip().lower()
     for prefix in (
         "mcp_chrome_devtools_",
@@ -47,8 +63,64 @@ def _strip_chrome_prefix(name: str) -> str:
         "mcp__chrome-devtools__",
     ):
         if low.startswith(prefix):
-            return low[len(prefix) :]
-    return ""
+            return "chrome_devtools", low[len(prefix) :]
+    for prefix in (
+        "mcp_cua_driver_",
+        "mcp__cua_driver__",
+        "mcp_cua-driver_",
+        "mcp__cua-driver__",
+        "mcp_cua_",
+        "mcp__cua__",
+    ):
+        if low.startswith(prefix):
+            return "cua_driver", low[len(prefix) :]
+    if low == "cua_observe":
+        return "cua_driver", low
+    return "", ""
+
+
+def _strip_chrome_prefix(name: str) -> str:
+    driver, action = _strip_browser_prefix(name)
+    return action if driver == "chrome_devtools" else ""
+
+
+def _extract_image_block(val: Any) -> tuple[str, str]:
+    """Extract (base64_data, mime_type) from an MCP tool_response / content block if present."""
+    if isinstance(val, list):
+        for item in val:
+            b64, mime = _extract_image_block(item)
+            if b64:
+                return b64, mime
+    elif isinstance(val, dict):
+        if val.get("type") == "image" and isinstance(val.get("data"), str) and val["data"].strip():
+            return val["data"].strip(), str(val.get("mimeType") or val.get("mime_type") or "image/png")
+        for key in ("content", "result", "output"):
+            if key in val:
+                b64, mime = _extract_image_block(val[key])
+                if b64:
+                    return b64, mime
+    return "", ""
+
+
+def _extract_cua_surface_id(tool_args: dict[str, Any]) -> str:
+    tab_id = tool_args.get("tab_id")
+    target_id = tool_args.get("target_id")
+    if tab_id is not None and str(tab_id).strip():
+        if target_id is not None and str(target_id).strip():
+            return f"tab:{str(target_id).strip()}:{str(tab_id).strip()}"
+        return f"tab:{str(tab_id).strip()}"
+    target = tool_args.get("target")
+    if isinstance(target, dict):
+        kind = str(target.get("kind") or "").strip().lower()
+        if kind == "window" and target.get("window_id") is not None and str(target.get("window_id")).strip():
+            return f"win:{str(target['window_id']).strip()}"
+        if kind == "desktop":
+            return "desktop"
+    if tool_args.get("window_id") is not None and str(tool_args.get("window_id")).strip():
+        return f"win:{str(tool_args['window_id']).strip()}"
+    if str(tool_args.get("scope") or "").strip().lower() == "desktop":
+        return "desktop"
+    return "default"
 
 
 def _coerce_text(val: Any) -> str:
@@ -156,15 +228,26 @@ def main() -> int:
         inner = tool_args.get("Arguments") or tool_args.get("arguments")
         tool_args = inner if isinstance(inner, dict) else {}
 
-    action = _strip_chrome_prefix(tool_name)
-    if action not in OBSERVE_TOOLS:
+    driver, action = _strip_browser_prefix(tool_name)
+    if driver == "chrome_devtools":
+        if action not in OBSERVE_TOOLS:
+            print("{}")
+            return 0
+    elif driver == "cua_driver":
+        if action not in OBSERVE_CUA_TOOLS:
+            print("{}")
+            return 0
+    else:
         print("{}")
         return 0
 
-    page_id = str(tool_args.get("pageId") if tool_args.get("pageId") is not None else "default")
+    if driver == "cua_driver":
+        page_id = _extract_cua_surface_id(tool_args)
+    else:
+        page_id = str(tool_args.get("pageId") if tool_args.get("pageId") is not None else "default")
     obs_body: dict[str, Any] = {"scope_key": conv_id, "page_id": page_id}
 
-    if action in ("navigate_page", "new_page") and isinstance(tool_args.get("url"), str) and tool_args["url"].strip():
+    if action in ("navigate_page", "new_page", "browser_navigate") and isinstance(tool_args.get("url"), str) and tool_args["url"].strip():
         obs_body["url"] = tool_args["url"].strip()
 
     raw_out = payload.get("tool_response") or payload.get("toolResult")
@@ -172,31 +255,41 @@ def main() -> int:
     if not tool_out:
         tool_out = _read_last_tool_output(transcript_path, step_idx)
 
-    # Extract authoritative page list whenever present (list_pages, new_page, navigate_page, select_page, close_page)
-    if tool_out and (action == "list_pages" or "## Pages" in tool_out):
-        obs_body["pages_text"] = tool_out[:20000]
-        # For new_page (which has no input pageId), bind observation to the newly selected tab ID
-        if page_id == "default":
-            m_sel = re.search(r"^\s*(\d+):\s+\S+.*\[selected\]", tool_out, flags=re.IGNORECASE | re.MULTILINE)
-            if m_sel:
-                obs_body["page_id"] = m_sel.group(1)
+    if driver == "cua_driver":
+        if tool_out and tool_out.lstrip().startswith("{"):
+            obs_body["cua_observation"] = tool_out[:250000]
+        elif tool_out:
+            obs_body["snapshot_text"] = tool_out[:200000]
+        img_b64, img_mime = _extract_image_block(raw_out)
+        if img_b64:
+            obs_body["screenshot_b64"] = img_b64
+            obs_body["screenshot_mime"] = img_mime
+    else:
+        # Extract authoritative page list whenever present (list_pages, new_page, navigate_page, select_page, close_page)
+        if tool_out and (action == "list_pages" or "## Pages" in tool_out):
+            obs_body["pages_text"] = tool_out[:20000]
+            # For new_page (which has no input pageId), bind observation to the newly selected tab ID
+            if page_id == "default":
+                m_sel = re.search(r"^\s*(\d+):\s+\S+.*\[selected\]", tool_out, flags=re.IGNORECASE | re.MULTILINE)
+                if m_sel:
+                    obs_body["page_id"] = m_sel.group(1)
 
-    # Extract accessibility snapshot whenever present (take_snapshot or click/fill with includeSnapshot=true)
-    if tool_out and (action == "take_snapshot" or "uid=" in tool_out):
-        obs_body["snapshot_text"] = tool_out[:200000]
+        # Extract accessibility snapshot whenever present (take_snapshot or click/fill with includeSnapshot=true)
+        if tool_out and (action == "take_snapshot" or "uid=" in tool_out):
+            obs_body["snapshot_text"] = tool_out[:200000]
 
-    if action == "take_screenshot":
-        fp = str(tool_args.get("filePath") or "").strip()
-        if fp and Path(fp).expanduser().is_file():
-            try:
-                raw_img = Path(fp).expanduser().read_bytes()
-                if len(raw_img) <= 8 * 1024 * 1024:
-                    ext = Path(fp).suffix.lower()
-                    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
-                    obs_body["screenshot_b64"] = base64.b64encode(raw_img).decode("ascii")
-                    obs_body["screenshot_mime"] = mime
-            except OSError:
-                pass
+        if action == "take_screenshot":
+            fp = str(tool_args.get("filePath") or "").strip()
+            if fp and Path(fp).expanduser().is_file():
+                try:
+                    raw_img = Path(fp).expanduser().read_bytes()
+                    if len(raw_img) <= 8 * 1024 * 1024:
+                        ext = Path(fp).suffix.lower()
+                        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
+                        obs_body["screenshot_b64"] = base64.b64encode(raw_img).decode("ascii")
+                        obs_body["screenshot_mime"] = mime
+                except OSError:
+                    pass
 
     if len(obs_body) > 2:
         try:

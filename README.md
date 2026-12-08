@@ -49,9 +49,9 @@ Running multiple coding and autonomous agents across laptops, containers, and re
 
 ### 03 · Multimodal browser and computer-use judge
 
-- **Grounded in trusted runtime state.** For `chrome_devtools`, `adapters/posttool_hook.py` resolves element `uid` to `{role, name}` and page URL directly from the MCP server's own `take_snapshot` and `list_pages` output, never trusting agent self-reports.
-- **Pixel-level grounding.** For coordinate-based computer-use drivers, the trusted driver pushes a fresh screenshot. On `click` or `drag`, `BrowserJudgeEngine` draws a high-contrast crosshair and a 2.5x zoom crop at `[x, y]`, sends it to the multimodal judge, and mints a single-use 15-second lease bound to exact args and `capture_sha256`.
-- **Three-tier policy.** Observations pass at 0 ms. Sensitive file uploads and cookie or storage exfiltration hit hard rails. State-changing actions route to the grounded judge (~2 s), treating page DOM and pixels as untrusted.
+- **Grounded in trusted runtime state.** For `chrome_devtools` and `cua-driver` (`trycua/cua`), `adapters/posttool_hook.py` resolves element `uid` / `element_token` / `ref` to `{role, name}` and window or page URL directly from the MCP server's own snapshot output (`take_snapshot`, `list_pages`, `get_window_state`, `get_browser_state`), never trusting agent self-reports.
+- **Pixel-level grounding.** For coordinate-based computer-use actions (`click`, `drag`, `chrome_input`, `cua_desktop`), the trusted driver pushes a fresh screenshot. On coordinate clicks or drags, `BrowserJudgeEngine` draws a high-contrast crosshair and a 2.5x zoom crop at `[x, y]`, sends it to the multimodal judge, and mints a single-use lease bound to exact args and `capture_sha256`.
+- **Three-tier policy.** Observations pass at 0 ms. Sensitive file uploads, cookie/storage exfiltration, clipboard access, and ungrounded batch scripts (`run_script`, `run_steps`) hit hard rails. State-changing actions route to the grounded judge (~2 s), treating page DOM, accessibility trees, and pixels as untrusted.
 
 ---
 

@@ -127,8 +127,24 @@ def _is_signet_tool(tool_name: str, server_prefix: str) -> bool:
 
 def _is_browser_tool(tool_name: str) -> bool:
     low = (tool_name or "").strip().lower()
-    return low in ("computer_use", "chrome_input", "chrome_handoff") or low.startswith(
-        ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__")
+    return low in (
+        "computer_use",
+        "chrome_input",
+        "chrome_handoff",
+        "cua_observe",
+        "cua_browser",
+        "cua_desktop",
+    ) or low.startswith(
+        (
+            "mcp_riptide_hermes_browser_",
+            "mcp__riptide_hermes_browser__",
+            "mcp_cua_driver_",
+            "mcp__cua_driver__",
+            "mcp_cua-driver_",
+            "mcp__cua-driver__",
+            "mcp_cua_",
+            "mcp__cua__",
+        )
     )
 
 

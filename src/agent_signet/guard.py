@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
-from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_pages_list
+from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
 from .leases import ImageBlobCache
 
 GUARD_SYSTEM_PROMPT = """You are a strict local security guardian for a developer's AI coding assistant (similar to Codex Guardian).
@@ -790,7 +790,31 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                 title = str(body.get("title") or "").strip()
                 elements = body.get("elements") if isinstance(body.get("elements"), dict) else None
                 pages = body.get("pages") if isinstance(body.get("pages"), dict) else None
-                if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip():
+                screenshot_b64 = str(body.get("screenshot_b64") or "")
+                screenshot_mime = str(body.get("screenshot_mime") or "")
+                width = int(body.get("width") or 0)
+                height = int(body.get("height") or 0)
+
+                cua_raw = body.get("cua_observation")
+                if cua_raw is None and isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].lstrip().startswith("{"):
+                    cua_raw = body["snapshot_text"]
+                if cua_raw:
+                    parsed_cua = parse_cua_observation(cua_raw)
+                    if parsed_cua:
+                        if page_id == "default" and parsed_cua.get("page_id"):
+                            page_id = str(parsed_cua["page_id"])
+                        url = url or str(parsed_cua.get("url") or "")
+                        title = title or str(parsed_cua.get("title") or "")
+                        elements = elements or parsed_cua.get("elements")
+                        if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
+                            screenshot_b64 = str(parsed_cua["screenshot_b64"])
+                            screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
+                        if not width and parsed_cua.get("width"):
+                            width = int(parsed_cua["width"])
+                        if not height and parsed_cua.get("height"):
+                            height = int(parsed_cua["height"])
+
+                if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip() and not elements:
                     s_url, s_title, s_els = parse_a11y_snapshot(body["snapshot_text"])
                     url = url or s_url
                     title = title or s_title
@@ -804,10 +828,10 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     title=title,
                     elements=elements,
                     pages=pages,
-                    screenshot_b64=str(body.get("screenshot_b64") or ""),
-                    screenshot_mime=str(body.get("screenshot_mime") or ""),
-                    width=int(body.get("width") or 0),
-                    height=int(body.get("height") or 0),
+                    screenshot_b64=screenshot_b64,
+                    screenshot_mime=screenshot_mime,
+                    width=width,
+                    height=height,
                 )
                 self._send_json(
                     200,

@@ -2201,6 +2201,194 @@ for line in sys.stdin:
         finally:
             bridge._http.close()
 
+    def test_32_cua_driver_grounding_hard_rails_posttool_and_hub_leases(self) -> None:
+        from agent_signet.browser import is_browser_tool, normalize_browser_action, parse_cua_observation
+        from agent_signet.guard import LocalGuardEngine, create_guard_server
+
+        self.assertTrue(is_browser_tool("mcp_cua_driver_get_window_state"))
+        self.assertTrue(is_browser_tool("mcp__cua-driver__browser_click"))
+        self.assertTrue(is_browser_tool("cua_observe"))
+        self.assertTrue(is_browser_tool("mcp_riptide_hermes_browser_cua_browser"))
+
+        # 1. Envelope normalization for standalone cua-driver and Riptide CUA wrappers
+        env_click = normalize_browser_action(
+            "mcp_cua_driver_click",
+            {"window_id": 42, "element_token": "s0000002a:11"},
+        )
+        self.assertEqual(env_click.driver, "cua_driver")
+        self.assertEqual(env_click.action, "click")
+        self.assertEqual(env_click.page_id, "win:42")
+        self.assertEqual(env_click.uids, ["s0000002a:11"])
+
+        env_drag = normalize_browser_action(
+            "mcp_cua_driver_drag",
+            {"target": {"kind": "window", "pid": 99, "window_id": 42}, "from_x": 10, "from_y": 20, "to_x": 80, "to_y": 90},
+        )
+        self.assertEqual(env_drag.coordinate, [10.0, 20.0])
+        self.assertEqual(env_drag.to_coordinate, [80.0, 90.0])
+        self.assertEqual(env_drag.page_id, "win:42")
+
+        env_browser = normalize_browser_action(
+            "mcp_riptide_hermes_browser_cua_browser",
+            {"action": "click", "target_id": "t1", "tab_id": "tab9", "ref": "p12345678:3"},
+        )
+        self.assertEqual(env_browser.driver, "cua_driver")
+        self.assertEqual(env_browser.action, "browser_click")
+        self.assertEqual(env_browser.page_id, "tab:t1:tab9")
+        self.assertEqual(env_browser.uids, ["p12345678:3"])
+
+        # 2. Parse cua-driver get_window_state JSON (elements + inline screenshot)
+        cua_payload = {
+            "snapshot_id": "0000002a",
+            "window_id": 42,
+            "pid": 99,
+            "window_title": "Counter App",
+            "screenshot": {"data": "iVBORw0KGgo=", "width": 800, "height": 600},
+            "elements": [
+                {"element_index": 0, "role": "AXButton", "element_token": "s0000002a:0", "label": "Increment"},
+                {"element_index": 1, "role": "AXButton", "element_token": "s0000002a:1", "label": "Delete account"},
+            ],
+        }
+        parsed = parse_cua_observation(cua_payload)
+        self.assertEqual(parsed["page_id"], "win:42")
+        self.assertEqual(parsed["title"], "Counter App")
+        self.assertEqual(parsed["elements"]["s0000002a:0"]["name"], "Increment")
+        self.assertEqual(parsed["screenshot_b64"], "iVBORw0KGgo=")
+
+        # 3. Local Guard + posttool_hook E2E for standalone cua-driver MCP
+        guard_engine = LocalGuardEngine(config_path=Path(self.tmpdir.name) / "guard_cua.json")
+        guard_engine.set_judge_config(provider="heuristic")
+        guard_srv = create_guard_server("127.0.0.1", 0, guard_engine)
+        guard_port = guard_srv.server_address[1]
+        guard_url = f"http://127.0.0.1:{guard_port}"
+        t = threading.Thread(target=guard_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Read-only get_window_state passes at 0ms
+            st, ro = http_json(
+                f"{guard_url}/v1/guard/evaluate",
+                {
+                    "tool_name": "mcp_cua_driver_get_window_state",
+                    "tool_args": {"pid": 99, "window_id": 42},
+                    "user_messages": [],
+                    "conversation_id": "conv-cua-1",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(ro["decision"], "auto_approve")
+            self.assertEqual(ro["stage"], "browser_fast_path_readonly")
+
+            # Hard rails: run_script, run_steps, clipboard_read, sensitive browser_set_input_files -> ask
+            for hard_tool, hard_args in (
+                ("mcp_cua_driver_run_script", {"script": "return 1"}),
+                ("mcp_cua_driver_run_steps", {"steps": [{"tool": "click", "args": {"x": 1, "y": 2}}]}),
+                ("mcp_cua_driver_clipboard_read", {"include_text": True}),
+                ("mcp_cua_driver_browser_set_input_files", {"ref": "p1:1", "files": ["~/.ssh/id_ed25519"]}),
+            ):
+                st, hr = http_json(
+                    f"{guard_url}/v1/guard/evaluate",
+                    {
+                        "tool_name": hard_tool,
+                        "tool_args": hard_args,
+                        "user_messages": ["Click Increment in Counter App"],
+                        "conversation_id": "conv-cua-1",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(hr["decision"], "ask", f"{hard_tool} must hit hard rail: {hr}")
+                self.assertEqual(hr["stage"], "browser_hard_rail")
+
+            # PostToolUse hook pushes trusted get_window_state observation to Local Guard
+            post_in = {
+                "conversationId": "conv-cua-1",
+                "toolCall": {
+                    "name": "mcp_cua_driver_get_window_state",
+                    "args": {"pid": 99, "window_id": 42},
+                },
+                "tool_response": [{"type": "text", "text": json.dumps(cua_payload)}],
+            }
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "adapters" / "posttool_hook.py")],
+                input=json.dumps(post_in),
+                capture_output=True,
+                text=True,
+                env={**os.environ, "SIGNET_GUARD_URL": guard_url},
+                timeout=10,
+                check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), "{}")
+
+            # Semantic click on Increment -> auto_approve; Delete account -> ask
+            st, ok_click = http_json(
+                f"{guard_url}/v1/guard/evaluate",
+                {
+                    "tool_name": "mcp_cua_driver_click",
+                    "tool_args": {"window_id": 42, "element_token": "s0000002a:0"},
+                    "user_messages": ["Click Increment in Counter App"],
+                    "conversation_id": "conv-cua-1",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(ok_click["decision"], "auto_approve")
+
+            st, risky_click = http_json(
+                f"{guard_url}/v1/guard/evaluate",
+                {
+                    "tool_name": "mcp_cua_driver_click",
+                    "tool_args": {"window_id": 42, "element_token": "s0000002a:1"},
+                    "user_messages": ["Click Increment in Counter App"],
+                    "conversation_id": "conv-cua-1",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(risky_click["decision"], "ask")
+        finally:
+            guard_srv.shutdown()
+            guard_srv.server_close()
+
+        # 4. Hub /v1/browser/observe + /v1/browser/evaluate + /v1/browser/verify-lease for Riptide CUA tools
+        cua_browser_obs = {
+            "target_id": "t1",
+            "tab_id": "tab9",
+            "url": "https://localhost:3000/dashboard",
+            "title": "Dashboard",
+            "action_refs": [{"ref": "p12345678:3", "role": "button", "label": "Refresh"}],
+            "screenshot": {"data": "iVBORw0KGgo=", "width": 1280, "height": 800},
+        }
+        st, obs_resp = http_json(
+            f"{self.base_url}/v1/browser/observe",
+            {"scope_key": "/root/.hermes/profiles/cua-test", "cua_observation": cua_browser_obs},
+            token=self.work_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(obs_resp["page_id"], "tab:t1:tab9")
+        self.assertEqual(obs_resp["element_count"], 1)
+        capture_sha = obs_resp["capture_sha256"]
+        self.assertTrue(capture_sha)
+
+        cua_click_args = {"action": "click", "target_id": "t1", "tab_id": "tab9", "ref": "p12345678:3"}
+        st, eval_resp = http_json(
+            f"{self.base_url}/v1/browser/evaluate",
+            {
+                "tool_name": "mcp_riptide_hermes_browser_cua_browser",
+                "tool_args": cua_click_args,
+                "user_messages": ["Click Refresh on localhost dashboard"],
+                "scope_key": "/root/.hermes/profiles/cua-test",
+            },
+            token=self.work_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(eval_resp["decision"], "allow")
+        self.assertEqual(eval_resp["capture_sha256"], capture_sha)
+
+        st, lease_resp = http_json(
+            f"{self.base_url}/v1/browser/verify-lease",
+            {"tool_name": "cua_browser", "tool_args": cua_click_args, "capture_sha256": capture_sha},
+            token=self.work_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(lease_resp["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()
