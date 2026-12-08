@@ -2389,6 +2389,49 @@ for line in sys.stdin:
         self.assertEqual(st, 200)
         self.assertTrue(lease_resp["valid"])
 
+    def test_window_action_falls_back_to_fresh_desktop_capture_for_lease_verification(self):
+        scope = "/root/.hermes/profiles/multi-window-test"
+        # 1. Observe whole desktop (e.g. after switching Chrome profiles opens a second window)
+        st, desk_obs = http_json(
+            f"{self.base_url}/v1/browser/observe",
+            {
+                "scope_key": scope,
+                "page_id": "desktop",
+                "title": "Desktop localhost",
+                "screenshot_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                "screenshot_mime": "image/png",
+            },
+            token=self.work_token,
+        )
+        self.assertEqual(st, 200)
+        desk_sha = desk_obs["capture_sha256"]
+        self.assertTrue(desk_sha)
+
+        # 2. Evaluate bring_to_front targeting win:10485886 -> should ground on the fresh desktop capture
+        btf_args = {"action": "bring_to_front", "pid": 3895639, "window_id": 10485886}
+        st, eval_resp = http_json(
+            f"{self.base_url}/v1/browser/evaluate",
+            {
+                "tool_name": "mcp__riptide_hermes_browser__cua_desktop",
+                "tool_args": btf_args,
+                "user_messages": ["Bring localhost window to front"],
+                "scope_key": scope,
+            },
+            token=self.work_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(eval_resp["decision"], "allow")
+        self.assertEqual(eval_resp["capture_sha256"], desk_sha)
+
+        # 3. verify-lease with the desktop capture SHA must succeed
+        st, lease_resp = http_json(
+            f"{self.base_url}/v1/browser/verify-lease",
+            {"tool_name": "cua_desktop", "tool_args": btf_args, "capture_sha256": desk_sha},
+            token=self.work_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(lease_resp["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()
