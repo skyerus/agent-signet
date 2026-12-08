@@ -373,9 +373,12 @@ class CodeModeBridge:
             {
                 "name": "signet_search",
                 "description": (
+                    "ALWAYS check Agent Signet API/MCP tools first before using browser or desktop computer use. "
                     "Search and inspect exact tool names and parameter schemas across your connected Agent Signet accounts:\n"
                     f"{toc}\n"
-                    "Call this before signet_execute to discover exact tool references and parameters."
+                    "Call this before signet_execute to discover exact tool references and parameters. "
+                    "If a connected service lacks a needed API endpoint or OAuth scope, prefer expanding the Signet MCP server "
+                    "or asking the user to add/re-authorize it rather than falling back to slow multi-step browser clicking."
                 ),
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": {
@@ -393,6 +396,7 @@ class CodeModeBridge:
                 "description": (
                     "Execute a short Python snippet inside a secretless sandbox with a pre-injected `signet` client. "
                     "Call tools via `signet.call('<integration>/<instance>:<tool>', arg=val)` and `print(...)` only the concise result. "
+                    "Prefer batching API reads/writes here in a single turn over multi-turn browser UI automation. "
                     "Every write/external call is checked by Agent Signet's Alignment Judge with concrete runtime arguments."
                 ),
                 "annotations": {"readOnlyHint": False},
@@ -437,7 +441,15 @@ class CodeModeBridge:
             if len(matches) >= limit:
                 break
 
-        text = "\n".join(matches) if matches else "No matching tools found for your query."
+        if matches:
+            text = "\n".join(matches)
+        else:
+            scope_hint = f" in '{integ_filter}'" if integ_filter else ""
+            text = (
+                f"No matching tools found{scope_hint} for your query. "
+                "If this service exposes an API for the task, prefer adding/expanding the tool in Agent Signet "
+                "(or asking the user to expand the integration/scope) instead of falling back to slow browser computer use."
+            )
         return {"content": [{"type": "text", "text": text}]}
 
     def handle_execute(self, args: dict[str, Any]) -> dict[str, Any]:

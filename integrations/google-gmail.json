@@ -12,12 +12,13 @@
     "default_scopes": [
       "https://www.googleapis.com/auth/gmail.readonly",
       "https://www.googleapis.com/auth/gmail.compose",
-      "https://www.googleapis.com/auth/gmail.send"
+      "https://www.googleapis.com/auth/gmail.send",
+      "https://www.googleapis.com/auth/gmail.settings.basic"
     ]
   },
   "default_transport": {
     "type": "http",
     "url": "https://gmailmcp.googleapis.com/mcp/v1"
   },
-  "plain_english_guidance": "Allow reading/searching Gmail freely; only allow drafting, sending, or modifying messages when clearly aligned with the user's conversation."
+  "plain_english_guidance": "Allow reading/searching Gmail and reading send-as settings/signatures freely; only allow drafting, sending, modifying messages, or updating send-as signatures/settings when clearly aligned with the user's conversation."
 }
