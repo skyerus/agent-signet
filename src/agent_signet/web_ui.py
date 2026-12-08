@@ -914,7 +914,7 @@ const OAUTH_PRESETS = {
     integ: 'google-gmail',
     auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
     token: 'https://oauth2.googleapis.com/token',
-    scopes: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send',
+    scopes: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.settings.basic',
     style: 'post',
   },
   'github': {

@@ -27,6 +27,9 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "list_labels", "description": "List Gmail labels.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
     {"name": "create_draft", "description": "Create a Gmail draft without sending.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "subject", "body"]}},
     {"name": "send_email", "description": "Send an email from this connected Gmail account.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "subject", "body"]}},
+    {"name": "list_send_as", "description": "List Gmail send-as aliases and their current HTML email signatures and defaults.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "get_send_as", "description": "Read settings and current HTML signature for a specific Gmail send-as address (defaults to the primary mailbox address).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"send_as_email": {"type": "string", "description": "Send-as email address (omit or pass 'me' for the primary mailbox address)."}}}},
+    {"name": "update_signature", "description": "Update the HTML email signature (and optional display name / reply-to) for a Gmail send-as address via the Gmail Settings API.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"send_as_email": {"type": "string", "description": "Send-as email address to update (omit or pass 'me' for the primary mailbox address)."}, "signature": {"type": "string", "description": "HTML email signature to set (pass empty string to clear)."}, "display_name": {"type": "string", "description": "Optional display name for this send-as alias."}, "reply_to_address": {"type": "string", "description": "Optional reply-to email address."}, "treat_as_alias": {"type": "boolean", "description": "Optional treatAsAlias flag."}, "is_default": {"type": "boolean", "description": "Optional isDefault flag."}}, "required": ["signature"]}},
 ]
 
 
@@ -82,12 +85,45 @@ def _build_raw_mime(to: str, subject: str, body: str) -> str:
     return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
 
+def _resolve_send_as_email(args: dict[str, Any]) -> str:
+    raw = str(args.get("send_as_email") or "").strip()
+    if raw and raw.lower() != "me":
+        return raw
+    profile = _gm_request("GET", "/profile")
+    email = str(profile.get("emailAddress") or "").strip()
+    if not email:
+        raise RuntimeError("Could not determine primary Gmail address from /profile.")
+    return email
+
+
 def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == "get_profile":
             data = _gm_request("GET", "/profile")
         elif name == "list_labels":
             data = _gm_request("GET", "/labels")
+        elif name == "list_send_as":
+            res = _gm_request("GET", "/settings/sendAs")
+            data = {"send_as": res.get("sendAs") or []}
+        elif name == "get_send_as":
+            addr = _resolve_send_as_email(args)
+            quoted = urllib.parse.quote(addr, safe="")
+            data = _gm_request("GET", f"/settings/sendAs/{quoted}")
+        elif name == "update_signature":
+            if "signature" not in args or not isinstance(args.get("signature"), str):
+                return {"isError": True, "content": [{"type": "text", "text": "update_signature requires a string 'signature' argument."}]}
+            addr = _resolve_send_as_email(args)
+            quoted = urllib.parse.quote(addr, safe="")
+            patch_body: dict[str, Any] = {"signature": args["signature"]}
+            if args.get("display_name") is not None:
+                patch_body["displayName"] = str(args["display_name"])
+            if args.get("reply_to_address") is not None:
+                patch_body["replyToAddress"] = str(args["reply_to_address"])
+            if args.get("treat_as_alias") is not None:
+                patch_body["treatAsAlias"] = bool(args["treat_as_alias"])
+            if args.get("is_default") is not None:
+                patch_body["isDefault"] = bool(args["is_default"])
+            data = _gm_request("PATCH", f"/settings/sendAs/{quoted}", body=patch_body)
         elif name == "list_messages":
             max_r = max(1, min(int(args.get("max_results") or 20), 50))
             listing = _gm_request("GET", "/messages", {"q": args.get("query") or "", "maxResults": max_r})
@@ -132,6 +168,19 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=True)}]}
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:400]
+        if exc.code == 403 and any(tok in detail for tok in ("ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions", "Insufficient Permission")):
+            return {
+                "isError": True,
+                "content": [{
+                    "type": "text",
+                    "text": (
+                        f"Gmail HTTP 403 (missing OAuth scope): {detail}\n"
+                        "Re-authorize this Gmail account in Agent Signet with scope "
+                        "'https://www.googleapis.com/auth/gmail.settings.basic' to read/update send-as signatures via API "
+                        "instead of falling back to browser UI automation."
+                    ),
+                }],
+            }
         return {"isError": True, "content": [{"type": "text", "text": f"Gmail HTTP {exc.code}: {detail}"}]}
     except Exception as exc:
         return {"isError": True, "content": [{"type": "text", "text": f"Gmail error: {exc}"}]}
