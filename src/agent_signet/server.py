@@ -822,12 +822,24 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
 
+            capture_sha256 = str(body.get("capture_sha256") or "").strip().lower()
+            scope_suffix = str(body.get("scope_key") or body.get("conversation_id") or "").strip()
+            scope_key = f"{agent['id']}:{scope_suffix}" if scope_suffix else None
+            live_obs = None
+            if capture_sha256:
+                live_obs = ctx.browser.observations.find_by_capture_sha256(
+                    agent["id"], capture_sha256, scope_key=scope_key
+                )
+                if live_obs is None and scope_key is not None:
+                    live_obs = ctx.browser.observations.find_by_capture_sha256(agent["id"], capture_sha256)
+
             ok, reason, consumed = ctx.purchases.consume(
                 mandate_id,
                 agent_id=agent["id"],
-                capture_sha256=str(body.get("capture_sha256") or ""),
+                capture_sha256=capture_sha256,
                 action_tool=str(body.get("action_tool") or ""),
                 action_args=body.get("action_args") if isinstance(body.get("action_args"), dict) else None,
+                live_observation=live_obs,
             )
             self._send_json(
                 200,

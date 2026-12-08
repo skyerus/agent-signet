@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import json
 import re
 import secrets
@@ -21,6 +22,11 @@ SIGNING_DOMAIN = "agent-signet.purchase.v1"
 MANDATE_ID_RE = re.compile(r"^pm_[A-Za-z0-9_-]{8,64}$")
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 CAPTURE_SHA_RE = re.compile(r"^[0-9a-f]{16,64}$")
+VISUAL_DRIFT_CHANNEL_TOLERANCE = 8
+VISUAL_DRIFT_MAX_GLOBAL_RATIO = 0.03
+VISUAL_DRIFT_MAX_TARGET_RATIO = 0.005
+VISUAL_DRIFT_TARGET_HALF_W = 90
+VISUAL_DRIFT_TARGET_HALF_H = 60
 ALLOWED_ACTION_TOOLS = frozenset(
     {
         "cua_browser",
@@ -40,6 +46,98 @@ def verification_code(mandate_sha256: str) -> str:
     """Short human-readable code derived from the canonical mandate digest (e.g. A3F9-1C04)."""
     clean = mandate_sha256.upper()
     return f"{clean[:4]}-{clean[4:8]}"
+
+
+def _extract_click_coordinates(action_args: dict[str, Any]) -> tuple[float, float] | None:
+    if not isinstance(action_args, dict):
+        return None
+    x = action_args.get("x")
+    y = action_args.get("y")
+    if isinstance(x, (int, float)) and not isinstance(x, bool) and isinstance(y, (int, float)) and not isinstance(y, bool):
+        return float(x), float(y)
+    coord = action_args.get("coordinate")
+    if isinstance(coord, (list, tuple)) and len(coord) == 2:
+        cx, cy = coord
+        if isinstance(cx, (int, float)) and not isinstance(cx, bool) and isinstance(cy, (int, float)) and not isinstance(cy, bool):
+            return float(cx), float(cy)
+    return None
+
+
+def _verify_visual_checkout_match(
+    *,
+    approved_b64: str,
+    live_b64: str,
+    grounded_origin: str,
+    live_url: str,
+    action_args: dict[str, Any],
+) -> tuple[bool, str, dict[str, Any]]:
+    """Fail-closed visual similarity check when exact capture_sha256 differs due to minor animations."""
+    if grounded_origin and live_url:
+        live_origin = extract_origin(live_url)
+        if live_origin and live_origin != grounded_origin:
+            return False, "Live checkout origin changed since approval; re-approval is required.", {}
+
+    try:
+        from PIL import Image, ImageChops
+    except ImportError:
+        return False, "Live checkout screenshot changed since approval; re-approval is required.", {}
+
+    try:
+        approved_raw = base64.b64decode(approved_b64, validate=True)
+        live_raw = base64.b64decode(live_b64, validate=True)
+        with Image.open(io.BytesIO(approved_raw)) as img_a, Image.open(io.BytesIO(live_raw)) as img_b:
+            approved_img = img_a.convert("RGB")
+            live_img = img_b.convert("RGB")
+    except Exception:
+        return False, "Live checkout screenshot changed since approval; re-approval is required.", {}
+
+    if approved_img.size != live_img.size:
+        return False, "Live checkout viewport size changed since approval; re-approval is required.", {}
+
+    w, h = approved_img.size
+    total_pixels = w * h
+    if total_pixels <= 0:
+        return False, "Live checkout screenshot changed since approval; re-approval is required.", {}
+
+    diff = ImageChops.difference(approved_img, live_img)
+    r_ch, g_ch, b_ch = diff.split()
+    max_diff = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
+    mask = max_diff.point(lambda v: 255 if v > VISUAL_DRIFT_CHANNEL_TOLERANCE else 0)
+    changed_pixels = int(mask.histogram()[255])
+    global_ratio = changed_pixels / total_pixels
+
+    metrics: dict[str, Any] = {
+        "global_drift_ratio": round(global_ratio, 6),
+        "changed_pixels": changed_pixels,
+        "total_pixels": total_pixels,
+    }
+    if global_ratio > VISUAL_DRIFT_MAX_GLOBAL_RATIO:
+        return (
+            False,
+            f"Live checkout screenshot changed since approval ({global_ratio * 100:.2f}% pixels drifted); re-approval is required.",
+            metrics,
+        )
+
+    coords = _extract_click_coordinates(action_args)
+    if coords is not None:
+        cx, cy = coords
+        x1 = max(0, int(round(cx)) - VISUAL_DRIFT_TARGET_HALF_W)
+        y1 = max(0, int(round(cy)) - VISUAL_DRIFT_TARGET_HALF_H)
+        x2 = min(w, int(round(cx)) + VISUAL_DRIFT_TARGET_HALF_W)
+        y2 = min(h, int(round(cy)) + VISUAL_DRIFT_TARGET_HALF_H)
+        if x2 > x1 and y2 > y1:
+            target_area = (x2 - x1) * (y2 - y1)
+            target_changed = int(mask.crop((x1, y1, x2, y2)).histogram()[255])
+            target_ratio = target_changed / target_area
+            metrics["target_drift_ratio"] = round(target_ratio, 6)
+            if target_ratio > VISUAL_DRIFT_MAX_TARGET_RATIO:
+                return (
+                    False,
+                    "Signed checkout button region changed since approval; re-approval is required.",
+                    metrics,
+                )
+
+    return True, "Visual checkout match verified.", metrics
 
 
 def extract_origin(url: str) -> str:
@@ -495,6 +593,7 @@ class PurchaseMandateManager:
         capture_sha256: str,
         action_tool: str = "",
         action_args: dict[str, Any] | None = None,
+        live_observation: Any = None,
     ) -> tuple[bool, str, dict[str, Any] | None]:
         if not MANDATE_ID_RE.fullmatch(mandate_id or ""):
             return False, "Invalid mandate_id.", None
@@ -507,8 +606,33 @@ class PurchaseMandateManager:
             return False, f"Purchase mandate is '{record['status']}', not approved.", None
         if time.time() > float(record["expires_at"]):
             return False, "Approved purchase mandate has expired.", None
-        if not hmac.compare_digest(str(record["capture_sha256"]).lower(), str(capture_sha256 or "").strip().lower()):
-            return False, "Live checkout screenshot changed since approval; re-approval is required.", None
+
+        match_mode = "exact"
+        visual_metrics: dict[str, Any] = {}
+        clean_live_sha = str(capture_sha256 or "").strip().lower()
+        if not hmac.compare_digest(str(record["capture_sha256"]).lower(), clean_live_sha):
+            approved_shot = self._screenshots.get(mandate_id)
+            live_obs_sha = str(getattr(live_observation, "screenshot_sha256", "") or "").strip().lower()
+            live_obs_b64 = str(getattr(live_observation, "screenshot_b64", "") or "")
+            if (
+                approved_shot is None
+                or not approved_shot.get("screenshot_b64")
+                or live_observation is None
+                or not live_obs_b64
+                or not clean_live_sha
+                or not hmac.compare_digest(live_obs_sha, clean_live_sha)
+            ):
+                return False, "Live checkout screenshot changed since approval; re-approval is required.", None
+            vis_ok, vis_reason, visual_metrics = _verify_visual_checkout_match(
+                approved_b64=str(approved_shot["screenshot_b64"]),
+                live_b64=live_obs_b64,
+                grounded_origin=str(record["mandate"].get("grounded_origin") or ""),
+                live_url=str(getattr(live_observation, "url", "") or ""),
+                action_args=record["action_args"],
+            )
+            if not vis_ok:
+                return False, vis_reason, None
+            match_mode = "visual_near_match"
 
         if action_tool or action_args:
             try:
@@ -534,6 +658,13 @@ class PurchaseMandateManager:
             {"tool_args": clean_args, "capture_sha256": record["capture_sha256"]},
         )
         self._screenshots.delete(mandate_id)
+        audit_meta: dict[str, Any] = {
+            "mandate_id": mandate_id,
+            "mandate_sha256": consumed["mandate_sha256"],
+            "match_mode": match_mode,
+        }
+        if visual_metrics:
+            audit_meta["visual_drift"] = visual_metrics
         self._store.record_audit(
             agent_id,
             "purchase_mandate_consumed",
@@ -542,7 +673,7 @@ class PurchaseMandateManager:
             f"Consumed approved Cart Mandate {mandate_id} ({verification_code(consumed['mandate_sha256'])})",
             "human_approved_purchase",
             0,
-            {"mandate_id": mandate_id, "mandate_sha256": consumed["mandate_sha256"]},
+            audit_meta,
         )
         return True, "Approved purchase mandate verified and consumed.", self._format_public(consumed, include_screenshot=False)
 
