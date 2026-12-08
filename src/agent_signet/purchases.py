@@ -1,0 +1,557 @@
+"""AP2-style cryptographic Cart Mandates for exact-order human purchase approval."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from typing import Any
+from urllib.parse import urlparse
+
+from .crypto import canonical_json
+
+MANDATE_VERSION = "ap2.cart_mandate.v1"
+SIGNING_DOMAIN = "agent-signet.purchase.v1"
+MANDATE_ID_RE = re.compile(r"^pm_[A-Za-z0-9_-]{8,64}$")
+CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+CAPTURE_SHA_RE = re.compile(r"^[0-9a-f]{16,64}$")
+ALLOWED_ACTION_TOOLS = frozenset(
+    {
+        "cua_browser",
+        "cua_desktop",
+        "chrome_input",
+        "computer_use",
+    }
+)
+
+
+def signing_message(mandate_id: str, mandate_sha256: str) -> bytes:
+    """Domain-separated byte string signed by the user's device key (e.g. iOS Secure Enclave)."""
+    return f"{SIGNING_DOMAIN}\n{mandate_sha256}\n{mandate_id}".encode("utf-8")
+
+
+def verification_code(mandate_sha256: str) -> str:
+    """Short human-readable code derived from the canonical mandate digest (e.g. A3F9-1C04)."""
+    clean = mandate_sha256.upper()
+    return f"{clean[:4]}-{clean[4:8]}"
+
+
+def extract_origin(url: str) -> str:
+    """Extract scheme://host[:port] from an HTTP(S) URL, or empty string if unavailable."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _clean_text(value: Any, *, field: str, max_len: int, required: bool = False) -> str:
+    if value is None:
+        if required:
+            raise ValueError(f"Missing required field '{field}'")
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"Field '{field}' must be a string")
+    text = value.strip()
+    if required and not text:
+        raise ValueError(f"Field '{field}' cannot be empty")
+    if len(text) > max_len:
+        raise ValueError(f"Field '{field}' exceeds {max_len} characters")
+    return text
+
+
+def _normalize_action_tool(tool_name: str) -> str:
+    clean = _clean_text(tool_name, field="action_tool", max_len=128, required=True)
+    base = clean.split("__")[-1]
+    for prefix in ("mcp_riptide_hermes_browser_", "mcp_cua_driver_", "mcp_cua-driver_", "mcp_cua_"):
+        if base.startswith(prefix):
+            base = base[len(prefix) :]
+            break
+    if base not in ALLOWED_ACTION_TOOLS:
+        raise ValueError(f"Unsupported checkout action tool '{clean}'")
+    return base
+
+
+def _clean_action_args(raw_args: Any) -> dict[str, Any]:
+    if not isinstance(raw_args, dict) or not raw_args:
+        raise ValueError("Field 'action_args' must be a non-empty object")
+    cleaned = {k: v for k, v in raw_args.items() if k != "toolSummary"}
+    if not cleaned:
+        raise ValueError("Field 'action_args' cannot be empty")
+    # Ensure JSON-serializable deterministic payload
+    canonical_json(cleaned)
+    return cleaned
+
+
+def _normalize_items(raw_items: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= 20):
+        raise ValueError("Field 'items' must be a list of 1 to 20 line items")
+    items: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_items):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Item {idx} must be an object")
+        title = _clean_text(entry.get("title"), field=f"items[{idx}].title", max_len=200, required=True)
+        qty = entry.get("quantity", 1)
+        if type(qty) is not int or not (1 <= qty <= 999):
+            raise ValueError(f"items[{idx}].quantity must be an integer between 1 and 999")
+        item: dict[str, Any] = {"title": title, "quantity": qty}
+        unit_price = _clean_text(entry.get("unit_price"), field=f"items[{idx}].unit_price", max_len=40)
+        if unit_price:
+            item["unit_price"] = unit_price
+        variant = _clean_text(entry.get("variant"), field=f"items[{idx}].variant", max_len=120)
+        if variant:
+            item["variant"] = variant
+        items.append(item)
+    return items
+
+
+def build_cart_mandate(
+    *,
+    agent_id: str,
+    merchant: str,
+    items: list[dict[str, Any]],
+    total_minor: int,
+    currency: str,
+    total_display: str,
+    capture_sha256: str,
+    action_tool: str,
+    action_args: dict[str, Any],
+    grounded_url: str = "",
+    shipping_address: str = "",
+    payment_method: str = "",
+    ttl_seconds: int = 180,
+) -> tuple[dict[str, Any], str]:
+    """Validate and construct a canonical AP2-style Cart Mandate plus its SHA-256 digest."""
+    clean_merchant = _clean_text(merchant, field="merchant", max_len=120, required=True)
+    clean_items = _normalize_items(items)
+    if type(total_minor) is not int or not (1 <= total_minor <= 100_000_000):
+        raise ValueError("Field 'total_minor' must be a positive integer in minor currency units")
+    clean_currency = _clean_text(currency, field="currency", max_len=3, required=True).upper()
+    if not CURRENCY_RE.fullmatch(clean_currency):
+        raise ValueError("Field 'currency' must be a 3-letter ISO 4217 code (e.g. GBP, USD, EUR)")
+    clean_total_display = _clean_text(total_display, field="total_display", max_len=40, required=True)
+    clean_capture = _clean_text(capture_sha256, field="capture_sha256", max_len=64, required=True).lower()
+    if not CAPTURE_SHA_RE.fullmatch(clean_capture):
+        raise ValueError("Field 'capture_sha256' must be a valid trusted capture digest")
+    clean_tool = _normalize_action_tool(action_tool)
+    clean_args = _clean_action_args(action_args)
+    clean_shipping = _clean_text(shipping_address, field="shipping_address", max_len=240)
+    clean_payment = _clean_text(payment_method, field="payment_method", max_len=120)
+    clean_url = _clean_text(grounded_url, field="grounded_url", max_len=1024)
+    clean_origin = extract_origin(clean_url)
+
+    try:
+        ttl = int(ttl_seconds)
+    except (TypeError, ValueError):
+        ttl = 180
+    ttl = max(30, min(300, ttl))
+
+    now = int(time.time())
+    mandate_id = "pm_" + secrets.token_urlsafe(16)
+    mandate: dict[str, Any] = {
+        "version": MANDATE_VERSION,
+        "mandate_id": mandate_id,
+        "agent_id": agent_id,
+        "merchant": clean_merchant,
+        "grounded_url": clean_url,
+        "grounded_origin": clean_origin,
+        "items": clean_items,
+        "total_minor": total_minor,
+        "currency": clean_currency,
+        "total_display": clean_total_display,
+        "shipping_address": clean_shipping,
+        "payment_method": clean_payment,
+        "capture_sha256": clean_capture,
+        "action": {
+            "tool_name": clean_tool,
+            "tool_args": clean_args,
+        },
+        "nonce": secrets.token_hex(16),
+        "created_at": now,
+        "expires_at": now + ttl,
+    }
+    digest = hashlib.sha256(canonical_json(mandate).encode("utf-8")).hexdigest()
+    return mandate, digest
+
+
+def verify_p256_signature(message: bytes, signature_b64: str, public_key_b64: str) -> str:
+    """
+    Verify an ECDSA P-256 SHA-256 signature over `message`.
+
+    Accepts:
+      - Public key: raw 65-byte uncompressed X9.63 point (iOS SecKey/CryptoKit native) OR X.509 SPKI DER.
+      - Signature: ASN.1 DER (iOS SecKeyCreateSignature X962SHA256) OR raw 64-byte IEEE P1363 (r || s).
+
+    Returns SHA-256 hex fingerprint of the decoded public key bytes.
+    """
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        from cryptography.hazmat.primitives.serialization import load_der_public_key
+    except Exception as exc:
+        raise RuntimeError(f"P-256 signature verification requires 'cryptography': {exc}") from exc
+
+    if not isinstance(signature_b64, str) or not signature_b64.strip():
+        raise ValueError("Missing signature_b64")
+    if not isinstance(public_key_b64, str) or not public_key_b64.strip():
+        raise ValueError("Missing public_key_b64")
+
+    try:
+        raw_sig = base64.b64decode(signature_b64.strip(), validate=True)
+        raw_pub = base64.b64decode(public_key_b64.strip(), validate=True)
+    except Exception as exc:
+        raise ValueError(f"Invalid base64 encoding: {exc}") from exc
+
+    if len(raw_pub) == 65 and raw_pub[0] == 0x04:
+        try:
+            public_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw_pub)
+        except Exception as exc:
+            raise ValueError(f"Invalid X9.63 P-256 public key: {exc}") from exc
+    else:
+        try:
+            loaded = load_der_public_key(raw_pub)
+        except Exception as exc:
+            raise ValueError(f"Invalid SPKI public key: {exc}") from exc
+        if not isinstance(loaded, ec.EllipticCurvePublicKey) or not isinstance(loaded.curve, ec.SECP256R1):
+            raise ValueError("Public key must be an ECDSA P-256 (SECP256R1) key")
+        public_key = loaded
+
+    if len(raw_sig) == 64:
+        r = int.from_bytes(raw_sig[:32], "big")
+        s = int.from_bytes(raw_sig[32:], "big")
+        der_sig = encode_dss_signature(r, s)
+    else:
+        der_sig = raw_sig
+
+    try:
+        public_key.verify(der_sig, message, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature as exc:
+        raise ValueError("Purchase approval signature verification failed") from exc
+
+    return hashlib.sha256(raw_pub).hexdigest()
+
+
+class PurchaseScreenshotStore:
+    """Short-lived in-memory cache of trusted checkout screenshots attached to pending mandates."""
+
+    def __init__(self, max_items: int = 32, ttl_seconds: float = 360.0) -> None:
+        self._max_items = max_items
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, tuple[float, dict[str, str]]] = OrderedDict()
+
+    def _prune_locked(self, now: float) -> None:
+        dead = [k for k, (exp, _) in self._items.items() if exp <= now]
+        for k in dead:
+            self._items.pop(k, None)
+
+    def put(self, mandate_id: str, screenshot_b64: str, screenshot_mime: str) -> None:
+        if not screenshot_b64:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            self._items[mandate_id] = (
+                now + self._ttl,
+                {"screenshot_b64": screenshot_b64, "screenshot_mime": screenshot_mime or "image/png"},
+            )
+            self._items.move_to_end(mandate_id)
+            while len(self._items) > self._max_items:
+                self._items.popitem(last=False)
+
+    def get(self, mandate_id: str) -> dict[str, str] | None:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._items.get(mandate_id)
+            if entry is None:
+                return None
+            exp, data = entry
+            if exp <= now:
+                self._items.pop(mandate_id, None)
+                return None
+            self._items.move_to_end(mandate_id)
+            return dict(data)
+
+    def delete(self, mandate_id: str) -> None:
+        with self._lock:
+            self._items.pop(mandate_id, None)
+
+
+class PurchaseMandateManager:
+    """Coordinates exact-order Cart Mandates between trusted browser captures, user approvals, and single-use leases."""
+
+    def __init__(self, store: Any, leases: Any) -> None:
+        self._store = store
+        self._leases = leases
+        self._screenshots = PurchaseScreenshotStore()
+
+    def create(
+        self,
+        *,
+        agent_id: str,
+        merchant: str,
+        items: list[dict[str, Any]],
+        total_minor: int,
+        currency: str,
+        total_display: str,
+        capture_sha256: str,
+        action_tool: str,
+        action_args: dict[str, Any],
+        observation: Any,
+        shipping_address: str = "",
+        payment_method: str = "",
+        ttl_seconds: int = 180,
+    ) -> dict[str, Any]:
+        if observation is None or not getattr(observation, "screenshot_sha256", ""):
+            raise ValueError("No trusted browser checkout screenshot cached for this capture_sha256")
+        if not hmac.compare_digest(str(observation.screenshot_sha256).lower(), str(capture_sha256).strip().lower()):
+            raise ValueError("capture_sha256 does not match the trusted browser observation")
+
+        mandate, digest = build_cart_mandate(
+            agent_id=agent_id,
+            merchant=merchant,
+            items=items,
+            total_minor=total_minor,
+            currency=currency,
+            total_display=total_display,
+            capture_sha256=observation.screenshot_sha256,
+            action_tool=action_tool,
+            action_args=action_args,
+            grounded_url=str(getattr(observation, "url", "") or ""),
+            shipping_address=shipping_address,
+            payment_method=payment_method,
+            ttl_seconds=ttl_seconds,
+        )
+        record = self._store.create_purchase_mandate(mandate, digest)
+        self._screenshots.put(
+            mandate["mandate_id"],
+            str(getattr(observation, "screenshot_b64", "") or ""),
+            str(getattr(observation, "screenshot_mime", "") or "image/png"),
+        )
+        self._store.record_audit(
+            agent_id,
+            "purchase_mandate_created",
+            f"purchase:{mandate['merchant']}",
+            "escalate",
+            f"Created Cart Mandate {mandate['mandate_id']} ({verification_code(digest)}) for {mandate['total_display']}",
+            "purchase_mandate",
+            0,
+            {"mandate_id": mandate["mandate_id"], "mandate_sha256": digest, "total": mandate["total_display"]},
+        )
+        return self._format_public(record, include_screenshot=False)
+
+    def get(self, mandate_id: str, *, include_screenshot: bool = False) -> dict[str, Any] | None:
+        if not MANDATE_ID_RE.fullmatch(mandate_id or ""):
+            return None
+        record = self._store.get_purchase_mandate(mandate_id)
+        if record is None:
+            return None
+        if record["status"] == "pending" and time.time() > float(record["expires_at"]):
+            record = self._store.expire_purchase_mandate(mandate_id) or record
+        return self._format_public(record, include_screenshot=include_screenshot)
+
+    def approve(
+        self,
+        mandate_id: str,
+        *,
+        mandate_sha256: str,
+        device_id: str = "",
+        auth_method: str = "face_id_secure_enclave",
+        signature_b64: str = "",
+        public_key_b64: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        if not MANDATE_ID_RE.fullmatch(mandate_id or ""):
+            raise ValueError("Invalid mandate_id")
+        record = self._store.get_purchase_mandate(mandate_id)
+        if record is None:
+            raise LookupError("Purchase mandate not found")
+        if record["status"] != "pending":
+            raise ValueError(f"Purchase mandate is already {record['status']}")
+        if time.time() > float(record["expires_at"]):
+            self._store.expire_purchase_mandate(mandate_id)
+            raise ValueError("Purchase mandate has expired")
+        if not hmac.compare_digest(str(mandate_sha256 or "").strip().lower(), str(record["mandate_sha256"]).lower()):
+            raise ValueError("mandate_sha256 mismatch — approval does not match this exact order")
+
+        clean_auth = _clean_text(auth_method, field="auth_method", max_len=64, required=True)
+        clean_device = _clean_text(device_id, field="device_id", max_len=128)
+        approver_key_sha256 = ""
+
+        requires_crypto = clean_auth != "web_admin" or bool(signature_b64 or public_key_b64)
+        if requires_crypto:
+            msg = signing_message(mandate_id, record["mandate_sha256"])
+            approver_key_sha256 = verify_p256_signature(msg, signature_b64, public_key_b64)
+
+        updated = self._store.resolve_purchase_mandate(
+            mandate_id,
+            status="approved",
+            auth_method=clean_auth,
+            device_id=clean_device,
+            approver_key_sha256=approver_key_sha256,
+            signature_b64=signature_b64.strip(),
+            public_key_b64=public_key_b64.strip(),
+            note=note[:240],
+        )
+        if updated is None:
+            raise ValueError("Purchase mandate is no longer pending")
+
+        # Mint a single-use browser lease bound strictly to the exact approved action & checkout capture.
+        action_tool = updated["action_tool"]
+        action_args = updated["action_args"]
+        capture_sha256 = updated["capture_sha256"]
+        lease_ttl = max(15.0, min(60.0, float(updated["expires_at"]) - time.time()))
+        self._leases.mint(
+            updated["agent_id"],
+            f"browser:{action_tool}",
+            {"tool_args": action_args, "capture_sha256": capture_sha256},
+            "human_approved_purchase",
+            f"User approved Cart Mandate {mandate_id} ({verification_code(updated['mandate_sha256'])})",
+            ttl_seconds=lease_ttl,
+        )
+        self._store.record_audit(
+            updated["agent_id"],
+            "purchase_mandate_approved",
+            f"purchase:{updated['mandate']['merchant']}",
+            "allow",
+            f"Approved {updated['mandate']['total_display']} via {clean_auth} (key={approver_key_sha256[:12] or 'admin'})",
+            "human_approved_purchase",
+            0,
+            {
+                "mandate_id": mandate_id,
+                "mandate_sha256": updated["mandate_sha256"],
+                "device_id": clean_device,
+                "approver_key_sha256": approver_key_sha256,
+            },
+        )
+        return self._format_public(updated, include_screenshot=False)
+
+    def decline(self, mandate_id: str, *, note: str = "") -> dict[str, Any]:
+        if not MANDATE_ID_RE.fullmatch(mandate_id or ""):
+            raise ValueError("Invalid mandate_id")
+        record = self._store.get_purchase_mandate(mandate_id)
+        if record is None:
+            raise LookupError("Purchase mandate not found")
+        if record["status"] != "pending":
+            raise ValueError(f"Purchase mandate is already {record['status']}")
+        updated = self._store.resolve_purchase_mandate(
+            mandate_id,
+            status="declined",
+            note=(note or "Declined by user")[:240],
+        )
+        if updated is None:
+            raise ValueError("Purchase mandate is no longer pending")
+        self._screenshots.delete(mandate_id)
+        self._store.record_audit(
+            updated["agent_id"],
+            "purchase_mandate_declined",
+            f"purchase:{updated['mandate']['merchant']}",
+            "deny",
+            f"Declined Cart Mandate {mandate_id}",
+            "human_declined_purchase",
+            0,
+            {"mandate_id": mandate_id, "mandate_sha256": updated["mandate_sha256"]},
+        )
+        return self._format_public(updated, include_screenshot=False)
+
+    def consume(
+        self,
+        mandate_id: str,
+        *,
+        agent_id: str,
+        capture_sha256: str,
+        action_tool: str,
+        action_args: dict[str, Any],
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        if not MANDATE_ID_RE.fullmatch(mandate_id or ""):
+            return False, "Invalid mandate_id.", None
+        record = self._store.get_purchase_mandate(mandate_id)
+        if record is None:
+            return False, "Purchase mandate not found.", None
+        if record["agent_id"] != agent_id:
+            return False, "Purchase mandate belongs to a different agent.", None
+        if record["status"] != "approved":
+            return False, f"Purchase mandate is '{record['status']}', not approved.", None
+        if time.time() > float(record["expires_at"]):
+            return False, "Approved purchase mandate has expired.", None
+        if not hmac.compare_digest(str(record["capture_sha256"]).lower(), str(capture_sha256 or "").strip().lower()):
+            return False, "Live checkout screenshot changed since approval; re-approval is required.", None
+
+        try:
+            norm_tool = _normalize_action_tool(action_tool)
+            clean_args = _clean_action_args(action_args)
+        except ValueError as exc:
+            return False, str(exc), None
+
+        if norm_tool != record["action_tool"] or canonical_json(clean_args) != canonical_json(record["action_args"]):
+            return False, "Checkout action no longer matches the approved Cart Mandate.", None
+
+        consumed = self._store.consume_purchase_mandate(mandate_id)
+        if consumed is None:
+            return False, "Purchase mandate was already consumed.", None
+
+        # Also consume the paired browser lease so it cannot be replayed separately.
+        self._leases.consume(
+            agent_id,
+            f"browser:{norm_tool}",
+            {"tool_args": clean_args, "capture_sha256": record["capture_sha256"]},
+        )
+        self._screenshots.delete(mandate_id)
+        self._store.record_audit(
+            agent_id,
+            "purchase_mandate_consumed",
+            f"purchase:{consumed['mandate']['merchant']}",
+            "allow",
+            f"Consumed approved Cart Mandate {mandate_id} ({verification_code(consumed['mandate_sha256'])})",
+            "human_approved_purchase",
+            0,
+            {"mandate_id": mandate_id, "mandate_sha256": consumed["mandate_sha256"]},
+        )
+        return True, "Approved purchase mandate verified and consumed.", self._format_public(consumed, include_screenshot=False)
+
+    def _format_public(self, record: dict[str, Any], *, include_screenshot: bool) -> dict[str, Any]:
+        mandate = record["mandate"]
+        out: dict[str, Any] = {
+            "mandate_id": record["id"],
+            "mandate_sha256": record["mandate_sha256"],
+            "verification_code": verification_code(record["mandate_sha256"]),
+            "status": record["status"],
+            "agent_id": record["agent_id"],
+            "merchant": mandate["merchant"],
+            "grounded_url": mandate["grounded_url"],
+            "grounded_origin": mandate["grounded_origin"],
+            "items": mandate["items"],
+            "total_minor": mandate["total_minor"],
+            "currency": mandate["currency"],
+            "total_display": mandate["total_display"],
+            "shipping_address": mandate["shipping_address"],
+            "payment_method": mandate["payment_method"],
+            "capture_sha256": mandate["capture_sha256"],
+            "action": mandate["action"],
+            "created_at": record["created_at"],
+            "expires_at": record["expires_at"],
+            "resolved_at": record["resolved_at"],
+            "consumed_at": record["consumed_at"],
+            "auth_method": record["auth_method"],
+            "device_id": record["device_id"],
+            "approver_key_sha256": record["approver_key_sha256"],
+            "resolution_note": record["resolution_note"],
+            "mandate": mandate,
+        }
+        if include_screenshot:
+            shot = self._screenshots.get(record["id"])
+            if shot:
+                out["screenshot_b64"] = shot["screenshot_b64"]
+                out["screenshot_mime"] = shot["screenshot_mime"]
+        return out

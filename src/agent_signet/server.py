@@ -26,6 +26,7 @@ from .escalations import EscalationManager
 from .guard import PriorDenialMemory
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
 from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address
+from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .storage import SignetStore
 from .upstreams import UpstreamManager
@@ -150,6 +151,7 @@ class SignetContext:
 
         self.upstreams = UpstreamManager(self.store, data_dir=data_dir)
         self.escalations = EscalationManager(self.store)
+        self.purchases = PurchaseMandateManager(self.store, self.leases)
         self.denials = PriorDenialMemory(persist_path=data_dir / "hub_denials.json")
         self.oauth_flows = OAuthFlowStore()
         self.escalation_timeout = escalation_timeout_seconds
@@ -382,6 +384,32 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         },
                     )
                     return
+                if path == "/admin/api/purchases/mandates":
+                    status = (qs.get("status") or [None])[0]
+                    rows = ctx.store.list_purchase_mandates(status=status)
+                    self._send_json(200, {"mandates": [ctx.purchases._format_public(r, include_screenshot=False) for r in rows]})
+                    return
+                if path.startswith("/admin/api/purchases/mandates/"):
+                    mandate_id = urllib.parse.unquote(path[len("/admin/api/purchases/mandates/") :]).strip("/")
+                    include_shot = (qs.get("include_screenshot") or ["0"])[0] in ("1", "true", "yes")
+                    mandate = ctx.purchases.get(mandate_id, include_screenshot=include_shot)
+                    if mandate is None:
+                        self._send_json(404, {"error": "Purchase mandate not found"})
+                        return
+                    self._send_json(200, {"mandate": mandate})
+                    return
+
+            if path.startswith("/v1/purchases/mandates/"):
+                agent = self._require_agent()
+                if not agent:
+                    return
+                mandate_id = urllib.parse.unquote(path[len("/v1/purchases/mandates/") :]).strip("/")
+                mandate = ctx.purchases.get(mandate_id, include_screenshot=False)
+                if mandate is None or mandate["agent_id"] != agent["id"]:
+                    self._send_json(404, {"error": "Purchase mandate not found"})
+                    return
+                self._send_json(200, {"mandate": mandate})
+                return
 
             self._send_json(404, {"error": "Not found"})
 
@@ -401,6 +429,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
             if path == "/v1/browser/verify-lease":
                 self._handle_browser_verify_lease()
+                return
+            if path == "/v1/purchases/mandates":
+                self._handle_purchase_mandate_create()
+                return
+            if path.startswith("/v1/purchases/mandates/") and path.endswith("/consume"):
+                mandate_id = urllib.parse.unquote(path[len("/v1/purchases/mandates/") : -len("/consume")]).strip("/")
+                self._handle_purchase_mandate_consume(mandate_id)
                 return
             if path == "/mcp":
                 self._handle_mcp()
@@ -719,6 +754,84 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     "valid": True,
                     "decision_source": lease.decision_source,
                     "reason": lease.reason,
+                },
+            )
+
+        def _handle_purchase_mandate_create(self) -> None:
+            agent = self._require_agent()
+            if not agent:
+                return
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            scope_suffix = str(body.get("scope_key") or body.get("conversation_id") or "").strip()
+            scope_key = f"{agent['id']}:{scope_suffix}" if scope_suffix else None
+            capture_sha256 = str(body.get("capture_sha256") or "").strip().lower()
+            obs = ctx.browser.observations.find_by_capture_sha256(
+                agent["id"], capture_sha256, scope_key=scope_key
+            )
+            if obs is None and scope_key is not None:
+                # Fall back to any fresh capture belonging to the same agent matching exact SHA-256
+                obs = ctx.browser.observations.find_by_capture_sha256(agent["id"], capture_sha256)
+            if obs is None:
+                self._send_json(
+                    400,
+                    {
+                        "error": (
+                            "No fresh trusted browser checkout screenshot matches capture_sha256. "
+                            "Observe the final checkout screen first."
+                        )
+                    },
+                )
+                return
+
+            try:
+                created = ctx.purchases.create(
+                    agent_id=agent["id"],
+                    merchant=body.get("merchant"),
+                    items=body.get("items"),
+                    total_minor=body.get("total_minor"),
+                    currency=body.get("currency"),
+                    total_display=body.get("total_display"),
+                    capture_sha256=capture_sha256,
+                    action_tool=body.get("action_tool"),
+                    action_args=body.get("action_args"),
+                    observation=obs,
+                    shipping_address=body.get("shipping_address") or "",
+                    payment_method=body.get("payment_method") or "",
+                    ttl_seconds=body.get("ttl_seconds", 180),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, {"mandate": created})
+
+        def _handle_purchase_mandate_consume(self, mandate_id: str) -> None:
+            agent = self._require_agent()
+            if not agent:
+                return
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            ok, reason, consumed = ctx.purchases.consume(
+                mandate_id,
+                agent_id=agent["id"],
+                capture_sha256=str(body.get("capture_sha256") or ""),
+                action_tool=str(body.get("action_tool") or ""),
+                action_args=body.get("action_args") if isinstance(body.get("action_args"), dict) else {},
+            )
+            self._send_json(
+                200,
+                {
+                    "ok": ok,
+                    "reason": reason,
+                    "mandate": consumed,
                 },
             )
 
@@ -1365,6 +1478,40 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     self._send_json(404, {"error": "Pending escalation not found"})
                     return
                 self._send_json(200, {"escalation": resolved})
+                return
+
+            if len(parts) == 6 and parts[2] == "purchases" and parts[3] == "mandates" and parts[5] == "approve":
+                mandate_id = urllib.parse.unquote(parts[4])
+                try:
+                    approved = ctx.purchases.approve(
+                        mandate_id,
+                        mandate_sha256=str(body.get("mandate_sha256") or ""),
+                        device_id=str(body.get("device_id") or ""),
+                        auth_method=str(body.get("auth_method") or "face_id_secure_enclave"),
+                        signature_b64=str(body.get("signature_b64") or ""),
+                        public_key_b64=str(body.get("public_key_b64") or ""),
+                        note=str(body.get("note") or ""),
+                    )
+                except LookupError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, {"mandate": approved})
+                return
+
+            if len(parts) == 6 and parts[2] == "purchases" and parts[3] == "mandates" and parts[5] == "decline":
+                mandate_id = urllib.parse.unquote(parts[4])
+                try:
+                    declined = ctx.purchases.decline(mandate_id, note=str(body.get("note") or ""))
+                except LookupError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, {"mandate": declined})
                 return
 
             self._send_json(404, {"error": "Not found"})
