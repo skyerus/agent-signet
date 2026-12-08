@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import sys
@@ -12,6 +13,14 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    from PIL import Image, ImageDraw
+
+    _HAS_PIL = True
+except ImportError:
+    Image = ImageDraw = None  # type: ignore[assignment]
+    _HAS_PIL = False
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -381,6 +390,127 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertTrue(con_resp["ok"], con_resp)
         self.assertEqual(con_resp["mandate"]["action"]["tool_name"], "cua_browser")
         self.assertEqual(con_resp["mandate"]["action"]["tool_args"]["ref"], "btn-place-order")
+
+    @staticmethod
+    def _make_png(
+        size: tuple[int, int] = (400, 300),
+        rects: list[tuple[tuple[int, int, int, int], tuple[int, int, int]]] | None = None,
+    ) -> bytes:
+        img = Image.new("RGB", size, (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        # Base checkout layout: dark button at (240..360, 220..260)
+        draw.rectangle((240, 220, 360, 260), fill=(20, 20, 20))
+        for box, color in (rects or []):
+            draw.rectangle(box, fill=color)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _observe_png(self, png_bytes: bytes, url: str = "https://uk.missoma.com/checkout") -> str:
+        status, resp = _http_json(
+            f"{self.base}/v1/browser/observe",
+            self.agent_token,
+            {
+                "scope_key": "/root/.hermes",
+                "page_id": "win:1",
+                "url": url,
+                "title": "Checkout - Missoma UK",
+                "screenshot_b64": base64.b64encode(png_bytes).decode("ascii"),
+                "screenshot_mime": "image/png",
+                "width": 400,
+                "height": 300,
+            },
+        )
+        self.assertEqual(status, 200, resp)
+        return resp["capture_sha256"]
+
+    def _approve_mandate(self, mandate_id: str, mandate_sha: str) -> None:
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub_x963 = priv.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        der_sig = priv.sign(signing_message(mandate_id, mandate_sha), ec.ECDSA(hashes.SHA256()))
+        st_app, app_resp = _http_json(
+            f"{self.base}/admin/api/purchases/mandates/{mandate_id}/approve",
+            self.ctx.admin_token,
+            {
+                "mandate_sha256": mandate_sha,
+                "device_id": "iphone-test",
+                "auth_method": "face_id_secure_enclave",
+                "signature_b64": base64.b64encode(der_sig).decode("ascii"),
+                "public_key_b64": base64.b64encode(pub_x963).decode("ascii"),
+            },
+        )
+        self.assertEqual(st_app, 200, app_resp)
+
+    @unittest.skipUnless(_HAS_CRYPTOGRAPHY and _HAS_PIL, "cryptography and Pillow required")
+    def test_visual_drift_allows_minor_banner_animation_and_blocks_real_drift(self) -> None:
+        base_png = self._make_png()
+        sha_base = self._observe_png(base_png)
+        st, resp = self._create_mandate(
+            sha_base,
+            merchant="Missoma UK",
+            action_tool="cua_desktop",
+            action_args={"action": "click", "x": 300, "y": 240, "delivery_mode": "foreground"},
+        )
+        self.assertEqual(st, 200, resp)
+        mid = resp["mandate"]["mandate_id"]
+        msha = resp["mandate"]["mandate_sha256"]
+        self._approve_mandate(mid, msha)
+
+        # 1. Origin change fails closed even with tiny pixel diff
+        banner_png = self._make_png(rects=[((10, 5, 110, 15), (180, 30, 30))])  # ~0.83% pixels
+        sha_wrong_origin = self._observe_png(banner_png, url="https://evil.example.com/checkout")
+        _, r_origin = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mid}/consume",
+            self.agent_token,
+            {"capture_sha256": sha_wrong_origin},
+        )
+        self.assertFalse(r_origin["ok"])
+        self.assertIn("origin", r_origin["reason"].lower())
+
+        # 2. Viewport size change fails closed
+        resized_png = self._make_png(size=(420, 300))
+        sha_resized = self._observe_png(resized_png)
+        _, r_size = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mid}/consume",
+            self.agent_token,
+            {"capture_sha256": sha_resized},
+        )
+        self.assertFalse(r_size["ok"])
+        self.assertIn("viewport", r_size["reason"].lower())
+
+        # 3. Large page change (>3%) fails closed
+        large_drift_png = self._make_png(rects=[((0, 0, 200, 100), (0, 0, 255))])  # ~16.7%
+        sha_large = self._observe_png(large_drift_png)
+        _, r_large = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mid}/consume",
+            self.agent_token,
+            {"capture_sha256": sha_large},
+        )
+        self.assertFalse(r_large["ok"])
+
+        # 4. Small localized change right on the click target button (<0.5% globally) fails closed
+        target_tamper_png = self._make_png(rects=[((280, 230, 320, 250), (220, 0, 0))])  # ~0.67% globally, >3% in target box
+        sha_target = self._observe_png(target_tamper_png)
+        _, r_target = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mid}/consume",
+            self.agent_token,
+            {"capture_sha256": sha_target},
+        )
+        self.assertFalse(r_target["ok"])
+        self.assertIn("button region", r_target["reason"].lower())
+
+        # 5. Benign top promo banner rotation (~0.83% globally, 0% in click target box) succeeds and consumes once
+        sha_banner = self._observe_png(banner_png)
+        _, r_ok = _http_json(
+            f"{self.base}/v1/purchases/mandates/{mid}/consume",
+            self.agent_token,
+            {"capture_sha256": sha_banner},
+        )
+        self.assertTrue(r_ok["ok"], r_ok)
+        self.assertEqual(r_ok["mandate"]["status"], "consumed")
 
 
 if __name__ == "__main__":
