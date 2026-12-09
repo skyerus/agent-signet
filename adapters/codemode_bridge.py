@@ -80,6 +80,24 @@ class SignetClient:
             raise SignetBlockedError(resp.get("error") or "Tool call blocked by Agent Signet.")
         return resp.get("data")
 
+    def peers(self, trait="", query="", online_only=False, exclude_self=False):
+        req = {
+            "rpc": "peers",
+            "trait": str(trait or ""),
+            "query": str(query or ""),
+            "online_only": bool(online_only),
+            "exclude_self": bool(exclude_self),
+        }
+        sys.__stdout__.write(json.dumps(req, ensure_ascii=True) + "\n")
+        sys.__stdout__.flush()
+        line = sys.__stdin__.readline()
+        if not line:
+            raise RuntimeError("Parent bridge closed pipe unexpectedly.")
+        resp = json.loads(line)
+        if not resp.get("ok"):
+            raise SignetBlockedError(resp.get("error") or "Peer lookup failed.")
+        return resp.get("data")
+
 _out = io.StringIO()
 def _safe_print(*args, sep=" ", end="\n", **kwargs):
     _out.write(sep.join(str(a) for a in args) + end)
@@ -247,7 +265,8 @@ class CodeModeBridge:
         self._cached_tools: list[dict[str, Any]] = []
         self._upstream_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._wire_index: dict[str, tuple[float, dict[str, Any]]] = {}
-        self._toc_cache: tuple[float, list[str]] | None = None
+        self._toc_cache: tuple[float, list[str], list[str]] | None = None
+        self._peers_cache: tuple[float, list[dict[str, Any]]] | None = None
 
     def _post(self, path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
         eff_timeout = DEFAULT_UPSTREAM_TIMEOUT if timeout is None else timeout
@@ -340,21 +359,67 @@ class CodeModeBridge:
     def _get(self, path: str, timeout: float = 2.0) -> dict[str, Any]:
         return self._http.request_json("GET", path, payload=None, timeout=timeout)
 
+    def fetch_peers(
+        self,
+        *,
+        force: bool = False,
+        trait: str = "",
+        query: str = "",
+        online_only: bool = False,
+        exclude_self: bool = False,
+    ) -> list[dict[str, Any]]:
+        has_filter = bool(trait or query or online_only or exclude_self)
+        now = time.monotonic()
+        if not force and not has_filter and self._peers_cache and now < self._peers_cache[0]:
+            return list(self._peers_cache[1])
+        params: dict[str, str] = {}
+        if trait:
+            params["trait"] = trait
+        if query:
+            params["q"] = query
+        if online_only:
+            params["online_only"] = "1"
+        if exclude_self:
+            params["exclude_self"] = "1"
+        qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+        try:
+            res = self._get(f"/v1/network/peers{qs}", timeout=2.0)
+            peers = [p for p in (res.get("peers") or []) if isinstance(p, dict)]
+        except Exception:
+            return []
+        if not has_filter:
+            self._peers_cache = (now + 15.0, list(peers))
+        return peers
+
     def build_meta_tools(self) -> list[dict[str, Any]]:
         """Build the 2 fixed Code Mode MCP tools using fast <5ms /v1/toc (never blocks tools/list on slow upstreams)."""
         toc_lines: list[str] = []
+        peer_lines: list[str] = []
         now = time.monotonic()
         if self._toc_cache and now < self._toc_cache[0]:
             toc_lines = list(self._toc_cache[1])
+            peer_lines = list(self._toc_cache[2])
         else:
             try:
                 toc_res = self._get("/v1/toc", timeout=1.5)
+                peers_data = [p for p in (toc_res.get("peers") or []) if isinstance(p, dict)]
+                peer_scopes = {str(p.get("scope") or "") for p in peers_data}
                 for item in toc_res.get("accounts") or []:
                     scope = str(item.get("scope") or "").strip()
                     desc = str(item.get("description") or "").strip()
-                    if scope:
+                    if scope and scope not in peer_scopes:
                         toc_lines.append(f"  - {scope}" + (f" ({desc})" if desc else ""))
-                self._toc_cache = (now + 15.0, list(toc_lines))
+                for p in peers_data:
+                    scope = str(p.get("scope") or "").strip()
+                    status = str(p.get("status") or "unknown")
+                    name = str(p.get("name") or scope)
+                    traits = [str(t) for t in (p.get("traits") or []) if str(t).strip()]
+                    desc = str(p.get("description") or "").strip()
+                    trait_part = f" [traits: {', '.join(traits)}]" if traits else ""
+                    desc_part = f" — {desc}" if desc else ""
+                    peer_lines.append(f"  - {scope} [{status}] {name}{trait_part}{desc_part}")
+                self._toc_cache = (now + 15.0, list(toc_lines), list(peer_lines))
+                self._peers_cache = (now + 15.0, list(peers_data))
             except Exception:
                 # Fallback to cached or live downstream tools only if /v1/toc is unavailable on an older Hub
                 try:
@@ -368,6 +433,13 @@ class CodeModeBridge:
                     toc_lines = []
 
         toc = "\n".join(toc_lines) if toc_lines else "  (no integrations assigned yet)"
+        peer_block = ""
+        if peer_lines:
+            peer_block = (
+                "\nConnected Agent Signet network peers (search by capability/trait or inspect via signet.peers()):\n"
+                + "\n".join(peer_lines)
+                + "\n"
+            )
 
         return [
             {
@@ -376,6 +448,7 @@ class CodeModeBridge:
                     "ALWAYS check Agent Signet API/MCP tools first before using browser or desktop computer use. "
                     "Search and inspect exact tool names and parameter schemas across your connected Agent Signet accounts:\n"
                     f"{toc}\n"
+                    f"{peer_block}"
                     "Call this before signet_execute to discover exact tool references and parameters. "
                     "If a connected service lacks a needed API endpoint or OAuth scope, prefer expanding the Signet MCP server "
                     "or asking the user to add/re-authorize it rather than falling back to slow multi-step browser clicking."
@@ -384,8 +457,8 @@ class CodeModeBridge:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Keyword filter (e.g. 'invoice', 'email', 'issue'). Leave empty to list all."},
-                        "integration": {"type": "string", "description": "Optional filter by '<integration>/<instance>' (e.g. 'github/personal')."},
+                        "query": {"type": "string", "description": "Keyword or capability/trait filter (e.g. 'invoice', 'email', 'xcode', 'ios'). Leave empty to list all."},
+                        "integration": {"type": "string", "description": "Optional filter by '<integration>/<instance>' (e.g. 'github/personal', 'peer/macbook', or 'peer')."},
                         "limit": {"type": "integer", "description": "Max tools to return (default 20)."},
                         "refresh": {"type": "boolean", "description": "Bypass local bridge cache and query the Hub live (default false)."},
                     },
@@ -395,7 +468,8 @@ class CodeModeBridge:
                 "name": "signet_execute",
                 "description": (
                     "Execute a short Python snippet inside a secretless sandbox with a pre-injected `signet` client. "
-                    "Call tools via `signet.call('<integration>/<instance>:<tool>', arg=val)` and `print(...)` only the concise result. "
+                    "Call tools via `signet.call('<integration>/<instance>:<tool>', arg=val)`, inspect network peers via `signet.peers(trait=..., query=...)`, "
+                    "and `print(...)` only the concise result. "
                     "Prefer batching API reads/writes here in a single turn over multi-turn browser UI automation. "
                     "Every write/external call is checked by Agent Signet's Alignment Judge with concrete runtime arguments."
                 ),
@@ -403,7 +477,7 @@ class CodeModeBridge:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "code": {"type": "string", "description": "Python snippet using signet.call(...) and print(...)."},
+                        "code": {"type": "string", "description": "Python snippet using signet.call(...), signet.peers(...), and print(...)."},
                     },
                     "required": ["code"],
                 },
@@ -418,28 +492,69 @@ class CodeModeBridge:
 
         tokens = [tok for tok in query.split() if tok]
         matches: list[str] = []
+        matched_peer_scopes: set[str] = set()
 
-        for t in self.fetch_downstream_tools(force=force, upstream_filter=integ_filter):
-            wire = str(t.get("name") or "")
-            integ, inst, tool_name = self._parse_wire(wire)
-            scope = f"{integ}/{inst}"
-            if integ_filter and integ_filter not in scope.lower():
-                continue
-            desc = str(t.get("description") or "")
-            haystack = f"{scope} {tool_name} {desc}".lower()
-            if tokens and not any(tok in haystack for tok in tokens):
-                continue
+        # Include matching network peers (by trait, OS, harness, name, or description)
+        if not integ_filter or integ_filter.startswith("peer"):
+            for p in self.fetch_peers(force=force):
+                scope = str(p.get("scope") or "").lower()
+                if integ_filter and integ_filter not in scope:
+                    continue
+                traits = [str(x) for x in (p.get("traits") or []) if str(x).strip()]
+                meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+                haystack = " ".join(
+                    [
+                        scope,
+                        str(p.get("id") or ""),
+                        str(p.get("name") or ""),
+                        str(p.get("description") or ""),
+                        str(p.get("host_os") or ""),
+                        str(p.get("harness") or ""),
+                        " ".join(traits),
+                        " ".join(str(t) for t in (p.get("tools") or [])),
+                    ]
+                ).lower()
+                if tokens and not any(tok in haystack for tok in tokens):
+                    continue
+                matched_peer_scopes.add(scope)
+                status = str(p.get("status") or "unknown")
+                trait_txt = f" traits={','.join(traits)}" if traits else ""
+                os_txt = f" os={p['host_os']}" if p.get("host_os") else ""
+                harness_txt = f" harness={p['harness']}" if p.get("harness") else ""
+                callable_txt = "callable" if p.get("callable") else "directory-only"
+                meta_txt = f" metadata={json.dumps(meta, ensure_ascii=True)[:160]}" if (meta and not p.get("callable")) else ""
+                desc = str(p.get("description") or "").strip()
+                matches.append(
+                    f"[peer] {p['scope']} ({p.get('name') or p['id']}) [{status}, {callable_txt}{os_txt}{harness_txt}{trait_txt}]"
+                    + (f" — {desc}" if desc else "")
+                    + meta_txt
+                )
+                if len(matches) >= limit:
+                    break
 
-            schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
-            props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-            required = set(schema.get("required") or [])
-            params = ", ".join(f"{k}{'' if k in required else '?'}" for k in list(props.keys())[:8])
-            ann = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
-            ro_label = "read-only" if ann.get("readOnlyHint") is True else "write/judged"
-            clean_desc = desc.split("] ", 1)[-1][:120]
-            matches.append(f"signet.call('{scope}:{tool_name}', {params}) [{ro_label}] — {clean_desc}")
-            if len(matches) >= limit:
-                break
+        if len(matches) < limit:
+            for t in self.fetch_downstream_tools(force=force, upstream_filter=integ_filter):
+                wire = str(t.get("name") or "")
+                integ, inst, tool_name = self._parse_wire(wire)
+                scope = f"{integ}/{inst}"
+                if integ_filter and integ_filter not in scope.lower():
+                    continue
+                desc = str(t.get("description") or "")
+                haystack = f"{scope} {tool_name} {desc}".lower()
+                # Also surface tools belonging to a peer that matched by capability/trait
+                if tokens and scope.lower() not in matched_peer_scopes and not any(tok in haystack for tok in tokens):
+                    continue
+
+                schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+                props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+                required = set(schema.get("required") or [])
+                params = ", ".join(f"{k}{'' if k in required else '?'}" for k in list(props.keys())[:8])
+                ann = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
+                ro_label = "read-only" if ann.get("readOnlyHint") is True else "write/judged"
+                clean_desc = desc.split("] ", 1)[-1][:120]
+                matches.append(f"signet.call('{scope}:{tool_name}', {params}) [{ro_label}] — {clean_desc}")
+                if len(matches) >= limit:
+                    break
 
         if matches:
             text = "\n".join(matches)
@@ -503,6 +618,18 @@ class CodeModeBridge:
                     # Do not charge blocking upstream RPC wait time against the local sandbox CPU budget.
                     deadline += time.monotonic() - t_call
                     proc.stdin.write(json.dumps(reply, ensure_ascii=True) + "\n")
+                    proc.stdin.flush()
+                elif rpc == "peers":
+                    t_call = time.monotonic()
+                    peers_list = self.fetch_peers(
+                        force=True,
+                        trait=str(msg.get("trait") or "").strip().lower(),
+                        query=str(msg.get("query") or "").strip().lower(),
+                        online_only=bool(msg.get("online_only")),
+                        exclude_self=bool(msg.get("exclude_self")),
+                    )
+                    deadline += time.monotonic() - t_call
+                    proc.stdin.write(json.dumps({"ok": True, "data": peers_list}, ensure_ascii=True) + "\n")
                     proc.stdin.flush()
                 elif rpc == "done":
                     stdout = str(msg.get("stdout") or "")

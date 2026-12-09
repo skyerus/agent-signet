@@ -235,6 +235,94 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return None
             return agent
 
+        def _agent_has_peer_grant(self, agent: dict[str, Any], peer_id: str) -> bool:
+            for g in agent.get("grants") or []:
+                integ = str(g.get("integration") or "").strip()
+                inst = str(g.get("instance") or "*").strip()
+                if integ:
+                    if integ in ("*", "peer") and inst in ("*", peer_id):
+                        return True
+                else:
+                    up = str(g.get("upstream") or "").strip()
+                    if up in ("*", "peer/*", f"peer/{peer_id}"):
+                        return True
+            return False
+
+        def _format_peer_for_agent(self, peer: dict[str, Any], *, agent_id: str) -> dict[str, Any]:
+            cached = ctx.store.get_cached_tools(f"peer/{peer['id']}", max_age_seconds=0) or []
+            tool_names = [str(t.get("name") or "") for t in cached if isinstance(t, dict) and t.get("name")]
+            return {
+                "id": peer["id"],
+                "scope": peer["scope"],
+                "name": peer["name"],
+                "description": peer["description"],
+                "traits": list(peer.get("traits") or []),
+                "host_os": peer.get("host_os") or "",
+                "harness": peer.get("harness") or "",
+                "status": peer["status"],
+                "online": peer["online"],
+                "callable": peer["callable"],
+                "last_seen_at": peer.get("last_seen_at"),
+                "last_seen_seconds_ago": peer.get("last_seen_seconds_ago"),
+                "metadata": dict(peer.get("metadata") or {}),
+                "is_self": bool(peer.get("owner_agent_id") and peer.get("owner_agent_id") == agent_id),
+                "tools": tool_names,
+            }
+
+        def _format_peer_for_admin(self, peer: dict[str, Any], agents_list: list[dict[str, Any]]) -> dict[str, Any]:
+            cached = ctx.store.get_cached_tools(f"peer/{peer['id']}", max_age_seconds=0) or []
+            tool_names = [str(t.get("name") or "") for t in cached if isinstance(t, dict) and t.get("name")]
+            allowed_agents = [a["id"] for a in agents_list if a.get("active") and self._agent_has_peer_grant(a, peer["id"])]
+            return {
+                **peer,
+                "tools": tool_names,
+                "tools_count": len(tool_names),
+                "allowed_agents": allowed_agents,
+            }
+
+        def _build_toc_for_agent(self, agent: dict[str, Any]) -> dict[str, Any]:
+            accounts: list[dict[str, Any]] = []
+            seen_scopes: set[str] = set()
+            upstreams = {u["id"]: u for u in ctx.store.list_upstreams()}
+            peers_by_id = {p["id"]: p for p in ctx.store.list_peers()}
+            for g in agent.get("grants") or []:
+                integ = str(g.get("integration") or "").strip()
+                inst = str(g.get("instance") or "*").strip()
+                if not integ:
+                    up_ref = str(g.get("upstream") or "").strip()
+                    if "/" in up_ref:
+                        integ, inst = up_ref.split("/", 1)
+                    elif up_ref == "*":
+                        integ, inst = "*", "*"
+                    else:
+                        continue
+                for uid, up in sorted(upstreams.items()):
+                    if uid in seen_scopes:
+                        continue
+                    u_integ = str(up.get("integration_id") or "")
+                    u_inst = str(up.get("instance_id") or "default")
+                    if (integ == "*" or u_integ == integ) and (inst == "*" or u_inst == inst):
+                        if u_integ == "peer":
+                            peer_row = peers_by_id.get(u_inst)
+                            if peer_row is not None and not peer_row["enabled"]:
+                                continue
+                        seen_scopes.add(uid)
+                        entry: dict[str, Any] = {
+                            "scope": f"{u_integ}/{u_inst}",
+                            "description": str(up.get("description") or ""),
+                        }
+                        if u_integ == "peer" and u_inst in peers_by_id:
+                            entry["peer_status"] = peers_by_id[u_inst]["status"]
+                            entry["traits"] = list(peers_by_id[u_inst].get("traits") or [])
+                        accounts.append(entry)
+
+            visible_peers = [
+                self._format_peer_for_agent(p, agent_id=agent["id"])
+                for p in peers_by_id.values()
+                if p["enabled"] and self._agent_has_peer_grant(agent, p["id"])
+            ]
+            return {"accounts": accounts, "peers": visible_peers}
+
         # --- GET ---
 
         def do_GET(self) -> None:  # noqa: N802
@@ -252,6 +340,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             if path == "/healthz":
                 jcfg = ctx.judge.config
+                peers_list = ctx.store.list_peers()
                 self._send_json(
                     200,
                     {
@@ -264,6 +353,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         "accounts": len(ctx.store.list_accounts()),
                         "upstreams": len(ctx.store.list_upstreams()),
                         "agents": len(ctx.store.list_agents()),
+                        "peers": len(peers_list),
+                        "peers_online": sum(1 for p in peers_list if p["online"]),
                         "pending_escalations": len(ctx.store.list_escalations(status="pending")),
                         "browser_observations": len(ctx.browser.observations.list_summaries()),
                     },
@@ -274,22 +365,47 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 agent = self._require_agent()
                 if not agent:
                     return
-                accounts: list[dict[str, Any]] = []
-                upstreams = {u["id"]: u for u in ctx.store.list_upstreams()}
-                for g in agent.get("grants") or []:
-                    integ = str(g.get("integration") or "").strip()
-                    inst = str(g.get("instance") or "*").strip()
-                    if not integ:
+                self._send_json(200, self._build_toc_for_agent(agent))
+                return
+
+            if path == "/v1/network/peers":
+                agent = self._require_agent()
+                if not agent:
+                    return
+                trait_filter = (qs.get("trait") or [""])[0].strip().lower()
+                q_filter = (qs.get("q") or [""])[0].strip().lower()
+                online_only = (qs.get("online_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                exclude_self = (qs.get("exclude_self") or ["0"])[0].lower() in ("1", "true", "yes")
+                q_tokens = [tok for tok in q_filter.split() if tok]
+
+                out_peers: list[dict[str, Any]] = []
+                for p in ctx.store.list_peers(enabled_only=True):
+                    if not self._agent_has_peer_grant(agent, p["id"]):
                         continue
-                    for uid, up in sorted(upstreams.items()):
-                        u_integ = str(up.get("integration_id") or "")
-                        u_inst = str(up.get("instance_id") or "default")
-                        if (integ == "*" or u_integ == integ) and (inst == "*" or u_inst == inst):
-                            accounts.append({
-                                "scope": f"{u_integ}/{u_inst}",
-                                "description": str(up.get("description") or ""),
-                            })
-                self._send_json(200, {"accounts": accounts})
+                    if online_only and not p["online"]:
+                        continue
+                    formatted = self._format_peer_for_agent(p, agent_id=agent["id"])
+                    if exclude_self and formatted["is_self"]:
+                        continue
+                    if trait_filter and trait_filter not in formatted["traits"]:
+                        continue
+                    if q_tokens:
+                        hay = " ".join(
+                            [
+                                formatted["id"],
+                                formatted["scope"],
+                                formatted["name"],
+                                formatted["description"],
+                                formatted["host_os"],
+                                formatted["harness"],
+                                " ".join(formatted["traits"]),
+                                " ".join(formatted["tools"]),
+                            ]
+                        ).lower()
+                        if not any(tok in hay for tok in q_tokens):
+                            continue
+                    out_peers.append(formatted)
+                self._send_json(200, {"peers": out_peers})
                 return
 
             if path.startswith("/admin/api/"):
@@ -302,6 +418,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     accounts_list = ctx.store.list_accounts()
                     upstreams_list = ctx.store.list_upstreams()
                     agents_list = ctx.store.list_agents()
+                    raw_peers = ctx.store.list_peers()
+                    peers_list = [self._format_peer_for_admin(p, agents_list) for p in raw_peers]
                     pending_escs = ctx.store.list_escalations(status="pending")
                     obs_summaries = ctx.browser.observations.list_summaries()
                     self._send_json(
@@ -317,6 +435,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                                 "accounts": len(accounts_list),
                                 "upstreams": len(upstreams_list),
                                 "agents": len(agents_list),
+                                "peers": len(peers_list),
+                                "peers_online": sum(1 for p in peers_list if p["online"]),
                                 "pending_escalations": len(pending_escs),
                                 "browser_observations": len(obs_summaries),
                                 "active_stdio_upstreams": ctx.upstreams.active_stdio_count(),
@@ -327,6 +447,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             },
                             "escalations": {"escalations": pending_escs},
                             "agents": {"agents": agents_list},
+                            "peers": {"peers": peers_list},
                             "integrations": {
                                 "integrations": integrations_list,
                                 "user_dir": str(ctx.registry.user_dir),
@@ -366,6 +487,11 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 if path == "/admin/api/agents":
                     self._send_json(200, {"agents": ctx.store.list_agents()})
+                    return
+                if path == "/admin/api/peers":
+                    agents_list = ctx.store.list_agents()
+                    peers_list = [self._format_peer_for_admin(p, agents_list) for p in ctx.store.list_peers()]
+                    self._send_json(200, {"peers": peers_list})
                     return
                 if path == "/admin/api/escalations":
                     status = (qs.get("status") or [None])[0]
@@ -445,22 +571,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 agent = self._require_agent()
                 if not agent:
                     return
-                accounts: list[dict[str, Any]] = []
-                upstreams = {u["id"]: u for u in ctx.store.list_upstreams()}
-                for g in agent.get("grants") or []:
-                    integ = str(g.get("integration") or "").strip()
-                    inst = str(g.get("instance") or "*").strip()
-                    if not integ:
-                        continue
-                    for uid, up in sorted(upstreams.items()):
-                        u_integ = str(up.get("integration_id") or "")
-                        u_inst = str(up.get("instance_id") or "default")
-                        if (integ == "*" or u_integ == integ) and (inst == "*" or u_inst == inst):
-                            accounts.append({
-                                "scope": f"{u_integ}/{u_inst}",
-                                "description": str(up.get("description") or ""),
-                            })
-                self._send_json(200, {"accounts": accounts})
+                self._send_json(200, self._build_toc_for_agent(agent))
+                return
+            if path == "/v1/network/heartbeat":
+                self._handle_peer_heartbeat()
                 return
 
             if path.startswith("/admin/api/"):
@@ -469,6 +583,69 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._handle_admin_post(path)
                 return
             self._send_json(404, {"error": "Not found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if path.startswith("/admin/api/peers/"):
+                if not self._require_admin():
+                    return
+                peer_id = urllib.parse.unquote(path[len("/admin/api/peers/") :]).strip("/")
+                if not peer_id or "/" in peer_id:
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                deleted = ctx.store.delete_peer(peer_id)
+                if deleted:
+                    ctx.upstreams.invalidate_tool_cache(f"peer/{peer_id}")
+                    ctx.store.record_audit("admin", "peer_deleted", f"peer/{peer_id}", "allow", "Removed network peer", "admin", 0)
+                self._send_json(200 if deleted else 404, {"deleted": deleted} if deleted else {"error": "Peer not found"})
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def _handle_peer_heartbeat(self) -> None:
+            agent = self._require_agent()
+            if not agent:
+                return
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+            peer_id = str(body.get("peer_id") or body.get("id") or "").strip().lower()
+            if not peer_id:
+                owned = [p for p in ctx.store.list_peers() if p.get("owner_agent_id") == agent["id"]]
+                if len(owned) == 1:
+                    peer_id = owned[0]["id"]
+                else:
+                    self._send_json(400, {"error": "'peer_id' is required."})
+                    return
+            peer = ctx.store.get_peer(peer_id)
+            if peer is None:
+                self._send_json(404, {"error": f"Peer '{peer_id}' not found."})
+                return
+            if not peer.get("owner_agent_id") or peer["owner_agent_id"] != agent["id"]:
+                self._send_json(403, {"error": f"Agent '{agent['id']}' is not authorized to heartbeat peer '{peer_id}'."})
+                return
+            try:
+                updated = ctx.store.heartbeat_peer(
+                    peer_id,
+                    traits=body.get("traits") if "traits" in body else None,
+                    metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else None,
+                    description=body.get("description") if "description" in body else None,
+                    endpoint_url=body.get("endpoint_url") if "endpoint_url" in body else None,
+                    health_url=body.get("health_url") if "health_url" in body else None,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            assert updated is not None
+            ttl = int(updated.get("ttl_seconds") or 0)
+            self._send_json(
+                200,
+                {
+                    "peer": self._format_peer_for_agent(updated, agent_id=agent["id"]),
+                    "next_heartbeat_seconds": max(15, int(ttl / 3)) if ttl > 0 else 0,
+                },
+            )
 
         def _handle_oauth_callback(self, qs: dict[str, list[str]]) -> None:
             def render_result(title: str, detail: str, ok: bool) -> None:
@@ -962,6 +1139,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     preceding_assistant_proposal = exec_ctx["preceding_assistant_proposal"]
 
             parsed_addr = parse_tool_address(tool_name)
+            if parsed_addr.integration == "peer":
+                peer_row = ctx.store.get_peer(parsed_addr.instance)
+                if peer_row is not None and not peer_row["enabled"]:
+                    latency = int((time.monotonic() - t0) * 1000)
+                    msg = f"Agent network peer 'peer/{parsed_addr.instance}' is currently disabled."
+                    ctx.store.record_audit(agent["id"], "evaluate", parsed_addr.canonical_uri, "deny", msg, "peer_disabled", latency, tool_args)
+                    self._send_json(200, _with_img_meta({"decision": "deny", "tier": "peer_disabled", "reason": msg, "tool_uri": parsed_addr.canonical_uri}))
+                    return
             tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
             policy = evaluate_rbac_and_tier(
                 agent["grants"], tool_name, registry=ctx.registry, tool_meta=tool_meta, tool_args=tool_args
@@ -1161,10 +1346,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 from concurrent.futures import ThreadPoolExecutor
 
                 upstream_filter = str(params.get("upstream") or "").strip().lower()
+                disabled_peers = {p["id"] for p in ctx.store.list_peers() if not p["enabled"]}
                 granted_upstreams: list[dict[str, Any]] = []
                 for up in ctx.store.list_upstreams():
                     u_integ = str(up.get("integration_id") or "")
                     u_inst = str(up.get("instance_id") or "default")
+                    if u_integ == "peer" and u_inst in disabled_peers:
+                        continue
                     scope = f"{u_integ}/{u_inst}".lower()
                     if upstream_filter and upstream_filter not in scope:
                         continue
@@ -1225,6 +1413,22 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         },
                     )
                     return
+
+                if addr.integration == "peer":
+                    peer_row = ctx.store.get_peer(addr.instance)
+                    if peer_row is not None and not peer_row["enabled"]:
+                        msg = f"Agent network peer 'peer/{addr.instance}' is currently disabled."
+                        latency = int((time.monotonic() - t0) * 1000)
+                        ctx.store.record_audit(agent["id"], "mcp_call", uri, "deny", msg, "peer_disabled", latency, args)
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {"isError": True, "content": [{"type": "text", "text": f"[Agent Signet Peer Disabled] {msg}"}]},
+                            },
+                        )
+                        return
 
                 if policy.tier != "silent_allow" and agent["enforce_lease"]:
                     lease_args = {k: v for k, v in args.items() if k != "toolSummary"}
@@ -1445,6 +1649,56 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(200, {"agent": agent, "token": token})
                 return
 
+            if path == "/admin/api/peers":
+                raw_id = str(body.get("id") or "").strip().lower()
+                auth_token = str(body.get("auth_token") or body.get("bearer_token") or "").strip()
+                acct_id = body.get("account_id")
+                if auth_token and raw_id:
+                    acct_id = str(acct_id or f"peer-{raw_id}").strip()
+                    ctx.store.upsert_account(
+                        account_id=acct_id,
+                        provider="peer",
+                        label=str(body.get("name") or raw_id),
+                        auth_type="bearer",
+                        secrets_dict={"token": auth_token, "access_token": auth_token},
+                        metadata={"peer_id": raw_id},
+                    )
+                try:
+                    peer = ctx.store.upsert_peer(
+                        peer_id=raw_id,
+                        name=str(body.get("name") or raw_id),
+                        description=str(body.get("description") or ""),
+                        traits=body.get("traits"),
+                        host_os=str(body.get("host_os") or ""),
+                        harness=str(body.get("harness") or ""),
+                        transport=str(body.get("transport") or "none"),
+                        endpoint_url=str(body.get("endpoint_url") or ""),
+                        health_url=str(body.get("health_url") or ""),
+                        account_id=str(acct_id) if acct_id else None,
+                        config=body.get("config") if isinstance(body.get("config"), dict) else {},
+                        metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else {},
+                        owner_agent_id=str(body.get("owner_agent_id") or ""),
+                        ttl_seconds=int(body.get("ttl_seconds", 180)),
+                        enabled=bool(body.get("enabled", True)),
+                        mark_seen=bool(body.get("mark_seen", False)),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                ctx.upstreams.invalidate_tool_cache(f"peer/{peer['id']}")
+                ctx.store.record_audit(
+                    "admin",
+                    "peer_registered",
+                    f"peer/{peer['id']}",
+                    "allow",
+                    f"Registered peer '{peer['name']}' (transport={peer['transport']}, traits={','.join(peer['traits'])})",
+                    "admin",
+                    0,
+                )
+                agents_list = ctx.store.list_agents()
+                self._send_json(200, {"peer": self._format_peer_for_admin(peer, agents_list)})
+                return
+
             parts = [p for p in path.split("/") if p]
             if len(parts) == 5 and parts[2] == "agents" and parts[4] == "grants":
                 agent_id = urllib.parse.unquote(parts[3])
@@ -1485,6 +1739,138 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 agent_obj, new_token = rotated
                 self._send_json(200, {"agent": agent_obj, "token": new_token})
+                return
+
+            if len(parts) == 5 and parts[2] == "peers" and parts[4] == "toggle":
+                peer_id = urllib.parse.unquote(parts[3])
+                enabled = bool(body.get("enabled", True))
+                updated = ctx.store.set_peer_enabled(peer_id, enabled)
+                if not updated:
+                    self._send_json(404, {"error": "Peer not found"})
+                    return
+                ctx.upstreams.invalidate_tool_cache(f"peer/{updated['id']}")
+                ctx.store.record_audit(
+                    "admin",
+                    "peer_toggled",
+                    f"peer/{updated['id']}",
+                    "allow",
+                    f"{'Enabled' if enabled else 'Disabled'} network peer '{updated['id']}'",
+                    "admin",
+                    0,
+                )
+                agents_list = ctx.store.list_agents()
+                self._send_json(200, {"peer": self._format_peer_for_admin(updated, agents_list)})
+                return
+
+            if len(parts) == 5 and parts[2] == "peers" and parts[4] == "heartbeat":
+                peer_id = urllib.parse.unquote(parts[3])
+                try:
+                    updated = ctx.store.heartbeat_peer(
+                        peer_id,
+                        traits=body.get("traits") if "traits" in body else None,
+                        metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else None,
+                        description=body.get("description") if "description" in body else None,
+                        endpoint_url=body.get("endpoint_url") if "endpoint_url" in body else None,
+                        health_url=body.get("health_url") if "health_url" in body else None,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if not updated:
+                    self._send_json(404, {"error": "Peer not found"})
+                    return
+                agents_list = ctx.store.list_agents()
+                self._send_json(200, {"peer": self._format_peer_for_admin(updated, agents_list)})
+                return
+
+            if len(parts) == 5 and parts[2] == "peers" and parts[4] == "probe":
+                peer_id = urllib.parse.unquote(parts[3])
+                peer = ctx.store.get_peer(peer_id)
+                if not peer:
+                    self._send_json(404, {"error": "Peer not found"})
+                    return
+                probe = ctx.upstreams.probe_peer(peer)
+                if probe.get("ok"):
+                    refreshed = ctx.store.heartbeat_peer(peer_id)
+                    if refreshed:
+                        peer = refreshed
+                agents_list = ctx.store.list_agents()
+                self._send_json(200, {"probe": probe, "peer": self._format_peer_for_admin(peer, agents_list)})
+                return
+
+            if len(parts) == 5 and parts[2] == "peers" and parts[4] == "access":
+                peer_id = urllib.parse.unquote(parts[3]).strip().lower()
+                peer = ctx.store.get_peer(peer_id)
+                if not peer:
+                    self._send_json(404, {"error": "Peer not found"})
+                    return
+                target_agent_id = str(body.get("agent_id") or "").strip()
+                allow = bool(body.get("allow", True))
+                agent_row = ctx.store.get_agent(target_agent_id)
+                if not agent_row:
+                    self._send_json(404, {"error": "Agent not found"})
+                    return
+                grants = list(agent_row.get("grants") or [])
+                exact_scope = f"peer/{peer_id}"
+
+                def _is_exact(g: dict[str, Any]) -> bool:
+                    if g.get("integration"):
+                        return g.get("integration") == "peer" and (g.get("instance") or "*") == peer_id
+                    return g.get("upstream") == exact_scope
+
+                def _is_wildcard(g: dict[str, Any]) -> bool:
+                    if g.get("integration"):
+                        integ = str(g.get("integration") or "")
+                        inst = str(g.get("instance") or "*")
+                        return (integ == "*" and inst in ("*", peer_id)) or (integ == "peer" and inst == "*")
+                    return str(g.get("upstream") or "") in ("*", "peer/*")
+
+                if allow:
+                    if not any(_is_exact(g) or _is_wildcard(g) for g in grants):
+                        grants.append({"integration": "peer", "instance": peer_id})
+                else:
+                    if any(_is_wildcard(g) for g in grants):
+                        self._send_json(
+                            409,
+                            {
+                                "error": (
+                                    f"Agent '{target_agent_id}' has a wildcard grant covering {exact_scope}; "
+                                    "edit its grants directly to narrow wildcard access."
+                                )
+                            },
+                        )
+                        return
+                    grants = [g for g in grants if not _is_exact(g)]
+
+                updated_agent = ctx.store.update_agent_grants(target_agent_id, grants)
+                ctx.store.record_audit(
+                    target_agent_id,
+                    "peer_access_updated",
+                    exact_scope,
+                    "allow",
+                    f"{'Granted' if allow else 'Revoked'} {exact_scope} for agent '{target_agent_id}'",
+                    "admin",
+                    0,
+                )
+                agents_list = ctx.store.list_agents()
+                self._send_json(
+                    200,
+                    {
+                        "agent": updated_agent,
+                        "peer": self._format_peer_for_admin(peer, agents_list),
+                    },
+                )
+                return
+
+            if len(parts) == 5 and parts[2] == "peers" and parts[4] == "delete":
+                peer_id = urllib.parse.unquote(parts[3])
+                deleted = ctx.store.delete_peer(peer_id)
+                if not deleted:
+                    self._send_json(404, {"error": "Peer not found"})
+                    return
+                ctx.upstreams.invalidate_tool_cache(f"peer/{peer_id}")
+                ctx.store.record_audit("admin", "peer_deleted", f"peer/{peer_id}", "allow", "Removed network peer", "admin", 0)
+                self._send_json(200, {"deleted": True})
                 return
 
             if len(parts) == 5 and parts[2] == "escalations" and parts[4] in ("approve", "deny"):

@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 import sys
+import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -120,6 +122,180 @@ def _cmd_integrations(args: argparse.Namespace) -> int:
             return 0
     finally:
         ctx.close()
+    return 1
+
+
+def _cmd_peers(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = args.hub_url.rstrip("/")
+
+    if args.peers_cmd == "list":
+        try:
+            res = _admin_http(hub_url, data_dir, "/admin/api/peers")
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                print(json.dumps({"peers": ctx.store.list_peers()}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
+    if args.peers_cmd == "register":
+        auth_token = ""
+        if args.auth_token_file:
+            auth_token = Path(args.auth_token_file).expanduser().read_text("utf-8").strip()
+        elif args.auth_token:
+            auth_token = args.auth_token.strip()
+        traits = [t.strip() for t in (args.traits or "").split(",") if t.strip()]
+        cfg = json.loads(args.config_json) if args.config_json else {}
+        meta = json.loads(args.metadata_json) if args.metadata_json else {}
+        payload: dict = {
+            "id": args.id,
+            "name": args.name or args.id,
+            "description": args.description or "",
+            "traits": traits,
+            "host_os": args.host_os or "",
+            "harness": args.harness or "",
+            "transport": args.transport,
+            "endpoint_url": args.endpoint or "",
+            "health_url": args.health_url or "",
+            "account_id": args.account_id,
+            "config": cfg,
+            "metadata": meta,
+            "owner_agent_id": args.owner_agent or "",
+            "ttl_seconds": args.ttl,
+            "enabled": not args.disabled,
+            "mark_seen": bool(args.mark_seen),
+        }
+        if auth_token:
+            payload["auth_token"] = auth_token
+        try:
+            res = _admin_http(hub_url, data_dir, "/admin/api/peers", payload)
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                acct_id = payload.get("account_id")
+                if auth_token:
+                    acct_id = acct_id or f"peer-{args.id.strip().lower()}"
+                    ctx.store.upsert_account(
+                        account_id=acct_id,
+                        provider="peer",
+                        label=payload["name"],
+                        auth_type="bearer",
+                        secrets_dict={"token": auth_token, "access_token": auth_token},
+                        metadata={"peer_id": args.id.strip().lower()},
+                    )
+                peer = ctx.store.upsert_peer(
+                    peer_id=payload["id"],
+                    name=payload["name"],
+                    description=payload["description"],
+                    traits=payload["traits"],
+                    host_os=payload["host_os"],
+                    harness=payload["harness"],
+                    transport=payload["transport"],
+                    endpoint_url=payload["endpoint_url"],
+                    health_url=payload["health_url"],
+                    account_id=acct_id,
+                    config=payload["config"],
+                    metadata=payload["metadata"],
+                    owner_agent_id=payload["owner_agent_id"],
+                    ttl_seconds=payload["ttl_seconds"],
+                    enabled=payload["enabled"],
+                    mark_seen=payload["mark_seen"],
+                )
+                print(json.dumps({"peer": peer}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
+    if args.peers_cmd == "heartbeat":
+        payload: dict = {}
+        if args.id:
+            payload["peer_id"] = args.id
+        if args.traits is not None:
+            payload["traits"] = [t.strip() for t in args.traits.split(",") if t.strip()]
+        if args.metadata_json:
+            payload["metadata"] = json.loads(args.metadata_json)
+        if args.description is not None:
+            payload["description"] = args.description
+
+        agent_tok = ""
+        if args.keychain:
+            agent_tok = load_token(args.keychain) or ""
+        elif args.token_file:
+            agent_tok = Path(args.token_file).expanduser().read_text("utf-8").strip()
+        elif os.environ.get("SIGNET_TOKEN"):
+            agent_tok = os.environ["SIGNET_TOKEN"].strip()
+
+        def _beat_once() -> dict:
+            if agent_tok:
+                req = urllib.request.Request(
+                    hub_url + "/v1/network/heartbeat",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {agent_tok}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            if not args.id:
+                raise ValueError("--id is required for admin heartbeat.")
+            return _admin_http(hub_url, data_dir, f"/admin/api/peers/{urllib.parse.quote(args.id, safe='')}/heartbeat", payload)
+
+        interval = float(args.interval or 0)
+        if interval <= 0:
+            print(json.dumps(_beat_once(), indent=2))
+            return 0
+        try:
+            while True:
+                try:
+                    res = _beat_once()
+                    peer_obj = res.get("peer") or {}
+                    print(f"[heartbeat] {peer_obj.get('scope') or args.id}: {peer_obj.get('status')}", flush=True)
+                except Exception as exc:
+                    print(f"[heartbeat] error: {exc}", file=sys.stderr, flush=True)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    if args.peers_cmd == "probe":
+        res = _admin_http(hub_url, data_dir, f"/admin/api/peers/{urllib.parse.quote(args.id, safe='')}/probe", {})
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.peers_cmd == "toggle":
+        res = _admin_http(
+            hub_url,
+            data_dir,
+            f"/admin/api/peers/{urllib.parse.quote(args.id, safe='')}/toggle",
+            {"enabled": bool(args.enable)},
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.peers_cmd == "access":
+        res = _admin_http(
+            hub_url,
+            data_dir,
+            f"/admin/api/peers/{urllib.parse.quote(args.id, safe='')}/access",
+            {"agent_id": args.agent, "allow": bool(args.allow)},
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.peers_cmd == "remove":
+        try:
+            res = _admin_http(hub_url, data_dir, f"/admin/api/peers/{urllib.parse.quote(args.id, safe='')}/delete", {})
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                print(json.dumps({"deleted": ctx.store.delete_peer(args.id)}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
     return 1
 
 
@@ -610,6 +786,54 @@ def main(argv: list[str] | None = None) -> int:
     p_iadd = i_sub.add_parser("add", help="Install a custom JSON integration manifest into the local user dir")
     p_iadd.add_argument("file", help="Path to integration manifest JSON file")
     p_int.set_defaults(func=_cmd_integrations)
+
+    p_peers = sub.add_parser("peers", help="Register, inspect, probe, and manage Agent Network peers")
+    p_peers.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    pr_sub = p_peers.add_subparsers(dest="peers_cmd", required=True)
+    pr_sub.add_parser("list", help="List registered network peers and online status")
+    p_preg = pr_sub.add_parser("register", help="Register or update a network peer (mcp:peer/<id>)")
+    p_preg.add_argument("--id", required=True, help="Peer slug (e.g. macbook, vps-hermes, gpu-box)")
+    p_preg.add_argument("--name", default="", help="Human-readable label (e.g. 'MacBook Pro')")
+    p_preg.add_argument("--description", default="", help="What this peer is for and when agents should use it")
+    p_preg.add_argument("--traits", default="", help="Comma-separated capability traits (e.g. macos,xcode,ios-sim)")
+    p_preg.add_argument("--host-os", default="", help="Host OS label (macos, linux, windows)")
+    p_preg.add_argument("--harness", default="", help="Agent harness (t3-code, hermes, antigravity, codex, openclaw)")
+    p_preg.add_argument("--transport", default="none", choices=["none", "http", "peer_rpc", "stdio"])
+    p_preg.add_argument("--endpoint", default="", help="HTTP MCP or peer_rpc endpoint URL")
+    p_preg.add_argument("--health-url", default="", help="Optional HTTP health endpoint URL")
+    p_preg.add_argument("--account-id", default=None, help="Existing Vault account ID for peer auth")
+    p_preg.add_argument("--auth-token-file", default="", help="Read bearer token from file and encrypt in Vault")
+    p_preg.add_argument("--auth-token", default="", help="Bearer token to encrypt in Vault")
+    p_preg.add_argument("--config-json", default="", help="Optional extra JSON transport config (e.g. stdio command/args)")
+    p_preg.add_argument("--metadata-json", default="", help="Optional public JSON metadata (projects, tailnet host, notes)")
+    p_preg.add_argument("--owner-agent", default="", help="Signet agent ID allowed to send heartbeats for this peer")
+    p_preg.add_argument("--ttl", type=int, default=180, help="Heartbeat freshness TTL in seconds (0 = static always-online)")
+    p_preg.add_argument("--disabled", action="store_true", help="Register peer initially disabled")
+    p_preg.add_argument("--mark-seen", action="store_true", help="Mark peer as seen immediately")
+    p_phb = pr_sub.add_parser("heartbeat", help="Send one-shot or periodic liveness heartbeat for a peer")
+    p_phb.add_argument("--id", default="", help="Peer ID (optional if agent token owns exactly one peer)")
+    p_phb.add_argument("--traits", default=None, help="Optional updated comma-separated traits")
+    p_phb.add_argument("--description", default=None, help="Optional updated description")
+    p_phb.add_argument("--metadata-json", default="", help="Optional JSON metadata patch")
+    p_phb.add_argument("--interval", type=float, default=0, help="Repeat every N seconds (0 = one-shot)")
+    p_phb.add_argument("--token-file", default="", help="Agent bearer token file for /v1/network/heartbeat")
+    p_phb.add_argument("--keychain", default="", help="Agent Keychain account for /v1/network/heartbeat")
+    p_pprobe = pr_sub.add_parser("probe", help="Live-probe a peer's health endpoint and tool list")
+    p_pprobe.add_argument("--id", required=True)
+    p_ptog = pr_sub.add_parser("toggle", help="Enable or disable a network peer")
+    p_ptog.add_argument("--id", required=True)
+    tog_grp = p_ptog.add_mutually_exclusive_group(required=True)
+    tog_grp.add_argument("--enable", action="store_true")
+    tog_grp.add_argument("--disable", dest="enable", action="store_false")
+    p_pacc = pr_sub.add_parser("access", help="Grant or revoke an agent's access to a peer")
+    p_pacc.add_argument("--id", required=True, help="Peer ID")
+    p_pacc.add_argument("--agent", required=True, help="Calling agent ID")
+    acc_grp = p_pacc.add_mutually_exclusive_group(required=True)
+    acc_grp.add_argument("--allow", action="store_true")
+    acc_grp.add_argument("--deny", dest="allow", action="store_false")
+    p_prem = pr_sub.add_parser("remove", help="Delete a registered network peer")
+    p_prem.add_argument("--id", required=True)
+    p_peers.set_defaults(func=_cmd_peers)
 
     p_acct = sub.add_parser("add-account", help="Store encrypted credentials in the Signet vault")
     p_acct.add_argument("--id", required=True)

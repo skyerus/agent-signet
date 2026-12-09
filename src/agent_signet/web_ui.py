@@ -129,7 +129,7 @@ DASHBOARD_HTML = """<!doctype html>
   /* Editorial hairline summary ledger (replaces boxed KPI cards) */
   .stats {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     padding: clamp(24px, 3vw, 36px) 0;
     gap: 0;
   }
@@ -456,6 +456,72 @@ DASHBOARD_HTML = """<!doctype html>
     border-color: var(--line);
     background: transparent;
   }
+  .tag.online {
+    color: var(--ok);
+    border-color: rgba(56, 184, 116, 0.3);
+    background: rgba(56, 184, 116, 0.07);
+  }
+  .tag.offline, .tag.unknown {
+    color: var(--muted);
+    border-color: var(--line);
+    background: transparent;
+  }
+  .tag.disabled {
+    color: var(--seal-ink);
+    border-color: rgba(224, 72, 50, 0.34);
+    background: rgba(224, 72, 50, 0.08);
+  }
+
+  /* Agent network peer cards & access toggles */
+  .peer-traits {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 8px 0 6px;
+  }
+  .peer-access-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .peer-access-label {
+    font-size: 12px;
+    color: var(--subtle);
+    margin-right: 4px;
+  }
+  button.access-chip {
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--subtle);
+  }
+  button.access-chip:hover {
+    border-color: var(--line-strong);
+    color: var(--ink);
+  }
+  button.access-chip.allowed {
+    color: var(--ink);
+    border-color: rgba(56, 184, 116, 0.42);
+    background: rgba(56, 184, 116, 0.08);
+  }
+  button.access-chip.allowed::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex: none;
+  }
+  .peer-probe-msg {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
 
   .empty { color: var(--subtle); font-size: 13px; }
   .hidden { display: none; }
@@ -690,6 +756,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="stats" aria-label="Vault overview">
     <div class="stat"><div class="label">Vault accounts</div><div class="val" id="stat-accounts">—</div></div>
     <div class="stat"><div class="label">Active upstreams</div><div class="val" id="stat-upstreams">—</div></div>
+    <div class="stat"><div class="label">Network peers</div><div class="val" id="stat-peers">—</div></div>
     <div class="stat"><div class="label">Scoped agents</div><div class="val" id="stat-agents">—</div></div>
     <div class="stat"><div class="label">Pending approvals</div><div class="val" id="stat-escalations">—</div></div>
     <div class="stat"><div class="label">Browser grounding</div><div class="val" id="stat-browser">—</div></div>
@@ -823,7 +890,59 @@ DASHBOARD_HTML = """<!doctype html>
 
   <section>
     <div class="sec-head">
-      <span class="sec-kicker">05 / Access control</span>
+      <span class="sec-kicker">05 / Agent network</span>
+      <h2>Network peers<code>mcp:peer/&lt;id&gt;</code></h2>
+      <p class="sec-desc">Machines and agents discoverable by trait via <code>signet_search</code>.</p>
+      <div style="margin-top:6px;"><button id="toggle-peer-form-btn" onclick="togglePeerForm()">+ Register peer</button></div>
+      <span id="peer-form-msg" class="empty"></span>
+    </div>
+    <div class="sec-body">
+      <div id="peer-register-panel" class="grant-editor hidden" style="margin-top:0;margin-bottom:18px;">
+        <div class="form-grid">
+          <div class="field"><label for="pr-id">Peer ID</label><input id="pr-id" placeholder="macbook / vps-hermes / gpu-box" /></div>
+          <div class="field"><label for="pr-name">Display name</label><input id="pr-name" placeholder="MacBook Pro" /></div>
+          <div class="field"><label for="pr-os">Host OS</label>
+            <select id="pr-os">
+              <option value="">Unspecified</option>
+              <option value="macos">macOS</option>
+              <option value="linux">Linux</option>
+              <option value="windows">Windows</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label for="pr-traits">Capability traits (comma-separated)</label><input id="pr-traits" placeholder="macos, xcode, ios-sim" /></div>
+          <div class="field"><label for="pr-harness">Harness</label><input id="pr-harness" placeholder="t3-code / hermes / antigravity" /></div>
+          <div class="field"><label for="pr-transport">Transport</label>
+            <select id="pr-transport" onchange="onPeerTransportChange()">
+              <option value="peer_rpc">Peer RPC (/rpc bridge)</option>
+              <option value="http">Streamable HTTP MCP</option>
+              <option value="none">Directory-only (discovery metadata)</option>
+            </select>
+          </div>
+        </div>
+        <div id="pr-endpoint-fields" class="form-grid">
+          <div class="field"><label for="pr-endpoint">Endpoint URL</label><input id="pr-endpoint" placeholder="http://127.0.0.1:8791/rpc" /></div>
+          <div class="field"><label for="pr-health">Health URL (optional)</label><input id="pr-health" placeholder="http://127.0.0.1:8791/health" /></div>
+          <div class="field"><label for="pr-token">Bearer token (optional, encrypted)</label><input id="pr-token" type="password" placeholder="Bridge bearer token" /></div>
+        </div>
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="field"><label for="pr-desc">Description</label><input id="pr-desc" placeholder="Local Mac for iOS builds, simulators, and Xcode tests" /></div>
+          <div class="field"><label for="pr-owner">Owner agent ID (for heartbeats)</label><input id="pr-owner" placeholder="optional agent id" /></div>
+          <div class="field"><label for="pr-ttl">Heartbeat TTL (seconds, 0 = static)</label><input id="pr-ttl" type="number" min="0" value="180" /></div>
+        </div>
+        <div class="row">
+          <button class="approve" onclick="savePeer()">Save peer</button>
+          <button type="button" onclick="togglePeerForm(false)">Cancel</button>
+        </div>
+      </div>
+      <div id="peers-list" class="empty">No network peers registered yet.</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-kicker">06 / Access control</span>
       <h2>Scoped agents</h2>
       <p class="sec-desc">Binary per-account grants and active escalation policies.</p>
     </div>
@@ -834,7 +953,7 @@ DASHBOARD_HTML = """<!doctype html>
 
   <section>
     <div class="sec-head">
-      <span class="sec-kicker">06 / Ontology</span>
+      <span class="sec-kicker">07 / Ontology</span>
       <h2>Integrations<code>mcp:&lt;integration&gt;/&lt;instance&gt;:&lt;tool&gt;</code></h2>
       <p class="sec-desc">Built-in and custom manifests registered on this Hub.</p>
     </div>
@@ -845,13 +964,14 @@ DASHBOARD_HTML = """<!doctype html>
 
   <section>
     <div class="sec-head">
-      <span class="sec-kicker">07 / Audit ledger</span>
+      <span class="sec-kicker">08 / Audit ledger</span>
       <h2>Live audit log</h2>
       <p class="sec-desc">Recent evaluations, lease grants, and blocked calls.</p>
     </div>
     <div class="sec-body">
       <div class="tabs">
         <button id="af-all" class="tab active" onclick="setAuditFilter('all')">All</button>
+        <button id="af-peer" class="tab" onclick="setAuditFilter('peer')">Peer Network</button>
         <button id="af-browser" class="tab" onclick="setAuditFilter('browser')">Browser Judge</button>
         <button id="af-mcp" class="tab" onclick="setAuditFilter('mcp')">External MCP</button>
         <button id="af-flagged" class="tab" onclick="setAuditFilter('flagged')">Flagged / Blocked</button>
@@ -880,6 +1000,8 @@ let providersCache = [];
 let auditCache = [];
 let agentsCache = [];
 let upstreamsCache = [];
+let peersCache = [];
+let peerProbeMsg = {};
 let auditFilter = 'all';
 let judgeLoaded = false;
 let editingAgentId = null;
@@ -887,6 +1009,7 @@ let editingDraft = [];
 let grantFilterText = '';
 let lastSavedAgent = null;
 let lastAgentsDigest = '';
+let lastPeersDigest = '';
 
 const OAUTH_PRESETS = {
   'google-workspace': {
@@ -968,7 +1091,7 @@ function setConnectMode(mode) {
 
 function setAuditFilter(mode) {
   auditFilter = mode;
-  for (const k of ['all', 'browser', 'mcp', 'flagged']) {
+  for (const k of ['all', 'peer', 'browser', 'mcp', 'flagged']) {
     document.getElementById('af-' + k).classList.toggle('active', k === mode);
   }
   renderAudit();
@@ -1384,11 +1507,195 @@ function renderAgents() {
   if (editingAgentId) renderGrantEditorGrid();
 }
 
+function togglePeerForm(forceOpen) {
+  const panel = document.getElementById('peer-register-panel');
+  if (!panel) return;
+  const open = typeof forceOpen === 'boolean' ? forceOpen : panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', !open);
+  if (open) {
+    onPeerTransportChange();
+    const idEl = document.getElementById('pr-id');
+    if (idEl && !idEl.value) idEl.focus();
+  }
+}
+
+function onPeerTransportChange() {
+  const tr = document.getElementById('pr-transport')?.value || 'none';
+  const ep = document.getElementById('pr-endpoint-fields');
+  if (ep) ep.classList.toggle('hidden', tr === 'none');
+}
+
+function editPeer(peerId) {
+  const p = peersCache.find(x => x.id === peerId);
+  if (!p) return;
+  document.getElementById('pr-id').value = p.id || '';
+  document.getElementById('pr-name').value = p.name || '';
+  document.getElementById('pr-traits').value = (p.traits || []).join(', ');
+  document.getElementById('pr-os').value = p.host_os || '';
+  document.getElementById('pr-harness').value = p.harness || '';
+  document.getElementById('pr-transport').value = p.transport || 'none';
+  document.getElementById('pr-ttl').value = String(p.ttl_seconds ?? 180);
+  document.getElementById('pr-owner').value = p.owner_agent_id || '';
+  document.getElementById('pr-endpoint').value = p.endpoint_url || '';
+  document.getElementById('pr-health').value = p.health_url || '';
+  document.getElementById('pr-token').value = '';
+  document.getElementById('pr-desc').value = p.description || '';
+  togglePeerForm(true);
+}
+
+async function savePeer() {
+  const msg = document.getElementById('peer-form-msg');
+  msg.textContent = 'Saving peer...';
+  try {
+    const id = document.getElementById('pr-id').value.trim().toLowerCase();
+    const transport = document.getElementById('pr-transport').value;
+    const payload = {
+      id,
+      name: document.getElementById('pr-name').value.trim() || id,
+      traits: document.getElementById('pr-traits').value.split(',').map(s => s.trim()).filter(Boolean),
+      host_os: document.getElementById('pr-os').value.trim(),
+      harness: document.getElementById('pr-harness').value.trim(),
+      transport,
+      ttl_seconds: parseInt(document.getElementById('pr-ttl').value || '180', 10) || 0,
+      owner_agent_id: document.getElementById('pr-owner').value.trim(),
+      description: document.getElementById('pr-desc').value.trim(),
+      mark_seen: true,
+    };
+    if (transport !== 'none') {
+      payload.endpoint_url = document.getElementById('pr-endpoint').value.trim();
+      payload.health_url = document.getElementById('pr-health').value.trim();
+      const tok = document.getElementById('pr-token').value.trim();
+      if (tok) payload.auth_token = tok;
+    }
+    const res = await api('/admin/api/peers', { method: 'POST', body: JSON.stringify(payload) });
+    document.getElementById('pr-token').value = '';
+    msg.textContent = `Saved ${res.peer.scope}`;
+    togglePeerForm(false);
+    lastPeersDigest = '';
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = 'Error: ' + err.message;
+  }
+}
+
+async function probePeer(peerId) {
+  peerProbeMsg[peerId] = 'Probing...';
+  renderPeers();
+  try {
+    const res = await api(`/admin/api/peers/${encodeURIComponent(peerId)}/probe`, { method: 'POST', body: '{}' });
+    const pr = res.probe || {};
+    const parts = [pr.ok ? 'reachable' : 'unreachable', `${pr.latency_ms ?? 0}ms`];
+    if (pr.tools_count != null) parts.push(`${pr.tools_count} tools`);
+    if (pr.health_error) parts.push(pr.health_error);
+    else if (pr.tools_error) parts.push(pr.tools_error);
+    peerProbeMsg[peerId] = parts.join(' · ');
+    lastPeersDigest = '';
+    await refreshAll();
+  } catch (err) {
+    peerProbeMsg[peerId] = 'Probe error: ' + err.message;
+    renderPeers();
+  }
+}
+
+async function togglePeerEnabled(peerId, enabled) {
+  const msg = document.getElementById('peer-form-msg');
+  try {
+    await api(`/admin/api/peers/${encodeURIComponent(peerId)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    });
+    msg.textContent = `${enabled ? 'Enabled' : 'Disabled'} peer/${peerId}`;
+    lastPeersDigest = '';
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = 'Error: ' + err.message;
+  }
+}
+
+async function togglePeerAccess(peerId, agentId, allow) {
+  const msg = document.getElementById('peer-form-msg');
+  try {
+    await api(`/admin/api/peers/${encodeURIComponent(peerId)}/access`, {
+      method: 'POST',
+      body: JSON.stringify({ agent_id: agentId, allow }),
+    });
+    msg.textContent = `${allow ? 'Granted' : 'Revoked'} peer/${peerId} for ${agentId}`;
+    lastPeersDigest = '';
+    lastAgentsDigest = '';
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = err.message;
+  }
+}
+
+async function deletePeer(peerId) {
+  if (!confirm(`Remove network peer "${peerId}"?`)) return;
+  const msg = document.getElementById('peer-form-msg');
+  try {
+    await api(`/admin/api/peers/${encodeURIComponent(peerId)}/delete`, { method: 'POST', body: '{}' });
+    msg.textContent = `Removed peer/${peerId}`;
+    lastPeersDigest = '';
+    await refreshAll();
+  } catch (err) {
+    msg.textContent = 'Error: ' + err.message;
+  }
+}
+
+function renderPeers() {
+  const el = document.getElementById('peers-list');
+  if (!el) return;
+  const activeAgents = agentsCache.filter(a => a.active);
+  el.innerHTML = peersCache.length ? peersCache.map(p => {
+    const allowedSet = new Set(p.allowed_agents || []);
+    const seenTxt = p.ttl_seconds <= 0
+      ? 'static'
+      : (p.last_seen_seconds_ago == null ? 'never seen' : `${p.last_seen_seconds_ago}s ago`);
+    const traits = p.traits || [];
+    const probeNote = peerProbeMsg[p.id] || '';
+    return `
+      <div class="card" data-peer-card="${escHtml(p.id)}">
+        <div class="meta">
+          <strong>${escHtml(p.name)}</strong>
+          <code>${escHtml(p.scope)}</code>
+          <span class="tag ${escHtml(p.status)}">${escHtml(p.status)}</span>
+          ${p.host_os ? `<span>${escHtml(p.host_os)}</span>` : ''}
+          ${p.harness ? `<span>harness: <code>${escHtml(p.harness)}</code></span>` : ''}
+          <span>transport: <code>${escHtml(p.transport)}</code></span>
+          ${p.tools_count ? `<span><code>${p.tools_count}</code> tools</span>` : ''}
+          <span>${escHtml(seenTxt)}</span>
+        </div>
+        ${p.description ? `<div style="font-size:13px;color:var(--muted);">${escHtml(p.description)}</div>` : ''}
+        ${traits.length ? `<div class="peer-traits">${traits.map(t => `<span class="tag cap">${escHtml(t)}</span>`).join('')}</div>` : ''}
+        ${p.endpoint_url ? `<div style="font-size:12px;color:var(--subtle);margin-top:4px;">Endpoint: <code>${escHtml(p.endpoint_url)}</code></div>` : ''}
+        ${activeAgents.length ? `
+          <div class="peer-access-row">
+            <span class="peer-access-label">Allowed callers:</span>
+            ${activeAgents.map(a => {
+              const allowed = allowedSet.has(a.id);
+              return `<button type="button" class="access-chip${allowed ? ' allowed' : ''}" onclick="togglePeerAccess('${escHtml(p.id)}', '${escHtml(a.id)}', ${!allowed})" title="${allowed ? 'Revoke' : 'Grant'} ${escHtml(p.scope)} for ${escHtml(a.id)}">${escHtml(a.id)}</button>`;
+            }).join('')}
+          </div>
+        ` : ''}
+        <div class="row" style="margin-top:12px;">
+          ${p.transport !== 'none' || p.health_url ? `<button type="button" class="subtle" onclick="probePeer('${escHtml(p.id)}')">Probe</button>` : ''}
+          <button type="button" class="subtle" onclick="editPeer('${escHtml(p.id)}')">Edit</button>
+          <button type="button" class="subtle" onclick="togglePeerEnabled('${escHtml(p.id)}', ${!p.enabled})">${p.enabled ? 'Disable' : 'Enable'}</button>
+          <button type="button" class="deny subtle" onclick="deletePeer('${escHtml(p.id)}')">Remove</button>
+          ${probeNote ? `<span class="peer-probe-msg">${escHtml(probeNote)}</span>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('') : '<div class="empty">No network peers registered yet. Register a workstation or VM so agents can discover it by trait.</div>';
+}
+
 function renderAudit() {
   const auditEl = document.getElementById('audit-list');
   const rows = auditCache.filter(r => {
-    if (auditFilter === 'browser') return r.event_type === 'browser_evaluate' || String(r.tool_uri || '').startsWith('browser:');
-    if (auditFilter === 'mcp') return r.event_type !== 'browser_evaluate' && !String(r.tool_uri || '').startsWith('browser:');
+    const uri = String(r.tool_uri || '');
+    const ev = String(r.event_type || '');
+    if (auditFilter === 'peer') return uri.startsWith('mcp:peer/') || uri.startsWith('peer/') || ev.startsWith('peer_');
+    if (auditFilter === 'browser') return ev === 'browser_evaluate' || uri.startsWith('browser:');
+    if (auditFilter === 'mcp') return ev !== 'browser_evaluate' && !uri.startsWith('browser:');
     if (auditFilter === 'flagged') return r.decision !== 'allow' && r.decision !== 'auto_approve';
     return true;
   });
@@ -1397,11 +1704,14 @@ function renderAudit() {
       <thead><tr><th>Agent</th><th>Surface</th><th>Tool / target</th><th>Decision</th><th>Tier</th><th>Reason</th><th>ms</th></tr></thead>
       <tbody>
         ${rows.map(r => {
-          const isBrowser = r.event_type === 'browser_evaluate' || String(r.tool_uri || '').startsWith('browser:');
+          const uri = String(r.tool_uri || '');
+          const isBrowser = r.event_type === 'browser_evaluate' || uri.startsWith('browser:');
+          const isPeer = uri.startsWith('mcp:peer/') || uri.startsWith('peer/') || String(r.event_type || '').startsWith('peer_');
+          const surfaceTag = isBrowser ? 'browser' : (isPeer ? 'peer' : r.event_type);
           return `
             <tr>
               <td><code>${escHtml(r.agent_id)}</code></td>
-              <td><span class="tag ${isBrowser ? 'browser' : 'cap'}">${isBrowser ? 'browser' : escHtml(r.event_type)}</span></td>
+              <td><span class="tag ${isBrowser ? 'browser' : (isPeer ? 'online' : 'cap')}">${escHtml(surfaceTag)}</span></td>
               <td><code>${escHtml(r.tool_uri)}</code></td>
               <td><span class="tag ${escHtml(r.decision)}">${escHtml(r.decision)}</span></td>
               <td>${escHtml(r.tier)}</td>
@@ -1430,6 +1740,7 @@ async function refreshAll() {
     const judge = overview.judge || {};
     const escs = overview.escalations || { escalations: [] };
     const agents = overview.agents || { agents: [] };
+    const peers = overview.peers || { peers: [] };
     const integrations = overview.integrations || { integrations: [] };
     const upstreams = overview.upstreams || { upstreams: [] };
     const audit = overview.audit || { entries: [] };
@@ -1446,6 +1757,7 @@ async function refreshAll() {
 
     document.getElementById('stat-accounts').textContent = health.accounts ?? '—';
     document.getElementById('stat-upstreams').textContent = health.upstreams ?? '—';
+    document.getElementById('stat-peers').textContent = (health.peers != null) ? `${health.peers_online ?? 0} / ${health.peers}` : '—';
     document.getElementById('stat-agents').textContent = health.agents ?? '—';
     document.getElementById('stat-escalations').textContent = health.pending_escalations ?? 0;
     document.getElementById('stat-browser').textContent = health.browser_observations ?? 0;
@@ -1508,6 +1820,12 @@ async function refreshAll() {
 
     agentsCache = agents.agents || [];
     upstreamsCache = upstreams.upstreams || [];
+    peersCache = peers.peers || [];
+    const peersDigest = JSON.stringify([peersCache, agentsCache.map(a => [a.id, a.active]), peerProbeMsg]);
+    if (peersDigest !== lastPeersDigest) {
+      lastPeersDigest = peersDigest;
+      renderPeers();
+    }
     if (!editingAgentId) {
       const savedActive = lastSavedAgent && (Date.now() - lastSavedAgent.at) < 12000 ? `${lastSavedAgent.id}:${lastSavedAgent.count}` : '';
       const digest = JSON.stringify([agentsCache, upstreamsCache.map(u => [u.id, u.description || '']), savedActive]);
