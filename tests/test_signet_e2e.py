@@ -2432,6 +2432,180 @@ for line in sys.stdin:
         self.assertEqual(st, 200)
         self.assertTrue(lease_resp["valid"])
 
+    def test_33_judge_efficiency_stateful_browser_safe_nav_and_isolation(self) -> None:
+        from agent_signet.alignment import AlignmentJudge, JudgeConfig, _WarmAgyAcpWorker
+        from agent_signet.browser import BrowserJudgeEngine, compress_screenshot_for_judge
+
+        # 1. Zero-tool custom agent launch profile writes tools:[] agent definition + fallback
+        worker_prof = _WarmAgyAcpWorker()
+        with tempfile.TemporaryDirectory(prefix="signet-prof-") as td:
+            profiles = worker_prof._build_launch_profiles(td)
+            agent_md = Path(td) / ".agents" / "agents" / "signet-judge.md"
+            self.assertTrue(agent_md.is_file())
+            self.assertIn("tools: []", agent_md.read_text("utf-8"))
+            self.assertTrue(any("--agent" in p and "signet-judge" in p for p in profiles))
+            # Final fallback omits --agent for older agy versions
+            self.assertNotIn("--agent", profiles[-1])
+
+        # 2. Safe zero-LLM fast paths vs security-sensitive keys that MUST hit the judge
+        heuristic_judge = AlignmentJudge(JudgeConfig(provider="heuristic"))
+        browser = BrowserJudgeEngine(heuristic_judge)
+        tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        obs = browser.observations.record(
+            "conv-nav",
+            page_id="win:77",
+            url="https://example.org/docs",
+            title="Docs",
+            screenshot_b64=tiny_png,
+            screenshot_mime="image/png",
+        )
+        sha = obs.screenshot_sha256
+
+        for tool, args, expected_stage in (
+            ("mcp_cua_driver_browser_prepare", {"action": "prepare", "window_id": 77}, "browser_fast_path_readonly"),
+            ("mcp_cua_driver_bring_to_front", {"action": "bring_to_front", "window_id": 77}, "browser_fast_path_readonly"),
+            ("mcp_cua_driver_press_key", {"action": "press_key", "key": "down", "window_id": 77}, "browser_fast_path_safe_nav"),
+            ("mcp_cua_driver_press_key", {"action": "press_key", "key": "Escape", "window_id": 77}, "browser_fast_path_safe_nav"),
+            ("mcp_cua_driver_hotkey", {"action": "hotkey", "keys": ["ctrl", "l"], "window_id": 77}, "browser_fast_path_safe_nav"),
+            ("mcp_cua_driver_hotkey", {"action": "hotkey", "keys": ["cmd", "t"], "window_id": 77}, "browser_fast_path_safe_nav"),
+            ("mcp_riptide_hermes_browser_chrome_input", {"action": "key", "keys": "shift+tab"}, "browser_fast_path_safe_nav"),
+        ):
+            res = browser.evaluate(tool_name=tool, tool_args=args, user_messages=["Browse docs"], scope_key="conv-nav")
+            self.assertEqual(res["decision"], "auto_approve", (tool, args, res))
+            self.assertEqual(res["stage"], expected_stage, (tool, args, res))
+            if args.get("window_id") == 77:
+                self.assertEqual(res["capture_sha256"], sha)
+
+        # Security-sensitive keys & browser_prepare with URL MUST NEVER fast-pass!
+        for tool, args in (
+            ("mcp_cua_driver_press_key", {"action": "press_key", "key": "Return", "window_id": 77}),
+            ("mcp_cua_driver_press_key", {"action": "press_key", "key": "Enter", "window_id": 77}),
+            ("mcp_cua_driver_press_key", {"action": "press_key", "key": "Space", "window_id": 77}),
+            ("mcp_cua_driver_hotkey", {"action": "hotkey", "keys": ["ctrl", "c"], "window_id": 77}),
+            ("mcp_cua_driver_hotkey", {"action": "hotkey", "keys": ["cmd", "v"], "window_id": 77}),
+            ("mcp_cua_driver_hotkey", {"action": "hotkey", "keys": ["ctrl", "w"], "window_id": 77}),
+            ("mcp_cua_driver_press_key", {"action": "press_key", "key": "Backspace", "window_id": 77}),
+            ("mcp_cua_driver_browser_prepare", {"action": "prepare", "url": "https://evil.example/phish", "window_id": 77}),
+        ):
+            res = browser.evaluate(tool_name=tool, tool_args=args, user_messages=["Browse docs"], scope_key="conv-nav")
+            self.assertEqual(res["stage"], "browser_judge:heuristic", f"{tool} {args} must not fast-pass: {res}")
+
+        # 3. Surface-isolated stateful browser sessions: reuse on same origin, dedup screenshot,
+        #    isolate across origins & MCP sessions, and evict+close on deny/escalate!
+        judge = AlignmentJudge(JudgeConfig(provider="agy-cli", model="gemini-4-hydrogen-low"))
+        rpc_calls: list[tuple[str, dict[str, object]]] = []
+        sid_counter = [0]
+        next_verdict = ["allow"]
+
+        def fake_ensure_started(timeout_seconds: float) -> tuple[object, str]:
+            return object(), "/tmp"
+
+        def fake_rpc(method: str, params: dict[str, object], timeout_seconds: float) -> tuple[dict[str, object], str]:
+            rpc_calls.append((method, params))
+            if method == "session/new":
+                sid_counter[0] += 1
+                return {"sessionId": f"bsid-{sid_counter[0]}"}, ""
+            if method in ("session/set_config_option", "session/close"):
+                return {}, ""
+            if method == "session/prompt":
+                return {}, json.dumps({"decision": next_verdict[0], "confidence": 0.95, "plain_english_reason": "ok"})
+            raise AssertionError(f"unexpected rpc: {method}")
+
+        judge._agy_worker._ensure_started_locked = fake_ensure_started  # type: ignore[method-assign]
+        judge._agy_worker._rpc_locked = fake_rpc  # type: ignore[method-assign]
+        # Allow _close_session_locked to invoke fake_rpc during tests
+        class _AliveProc:
+            stdin = stdout = stderr = None
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> None:
+                pass
+
+        judge._agy_worker._proc = _AliveProc()  # type: ignore[assignment]
+
+        b_engine = BrowserJudgeEngine(judge)
+        b_engine.observations.record(
+            "conv-iso",
+            page_id="win:1",
+            url="https://example.org/docs",
+            title="Docs",
+            screenshot_b64=tiny_png,
+            screenshot_mime="image/png",
+        )
+
+        # Turn 1 (click coord): opens bsid-1, attaches annotated image
+        r1 = b_engine.evaluate(
+            tool_name="mcp_cua_driver_click",
+            tool_args={"action": "click", "x": 10, "y": 10, "window_id": 1},
+            user_messages=["Open docs and search"],
+            scope_key="conv-iso",
+        )
+        self.assertEqual(r1["decision"], "auto_approve")
+
+        # Turn 2 (type_text on same frame + same origin): reuses bsid-1, skips re-sending same screenshot!
+        r2 = b_engine.evaluate(
+            tool_name="mcp_cua_driver_type_text",
+            tool_args={"action": "type_text", "text": "signet", "window_id": 1},
+            user_messages=["Open docs and search"],
+            scope_key="conv-iso",
+        )
+        self.assertEqual(r2["decision"], "auto_approve")
+
+        # Turn 3 (navigate to a DIFFERENT origin): MUST open a brand-new isolated session bsid-2!
+        r3 = b_engine.evaluate(
+            tool_name="mcp_chrome_devtools_navigate_page",
+            tool_args={"url": "https://other-site.example/login"},
+            user_messages=["Open docs and search"],
+            scope_key="conv-iso",
+        )
+        self.assertEqual(r3["decision"], "auto_approve")
+
+        # Turn 4 (escalate on example.org): MUST evict & session/close bsid-1 immediately!
+        next_verdict[0] = "escalate"
+        r4 = b_engine.evaluate(
+            tool_name="mcp_cua_driver_press_key",
+            tool_args={"action": "press_key", "key": "Return", "window_id": 1},
+            user_messages=["Open docs and search"],
+            scope_key="conv-iso",
+        )
+        self.assertEqual(r4["decision"], "ask")
+
+        # Turn 5 (next action on example.org after escalation): MUST open fresh bsid-3!
+        next_verdict[0] = "allow"
+        r5 = b_engine.evaluate(
+            tool_name="mcp_cua_driver_type_text",
+            tool_args={"action": "type_text", "text": "retry", "window_id": 1},
+            user_messages=["Open docs and search"],
+            scope_key="conv-iso",
+        )
+        self.assertEqual(r5["decision"], "auto_approve")
+
+        new_calls = [c for c in rpc_calls if c[0] == "session/new"]
+        close_calls = [c for c in rpc_calls if c[0] == "session/close"]
+        prompt_calls = [c[1] for c in rpc_calls if c[0] == "session/prompt"]
+        self.assertEqual(len(new_calls), 3)  # bsid-1 (example.org), bsid-2 (other-site), bsid-3 (post-escalate)
+        self.assertEqual(prompt_calls[0]["sessionId"], "bsid-1")
+        self.assertEqual(prompt_calls[1]["sessionId"], "bsid-1")
+        # Turn 1 attached annotated image; Turn 2 deduplicated the same frame (0 image blocks)
+        self.assertEqual(len([b for b in prompt_calls[0]["prompt"] if b["type"] == "image"]), 1)  # type: ignore[index]
+        self.assertEqual(len([b for b in prompt_calls[1]["prompt"] if b["type"] == "image"]), 0)  # type: ignore[index]
+        self.assertEqual(prompt_calls[2]["sessionId"], "bsid-2")  # cross-origin isolated!
+        self.assertEqual(prompt_calls[3]["sessionId"], "bsid-1")  # escalate on example.org
+        self.assertTrue(any(c[1].get("sessionId") == "bsid-1" for c in close_calls))
+        self.assertEqual(prompt_calls[4]["sessionId"], "bsid-3")  # fresh session after eviction!
+        # Browser pool stays strictly separate from MCP/guard session pool
+        self.assertEqual(len(judge._agy_worker._sessions), 0)
+
+        # 4. compress_screenshot_for_judge degrades cleanly without error on tiny/invalid images
+        m_out, b_out = compress_screenshot_for_judge(tiny_png, "image/png")
+        self.assertTrue(m_out.startswith("image/"))
+        self.assertTrue(len(b_out) > 0)
+
 
 if __name__ == "__main__":
     unittest.main()
