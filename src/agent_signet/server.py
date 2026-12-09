@@ -29,6 +29,7 @@ from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_a
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .storage import SignetStore
+from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 from .upstreams import UpstreamManager
 from .web_ui import DASHBOARD_HTML
 
@@ -823,6 +824,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             raw_tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
             tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
             user_messages = [str(m) for m in (body.get("user_messages") or []) if str(m).strip()]
+            client_rules = normalize_trusted_rules(body.get("trusted_user_rules"))
+            merged_rules = merge_trusted_rules(client_rules, load_server_trusted_rules(ctx.data_dir))
             scope_suffix = str(body.get("scope_key") or body.get("conversation_id") or "default").strip()
             scope_key = f"{agent['id']}:{scope_suffix}"
             inline_obs = body.get("observation") if isinstance(body.get("observation"), dict) else None
@@ -833,6 +836,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 user_messages=user_messages,
                 scope_key=scope_key,
                 inline_observation=inline_obs,
+                trusted_user_rules=merged_rules or None,
             )
             raw_decision = str(result.get("decision") or "ask")
             decision = "allow" if raw_decision in ("allow", "auto_approve") else raw_decision
@@ -1074,6 +1078,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             conversation_id = str(body.get("conversation_id") or "").strip()
             execution_id = str(body.get("execution_id") or "").strip()
             preceding_assistant_proposal = str(body.get("preceding_assistant_proposal") or "").strip()
+            trusted_user_rules = normalize_trusted_rules(body.get("trusted_user_rules"))
             esc_mode = str(body.get("escalation_mode") or agent["escalation_mode"] or "conversational_deny")
             timeout_s = float(body.get("timeout_seconds") or ctx.escalation_timeout)
 
@@ -1101,6 +1106,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     conversation_id=conversation_id,
                     user_images=user_images,
                     preceding_assistant_proposal=preceding_assistant_proposal,
+                    trusted_user_rules=trusted_user_rules,
                     ttl_seconds=ctx_ttl,
                 )
                 latency = int((time.monotonic() - t0) * 1000)
@@ -1125,7 +1131,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 exec_ctx = (
                     ctx.exec_contexts.get_context(agent["id"], execution_id)
                     if execution_id
-                    else {"user_messages": [], "conversation_id": "", "user_images": [], "preceding_assistant_proposal": ""}
+                    else {
+                        "user_messages": [],
+                        "conversation_id": "",
+                        "user_images": [],
+                        "preceding_assistant_proposal": "",
+                        "trusted_user_rules": [],
+                    }
                 )
                 if not exec_ctx["user_messages"] and conversation_id:
                     exec_ctx = ctx.exec_contexts.get_context(agent["id"], f"turn:{conversation_id}")
@@ -1137,6 +1149,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     user_images = exec_ctx["user_images"]
                 if not preceding_assistant_proposal:
                     preceding_assistant_proposal = exec_ctx["preceding_assistant_proposal"]
+                if not trusted_user_rules and exec_ctx.get("trusted_user_rules"):
+                    trusted_user_rules = normalize_trusted_rules(exec_ctx["trusted_user_rules"])
+
+            merged_trusted_rules = merge_trusted_rules(trusted_user_rules, load_server_trusted_rules(ctx.data_dir))
 
             parsed_addr = parse_tool_address(tool_name)
             if parsed_addr.integration == "peer":
@@ -1181,7 +1197,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     parts.append(
                         "HARD-CONFIRM RETRY CHECK: This high-impact action was previously blocked for explicit confirmation. "
                         "Return 'allow' ONLY IF the user's latest verified message explicitly confirms performing this exact action "
-                        "(on this exact account/target) after that block; otherwise return 'escalate' or 'deny'."
+                        "(on this exact account/target) after that block (standing rules in trusted_user_rules do NOT bypass hard-confirm); "
+                        "otherwise return 'escalate' or 'deny'."
                     )
                 if preceding_assistant_proposal:
                     parts.append(
@@ -1222,6 +1239,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         tool_uri=uri,
                         tool_args=tool_args,
                         user_images=user_images,
+                        trusted_user_rules=(None if is_hc_retry else (merged_trusted_rules or None)),
                         session_key=f"hub:{agent['id']}:{conversation_id}" if conversation_id else "",
                     )
                     verdict_decision = verdict.decision

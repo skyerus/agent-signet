@@ -175,6 +175,18 @@ def pre_llm_call(**kwargs: Any) -> None:
             buf.append(item)
 
 
+def _load_trusted_user_rules() -> list[str]:
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from agent_signet.trusted_rules import load_trusted_user_rules
+
+        return load_trusted_user_rules(harness="hermes")
+    except Exception:
+        return []
+
+
 def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
     """Evaluate Agent Signet MCP tool calls before dispatch."""
     if os.environ.get("SIGNET_DISABLED") == "1":
@@ -202,13 +214,17 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
     with _LOCK:
         user_messages = list(_USER_HISTORY.get(session_id) or [])
 
+    trusted_user_rules = _load_trusted_user_rules()
+
     if is_browser:
-        payload = {
+        payload: dict[str, Any] = {
             "tool_name": tool_name,
             "tool_args": tool_args,
             "user_messages": user_messages,
             "scope_key": _env("SIGNET_BROWSER_SCOPE", "HERMES_HOME", session_id),
         }
+        if trusted_user_rules:
+            payload["trusted_user_rules"] = trusted_user_rules
         endpoint = f"{hub_url}/v1/browser/evaluate"
     else:
         payload = {
@@ -218,6 +234,8 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "conversation_id": session_id,
             "escalation_mode": _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE", "conversational_deny"),
         }
+        if trusted_user_rules:
+            payload["trusted_user_rules"] = trusted_user_rules
         endpoint = f"{hub_url}/v1/evaluate"
 
     req = urllib.request.Request(
