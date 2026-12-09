@@ -508,6 +508,57 @@ def _cmd_guard(args: argparse.Namespace) -> int:
     return 1
 
 
+def _format_hook_command(argv: list[str], *, platform_name: str | None = None) -> str:
+    """Format a shell command string safely across Windows (cmd/PowerShell) and POSIX shells."""
+    import shlex
+    import subprocess
+
+    plat = platform_name or sys.platform
+    if plat == "win32":
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
+
+
+def _build_pretool_hook_command(
+    py_bin: str,
+    hook_script: Path,
+    *,
+    hub_url: str,
+    harness: str,
+    guard_url: str = "",
+    keychain: str = "",
+    token_file: str = "",
+    server: str = "",
+    escalation_mode: str = "",
+    platform_name: str | None = None,
+) -> str:
+    argv = [py_bin, str(hook_script), "--hub-url", hub_url]
+    if guard_url:
+        argv.extend(["--guard-url", guard_url])
+    if keychain:
+        argv.extend(["--keychain", keychain])
+    elif token_file:
+        argv.extend(["--token-file", token_file])
+    if server:
+        argv.extend(["--server", server])
+    if harness:
+        argv.extend(["--harness", harness])
+    if escalation_mode:
+        argv.extend(["--escalation-mode", escalation_mode])
+    return _format_hook_command(argv, platform_name=platform_name)
+
+
+def _build_posttool_hook_command(
+    py_bin: str,
+    post_hook_script: Path,
+    *,
+    guard_url: str,
+    platform_name: str | None = None,
+) -> str:
+    argv = [py_bin, str(post_hook_script), "--guard-url", guard_url]
+    return _format_hook_command(argv, platform_name=platform_name)
+
+
 def _cmd_connect(args: argparse.Namespace) -> int:
     """Auto-discover and wire Agent Signet (Code Mode MCP + PreToolUse/plugin hooks) into installed harnesses."""
     import shutil
@@ -518,7 +569,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     hook_script = repo_root / "adapters" / "pretool_hook.py"
     post_hook_script = repo_root / "adapters" / "posttool_hook.py"
     hermes_plugin = repo_root / "adapters" / "hermes"
-    py_bin = sys.executable or "python3"
+    py_bin = sys.executable or ("python" if sys.platform == "win32" else "python3")
     hub_url = args.hub_url.rstrip("/")
     guard_url = (args.guard_url or "").rstrip("/")
     kc_account = (args.keychain or "").strip()
@@ -568,7 +619,6 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             if guard_url
             else "call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_riptide_hermes_browser_.*|mcp__riptide_hermes_browser__.*|computer_use|chrome_input|chrome_handoff"
         )
-        guard_env = f"SIGNET_GUARD_URL={guard_url} " if guard_url else ""
         hook_entry: dict[str, Any] = {
             "PreToolUse": [
                 {
@@ -576,10 +626,16 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     "hooks": [
                         {
                             "type": "command",
-                            "command": (
-                                f"SIGNET_URL={hub_url} {guard_env}"
-                                f"{tok_env_key}={tok_env_val} SIGNET_SERVER=agent-signet "
-                                f"SIGNET_HARNESS=antigravity {py_bin} {hook_script}"
+                            "command": _build_pretool_hook_command(
+                                py_bin,
+                                hook_script,
+                                hub_url=hub_url,
+                                guard_url=guard_url,
+                                keychain=kc_account,
+                                token_file=tok_file,
+                                server="agent-signet",
+                                harness="antigravity",
+                                escalation_mode=args.escalation_mode,
                             ),
                             "timeout": 45,
                         }
@@ -594,7 +650,11 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f"SIGNET_GUARD_URL={guard_url} {py_bin} {post_hook_script}",
+                            "command": _build_posttool_hook_command(
+                                py_bin,
+                                post_hook_script,
+                                guard_url=guard_url,
+                            ),
                             "timeout": 5,
                         }
                     ],
@@ -635,9 +695,15 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 "hooks": [
                     {
                         "type": "command",
-                        "command": (
-                            f"SIGNET_URL={hub_url} {tok_env_key}={tok_env_val} "
-                            f"SIGNET_SERVER=agent-signet SIGNET_HARNESS=codex {py_bin} {hook_script}"
+                        "command": _build_pretool_hook_command(
+                            py_bin,
+                            hook_script,
+                            hub_url=hub_url,
+                            keychain=kc_account,
+                            token_file=tok_file,
+                            server="agent-signet",
+                            harness="codex",
+                            escalation_mode=args.escalation_mode,
                         ),
                         "onFailure": "block",
                         "timeout": 45,
@@ -659,9 +725,15 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 "hooks": [
                     {
                         "type": "command",
-                        "command": (
-                            f"SIGNET_URL={hub_url} {tok_env_key}={tok_env_val} "
-                            f"SIGNET_SERVER=agent-signet SIGNET_HARNESS=claude {py_bin} {hook_script}"
+                        "command": _build_pretool_hook_command(
+                            py_bin,
+                            hook_script,
+                            hub_url=hub_url,
+                            keychain=kc_account,
+                            token_file=tok_file,
+                            server="agent-signet",
+                            harness="claude",
+                            escalation_mode=args.escalation_mode,
                         ),
                         "timeout": 45,
                     }
@@ -689,6 +761,7 @@ def _cmd_init_hook(args: argparse.Namespace) -> int:
     hook_script = Path(__file__).resolve().parents[2] / "adapters" / "pretool_hook.py"
     hub_url = args.hub_url.rstrip("/")
     harness = args.harness
+    py_bin = "python" if sys.platform == "win32" else "python3"
 
     if harness == "claude":
         snippet = {
@@ -696,7 +769,13 @@ def _cmd_init_hook(args: argparse.Namespace) -> int:
                 "PreToolUse": [
                     {
                         "matcher": "mcp__.*",
-                        "hooks": [{"type": "command", "command": f"SIGNET_URL={hub_url} SIGNET_HARNESS=claude python3 {hook_script}", "timeout": 200}],
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": _build_pretool_hook_command(py_bin, hook_script, hub_url=hub_url, harness="claude"),
+                                "timeout": 200,
+                            }
+                        ],
                     }
                 ]
             }
@@ -714,7 +793,7 @@ def _cmd_init_hook(args: argparse.Namespace) -> int:
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": f"SIGNET_URL={hub_url} SIGNET_HARNESS=codex python3 {hook_script}",
+                                "command": _build_pretool_hook_command(py_bin, hook_script, hub_url=hub_url, harness="codex"),
                                 "onFailure": "block",
                                 "timeout": 200,
                             }
@@ -733,7 +812,13 @@ def _cmd_init_hook(args: argparse.Namespace) -> int:
                 "PreToolUse": [
                     {
                         "matcher": "call_mcp_tool|mcp_.*",
-                        "hooks": [{"type": "command", "command": f"SIGNET_URL={hub_url} SIGNET_HARNESS=antigravity python3 {hook_script}", "timeout": 200}],
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": _build_pretool_hook_command(py_bin, hook_script, hub_url=hub_url, harness="antigravity"),
+                                "timeout": 200,
+                            }
+                        ],
                     }
                 ]
             }

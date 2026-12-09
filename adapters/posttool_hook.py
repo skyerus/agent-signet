@@ -12,6 +12,7 @@ Always returns `{}` and exits 0 so it never blocks or modifies tool execution.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
@@ -197,7 +198,24 @@ def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
     return ""
 
 
-def main() -> int:
+def _apply_cli_overrides(argv: list[str] | None = None) -> None:
+    """Apply optional CLI flags onto os.environ for cross-platform hooks (e.g., Windows cmd/PowerShell)."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--guard-url", default="")
+    ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    if ns.guard_url:
+        os.environ["SIGNET_GUARD_URL"] = ns.guard_url
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdin, sys.stdout):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    _apply_cli_overrides(argv)
     if os.environ.get("SIGNET_DISABLED") == "1" or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1":
         print("{}")
         return 0

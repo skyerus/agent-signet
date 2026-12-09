@@ -20,6 +20,7 @@ Security properties:
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import json
@@ -784,7 +785,40 @@ def _eval_hub_browser(
     )
 
 
-def main() -> int:
+def _apply_cli_overrides(argv: list[str] | None = None) -> None:
+    """Apply optional CLI flags onto os.environ for cross-platform hooks (e.g., Windows cmd/PowerShell)."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--hub-url", default="")
+    parser.add_argument("--guard-url", default="")
+    parser.add_argument("--keychain", default="")
+    parser.add_argument("--token-file", default="")
+    parser.add_argument("--server", default="")
+    parser.add_argument("--harness", default="")
+    parser.add_argument("--escalation-mode", default="")
+    ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    mapping = {
+        "SIGNET_URL": ns.hub_url,
+        "SIGNET_GUARD_URL": ns.guard_url,
+        "SIGNET_TOKEN_KEYCHAIN": ns.keychain,
+        "SIGNET_TOKEN_FILE": ns.token_file,
+        "SIGNET_SERVER": ns.server,
+        "SIGNET_HARNESS": ns.harness,
+        "SIGNET_ESCALATION_MODE": ns.escalation_mode,
+    }
+    for env_key, val in mapping.items():
+        if val:
+            os.environ[env_key] = val
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdin, sys.stdout):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    _apply_cli_overrides(argv)
     if os.environ.get("SIGNET_DISABLED") == "1" or os.environ.get("AGENT_HUB_DISABLED") == "1":
         return 0
     # Prevent infinite recursion when Agent Signet's own Alignment Judge spawns agy/codex/claude CLI
