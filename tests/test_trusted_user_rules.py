@@ -166,6 +166,25 @@ class TestTrustedRulesLoader(unittest.TestCase):
         finally:
             os.chmod(self.home / ".codex", 0o700)
 
+        # Linux symlinks always report st_mode 0o120777 (S_IWOTH set on the symlink itself);
+        # verify symlinks owned by the current user in non-world-writable dirs are still accepted.
+        target = self.root / "linux_symlink_target.md"
+        target.write_text("Symlinked standing rule.", encoding="utf-8")
+        os.chmod(target, 0o600)
+        link = self.home / ".codex" / "AGENTS.override.md"
+        link.symlink_to(target)
+        orig_lstat = Path.lstat
+
+        def fake_linux_lstat(p: Path) -> Any:
+            st = orig_lstat(p)
+            if p == link:
+                return mock.Mock(st_uid=st.st_uid, st_mode=(stat.S_IFLNK | 0o777))
+            return st
+
+        with mock.patch.object(Path, "lstat", fake_linux_lstat):
+            rules = load_trusted_user_rules(harness="codex", data_dir=self.data_dir, home_dir=self.home, env={})
+        self.assertTrue(any("Symlinked standing rule." in r for r in rules))
+
     def test_explicit_env_paths_server_loader_and_budget_caps(self) -> None:
         extra = self.root / "custom_rule.md"
         extra.write_text("Custom standing rule: " + ("x" * 600), encoding="utf-8")

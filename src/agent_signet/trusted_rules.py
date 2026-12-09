@@ -167,7 +167,9 @@ def _is_safe_rule_file(path: Path) -> Path | None:
         if os.name == "posix":
             allowed_uids = {os.getuid(), 0}
             if path.is_symlink():
-                if not _is_safe_posix_stat(path.lstat(), allowed_uids):
+                # POSIX/Linux symlinks always report 0o777 mode bits (including S_IWOTH);
+                # verify symlink ownership and symlink parent directory writability instead.
+                if path.lstat().st_uid not in allowed_uids:
                     return None
                 if not _is_safe_posix_stat(path.parent.stat(), allowed_uids):
                     return None
