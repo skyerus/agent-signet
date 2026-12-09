@@ -578,19 +578,29 @@ class CodeModeBridge:
 
         exec_id = hashlib.sha256(code.encode("utf-8")).hexdigest()[:32]
         # Minimal secretless environment for the child runner
-        child_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONNOUSERSITE": "1"}
+        child_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        popen_kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"):
                 if os.environ.get(k):
                     child_env[k] = os.environ[k]
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.Popen(
             [sys.executable, "-I", "-c", CHILD_RUNNER_CODE],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=child_env,
             bufsize=1,
+            **popen_kwargs,
         )
         assert proc.stdin is not None and proc.stdout is not None
         deadline = time.monotonic() + DEFAULT_EXEC_TIMEOUT
@@ -773,6 +783,13 @@ class CodeModeBridge:
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stdout):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     hub_url, token = _load_config()
     if not token:
         print("SIGNET_TOKEN, SIGNET_TOKEN_KEYCHAIN, or SIGNET_TOKEN_FILE is required", file=sys.stderr)
