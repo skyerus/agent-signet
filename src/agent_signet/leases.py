@@ -107,6 +107,7 @@ class ExecutionContextStore:
         conversation_id: str = "",
         user_images: list[dict[str, str]] | None = None,
         preceding_assistant_proposal: str = "",
+        trusted_user_rules: list[str] | None = None,
         ttl_seconds: float | None = None,
     ) -> None:
         now = time.monotonic()
@@ -116,6 +117,7 @@ class ExecutionContextStore:
             "conversation_id": str(conversation_id or "").strip(),
             "user_images": list(user_images) if user_images else [],
             "preceding_assistant_proposal": str(preceding_assistant_proposal or "").strip()[:1600],
+            "trusted_user_rules": [str(r).strip() for r in (trusted_user_rules or []) if str(r).strip()],
         }
         with self._lock:
             self._prune_locked(now)
@@ -127,13 +129,20 @@ class ExecutionContextStore:
             self._prune_locked(now)
             entry = self._contexts.get(self._key(agent_id, execution_id))
             if not entry:
-                return {"user_messages": [], "conversation_id": "", "user_images": [], "preceding_assistant_proposal": ""}
+                return {
+                    "user_messages": [],
+                    "conversation_id": "",
+                    "user_images": [],
+                    "preceding_assistant_proposal": "",
+                    "trusted_user_rules": [],
+                }
             ctx = entry[1]
             return {
                 "user_messages": list(ctx.get("user_messages") or []),
                 "conversation_id": str(ctx.get("conversation_id") or ""),
                 "user_images": list(ctx.get("user_images") or []),
                 "preceding_assistant_proposal": str(ctx.get("preceding_assistant_proposal") or ""),
+                "trusted_user_rules": list(ctx.get("trusted_user_rules") or []),
             }
 
     def get(self, agent_id: str, execution_id: str) -> list[str]:

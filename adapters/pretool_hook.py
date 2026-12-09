@@ -667,6 +667,7 @@ def _eval_local_guard(
     user_images: list[dict[str, str]] | None = None,
     artifact_dir: str = "",
     preceding_assistant_proposal: str = "",
+    trusted_user_rules: list[str] | None = None,
 ) -> int:
     target = guard_url.rstrip("/")
     cache = _load_hook_cache() if media_items else {}
@@ -693,6 +694,8 @@ def _eval_local_guard(
             req_body["user_image_refs"] = refs
         if preceding_assistant_proposal:
             req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
+        if trusted_user_rules:
+            req_body["trusted_user_rules"] = trusted_user_rules
         req = urllib.request.Request(
             f"{target}/v1/guard/evaluate",
             data=json.dumps(req_body).encode("utf-8"),
@@ -748,6 +751,19 @@ def _resolve_hub_token() -> str:
     return token
 
 
+def _load_trusted_user_rules(harness: str, transcript_path: str) -> list[str]:
+    """Load trusted user-global AGENTS.md / rule files (never repo working-tree files)."""
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from agent_signet.trusted_rules import load_trusted_user_rules
+
+        return load_trusted_user_rules(harness=harness, transcript_path=transcript_path)
+    except Exception:
+        return []
+
+
 def _eval_hub_browser(
     hub_url: str,
     token: str,
@@ -756,13 +772,16 @@ def _eval_hub_browser(
     tool_args: dict[str, Any],
     user_messages: list[str],
     conv_id: str,
+    trusted_user_rules: list[str] | None = None,
 ) -> int:
-    req_body = {
+    req_body: dict[str, Any] = {
         "tool_name": tool_name,
         "tool_args": tool_args,
         "user_messages": user_messages,
         "scope_key": _env("SIGNET_BROWSER_SCOPE", "HERMES_HOME", conv_id or "default"),
     }
+    if trusted_user_rules:
+        req_body["trusted_user_rules"] = trusted_user_rules
     req = urllib.request.Request(
         f"{hub_url}/v1/browser/evaluate",
         data=json.dumps(req_body).encode("utf-8"),
@@ -855,27 +874,64 @@ def main(argv: list[str] | None = None) -> int:
         user_messages: list[str] = []
         media_items: list[dict[str, Any]] = []
         preceding_assistant_proposal = ""
+        trusted_user_rules: list[str] = []
     else:
         user_messages, media_items, preceding_assistant_proposal = extract_trusted_context_bundle(transcript_path)
         if last_user_input and (not user_messages or user_messages[-1] != last_user_input):
             user_messages.append(last_user_input)
         if not user_messages and _env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT"):
             user_messages = [_env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT")]
+        trusted_user_rules = _load_trusted_user_rules(harness, transcript_path)
 
     # Route 1: Hub-hosted browser / computer-use tool -> Hub /v1/browser/evaluate
     # (Also route standalone cua-driver MCP calls to Hub on headless hosts without a Local Guard.)
     if _is_hub_browser_tool(tool_name) or (not guard_url and _is_cua_driver_mcp_tool(tool_name)):
         token = _resolve_hub_token()
         if token:
-            return _eval_hub_browser(hub_url, token, harness, tool_name, tool_args, user_messages, conv_id)
+            return _eval_hub_browser(
+                hub_url,
+                token,
+                harness,
+                tool_name,
+                tool_args,
+                user_messages,
+                conv_id,
+                trusted_user_rules=trusted_user_rules,
+            )
         if guard_url:
-            return _eval_local_guard(guard_url, harness, tool_name, tool_args, user_messages, conv_id, workspace_roots, permission_mode, media_items=media_items, artifact_dir=artifact_dir, preceding_assistant_proposal=preceding_assistant_proposal)
+            return _eval_local_guard(
+                guard_url,
+                harness,
+                tool_name,
+                tool_args,
+                user_messages,
+                conv_id,
+                workspace_roots,
+                permission_mode,
+                media_items=media_items,
+                artifact_dir=artifact_dir,
+                preceding_assistant_proposal=preceding_assistant_proposal,
+                trusted_user_rules=trusted_user_rules,
+            )
         return 0
 
     # Route 2: Non-Signet local tool (including chrome_devtools & guarded remote commands) -> Local Guard daemon (if configured)
     if server_filter and not _is_signet_hub_tool(tool_name, server_filter):
         if guard_url:
-            return _eval_local_guard(guard_url, harness, tool_name, tool_args, user_messages, conv_id, workspace_roots, permission_mode, media_items=media_items, artifact_dir=artifact_dir, preceding_assistant_proposal=preceding_assistant_proposal)
+            return _eval_local_guard(
+                guard_url,
+                harness,
+                tool_name,
+                tool_args,
+                user_messages,
+                conv_id,
+                workspace_roots,
+                permission_mode,
+                media_items=media_items,
+                artifact_dir=artifact_dir,
+                preceding_assistant_proposal=preceding_assistant_proposal,
+                trusted_user_rules=trusted_user_rules,
+            )
         return 0
 
     # Route 3: Signet Hub MCP tool -> Hub /v1/evaluate
@@ -905,6 +961,8 @@ def main(argv: list[str] | None = None) -> int:
             req_body["user_image_refs"] = refs
         if preceding_assistant_proposal:
             req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
+        if trusted_user_rules:
+            req_body["trusted_user_rules"] = trusted_user_rules
         if esc_mode:
             req_body["escalation_mode"] = esc_mode
         req = urllib.request.Request(
