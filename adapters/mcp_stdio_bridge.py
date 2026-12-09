@@ -12,6 +12,13 @@ from pathlib import Path
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stdout):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     hub_url = (os.environ.get("SIGNET_URL") or os.environ.get("AGENT_HUB_URL") or "http://127.0.0.1:8787").rstrip("/")
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     if src_dir not in sys.path:
