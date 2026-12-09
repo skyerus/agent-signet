@@ -156,6 +156,7 @@ class SignetStore:
         self._lock = threading.Lock()
         self._agent_auth_cache: dict[str, dict[str, Any]] = {}
         self._upstream_cache: dict[str, dict[str, Any]] | None = None
+        self._db_data_version: int | None = None
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -167,6 +168,8 @@ class SignetStore:
             self._conn.executescript(SCHEMA)
             self._migrate_purchase_mandates_locked()
             self._conn.commit()
+            ver_row = self._conn.execute("PRAGMA data_version").fetchone()
+            self._db_data_version = int(ver_row[0]) if ver_row else None
         try:
             db_path.chmod(0o600)
         except OSError:
@@ -308,7 +311,17 @@ class SignetStore:
             self._upstream_cache = None
         return self.get_upstream(uid)  # type: ignore
 
+    def _refresh_caches_if_db_changed_locked(self) -> None:
+        """Invalidate in-memory caches when another connection/process commits to SQLite."""
+        row = self._conn.execute("PRAGMA data_version").fetchone()
+        version = int(row[0]) if row else None
+        if version != self._db_data_version:
+            self._agent_auth_cache.clear()
+            self._upstream_cache = None
+            self._db_data_version = version
+
     def _load_upstreams_locked(self) -> dict[str, dict[str, Any]]:
+        self._refresh_caches_if_db_changed_locked()
         if self._upstream_cache is None:
             rows = self._conn.execute("SELECT * FROM upstreams ORDER BY id").fetchall()
             self._upstream_cache = {r["id"]: self._row_to_upstream(r) for r in rows}
@@ -471,6 +484,7 @@ class SignetStore:
             return None
         t_hash = hash_token(raw_token)
         with self._lock:
+            self._refresh_caches_if_db_changed_locked()
             cached = self._agent_auth_cache.get(t_hash)
             if cached is not None:
                 return dict(cached)
