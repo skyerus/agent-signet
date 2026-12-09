@@ -367,6 +367,8 @@ class UpstreamManager:
             tools = self._get_demo(uid).list_tools()
         elif transport == "http":
             tools = list((self._http_rpc(upstream, "tools/list", {})).get("tools") or [])
+        elif transport == "peer_rpc":
+            tools = list((self._peer_rpc(upstream, "tools/list", {})).get("tools") or [])
         elif transport == "stdio":
             tools = list((self._stdio_rpc(upstream, "tools/list", {})).get("tools") or [])
         else:
@@ -413,9 +415,107 @@ class UpstreamManager:
             return self._get_demo(upstream["id"]).call_tool(tool_name, tool_args)
         if transport == "http":
             return self._http_rpc(upstream, "tools/call", {"name": tool_name, "arguments": tool_args})
+        if transport == "peer_rpc":
+            raw = self._peer_rpc(upstream, "tools/call", {"name": tool_name, "arguments": tool_args})
+            if isinstance(raw, dict) and isinstance(raw.get("content"), list):
+                return raw
+            result = raw.get("result") if (isinstance(raw, dict) and "result" in raw) else raw
+            if isinstance(result, dict) and isinstance(result.get("content"), list):
+                return result
+            is_err = bool(isinstance(result, dict) and result.get("error"))
+            text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=True)
+            out: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+            if is_err:
+                out["isError"] = True
+            return out
         if transport == "stdio":
             return self._stdio_rpc(upstream, "tools/call", {"name": tool_name, "arguments": tool_args})
         raise ValueError(f"Unsupported upstream transport: {transport}")
+
+    def _peer_rpc(self, upstream: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Simple HTTP JSON RPC bridge (e.g. Riptide t3_bridge_server / riptide_bridge_server /rpc)."""
+        cfg = upstream["config"]
+        url = str(cfg.get("url") or "").strip()
+        if not url:
+            raise ValueError(f"Peer upstream '{upstream['id']}' missing url in config.")
+        timeout = float(cfg.get("timeout", 60))
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Agent-Signet/0.2",
+        }
+        headers.update(cfg.get("headers") or {})
+        vault_headers, _ = self._resolve_account_auth(upstream.get("account_id"), fallback_url=url)
+        headers.update(vault_headers)
+        body = {"method": method, "params": params}
+        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {}
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {"result": parsed}
+        if "error" in parsed and "result" not in parsed:
+            raise RuntimeError(f"Peer RPC error: {parsed['error']}")
+        if method == "tools/list":
+            if isinstance(parsed.get("tools"), list):
+                return {"tools": parsed["tools"]}
+            res = parsed.get("result")
+            if isinstance(res, dict) and isinstance(res.get("tools"), list):
+                return {"tools": res["tools"]}
+            return {"tools": []}
+        return parsed
+
+    def probe_peer(self, peer: dict[str, Any], *, timeout: float = 8.0) -> dict[str, Any]:
+        """Probe a registered peer's health endpoint and/or downstream tool list."""
+        t0 = time.monotonic()
+        health_url = str(peer.get("health_url") or "").strip()
+        health_data: Any = None
+        health_ok: bool | None = None
+        health_err = ""
+        if health_url:
+            headers = {"Accept": "application/json", "User-Agent": "Agent-Signet/0.2"}
+            vault_headers, _ = self._resolve_account_auth(peer.get("account_id"), fallback_url=health_url)
+            headers.update(vault_headers)
+            try:
+                req = urllib.request.Request(health_url, headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace").strip()
+                    health_ok = 200 <= resp.status < 300
+                    try:
+                        health_data = json.loads(raw) if raw else {}
+                    except Exception:
+                        health_data = raw[:200]
+            except Exception as exc:
+                health_ok = False
+                health_err = str(exc)
+
+        tools_count: int | None = None
+        tools_err = ""
+        transport = str(peer.get("transport") or "none")
+        if transport in ("http", "peer_rpc", "stdio"):
+            uid = f"peer/{peer['id']}"
+            up = self._store.get_upstream(uid)
+            if up is not None:
+                try:
+                    tools = self.list_tools(up, force=True)
+                    tools_count = len(tools)
+                except Exception as exc:
+                    tools_err = str(exc)
+
+        reachable = bool((health_ok is True) or (tools_count is not None and not tools_err))
+        if health_ok is False and tools_count is None:
+            reachable = False
+        return {
+            "ok": reachable,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "health_ok": health_ok,
+            "health": health_data,
+            "health_error": health_err,
+            "tools_count": tools_count,
+            "tools_error": tools_err,
+        }
 
     def _http_post_raw(self, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> tuple[dict[str, Any], str]:
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")

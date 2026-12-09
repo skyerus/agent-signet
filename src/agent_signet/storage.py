@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -12,6 +13,9 @@ from typing import Any
 
 from .crypto import SecretBox, generate_agent_token, hash_token
 from .policy import make_upstream_id, split_upstream_id
+
+PEER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+VALID_PEER_TRANSPORTS = frozenset({"none", "http", "peer_rpc", "stdio"})
 
 
 SCHEMA = """
@@ -115,9 +119,31 @@ CREATE TABLE IF NOT EXISTS purchase_mandates (
     consumed_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS peers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    traits_json TEXT NOT NULL DEFAULT '[]',
+    host_os TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT '',
+    transport TEXT NOT NULL DEFAULT 'none', -- "none" | "http" | "peer_rpc" | "stdio"
+    endpoint_url TEXT NOT NULL DEFAULT '',
+    health_url TEXT NOT NULL DEFAULT '',
+    account_id TEXT,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    owner_agent_id TEXT NOT NULL DEFAULT '',
+    ttl_seconds INTEGER NOT NULL DEFAULT 180,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_seen_at REAL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_escalations_status_created ON escalations(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_purchase_mandates_status_created ON purchase_mandates(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_peers_enabled_last_seen ON peers(enabled, last_seen_at DESC);
 """
 
 
@@ -298,6 +324,16 @@ class SignetStore:
     def list_upstreams(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(v) for v in self._load_upstreams_locked().values()]
+
+    def delete_upstream(self, upstream_id: str) -> bool:
+        if "/" not in upstream_id:
+            upstream_id = make_upstream_id(upstream_id, "default")
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM upstreams WHERE id = ?", (upstream_id,))
+            self._conn.execute("DELETE FROM tool_schema_cache WHERE upstream_id = ?", (upstream_id,))
+            self._conn.commit()
+            self._upstream_cache = None
+            return cur.rowcount > 0
 
     # --- Persistent Downstream Tool Schema Cache ---
 
@@ -763,3 +799,304 @@ class SignetStore:
             "resolved_at": row["resolved_at"],
             "consumed_at": row["consumed_at"],
         }
+
+    # --- Agent Network Peers ---
+
+    @staticmethod
+    def _normalize_traits(traits: list[str] | str | None) -> list[str]:
+        if traits is None:
+            return []
+        if isinstance(traits, str):
+            raw = [part.strip() for part in traits.split(",")]
+        else:
+            raw = [str(part).strip() for part in traits]
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            norm = item.lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+        return cleaned
+
+    @staticmethod
+    def _peer_upstream_description(name: str, traits: list[str], description: str) -> str:
+        parts: list[str] = []
+        if name:
+            parts.append(name)
+        if traits:
+            parts.append("[" + ", ".join(traits) + "]")
+        head = " ".join(parts).strip()
+        if head and description:
+            return f"{head} — {description}"
+        return head or description
+
+    @staticmethod
+    def _row_to_peer(row: sqlite3.Row, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        enabled = bool(row["enabled"])
+        ttl = int(row["ttl_seconds"] or 0)
+        last_seen = row["last_seen_at"]
+        age: int | None = None
+        if last_seen is not None:
+            age = max(0, int(ts - float(last_seen)))
+        if not enabled:
+            status = "disabled"
+        elif ttl <= 0:
+            status = "online"
+        elif last_seen is None:
+            status = "unknown"
+        elif (ts - float(last_seen)) <= ttl:
+            status = "online"
+        else:
+            status = "offline"
+
+        transport = str(row["transport"] or "none")
+        traits = json.loads(row["traits_json"] or "[]")
+        return {
+            "id": row["id"],
+            "scope": f"peer/{row['id']}",
+            "name": row["name"],
+            "description": row["description"],
+            "traits": traits,
+            "host_os": row["host_os"],
+            "harness": row["harness"],
+            "transport": transport,
+            "endpoint_url": row["endpoint_url"],
+            "health_url": row["health_url"],
+            "account_id": row["account_id"],
+            "config": json.loads(row["config_json"] or "{}"),
+            "metadata": json.loads(row["metadata_json"] or "{}"),
+            "owner_agent_id": row["owner_agent_id"],
+            "ttl_seconds": ttl,
+            "enabled": enabled,
+            "status": status,
+            "online": status == "online",
+            "callable": transport in ("http", "peer_rpc", "stdio") and enabled,
+            "last_seen_at": last_seen,
+            "last_seen_seconds_ago": age,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _sync_peer_upstream(self, peer: dict[str, Any]) -> None:
+        peer_id = str(peer["id"])
+        uid = make_upstream_id("peer", peer_id)
+        transport = str(peer.get("transport") or "none")
+        if transport in ("http", "peer_rpc", "stdio"):
+            cfg = dict(peer.get("config") or {})
+            if transport in ("http", "peer_rpc") and peer.get("endpoint_url"):
+                cfg["url"] = str(peer["endpoint_url"])
+            desc = self._peer_upstream_description(
+                str(peer.get("name") or peer_id),
+                list(peer.get("traits") or []),
+                str(peer.get("description") or ""),
+            )
+            self.upsert_upstream(
+                integration_id="peer",
+                instance_id=peer_id,
+                transport=transport,
+                config=cfg,
+                account_id=peer.get("account_id"),
+                description=desc,
+            )
+        else:
+            self.delete_upstream(uid)
+
+    def upsert_peer(
+        self,
+        *,
+        peer_id: str,
+        name: str = "",
+        description: str = "",
+        traits: list[str] | str | None = None,
+        host_os: str = "",
+        harness: str = "",
+        transport: str = "none",
+        endpoint_url: str = "",
+        health_url: str = "",
+        account_id: str | None = None,
+        config: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        owner_agent_id: str = "",
+        ttl_seconds: int = 180,
+        enabled: bool = True,
+        mark_seen: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        pid = str(peer_id or "").strip().lower()
+        if not PEER_ID_PATTERN.match(pid):
+            raise ValueError("Peer 'id' must match ^[a-z0-9][a-z0-9-]{0,62}$ (lowercase alphanumeric + hyphens).")
+        t_norm = str(transport or "none").strip().lower()
+        if t_norm not in VALID_PEER_TRANSPORTS:
+            raise ValueError(f"Unsupported peer transport '{t_norm}'. Expected one of: {', '.join(sorted(VALID_PEER_TRANSPORTS))}.")
+        ep = str(endpoint_url or "").strip()
+        hurl = str(health_url or "").strip()
+        if t_norm in ("http", "peer_rpc"):
+            if not ep:
+                raise ValueError(f"endpoint_url is required when transport='{t_norm}'.")
+            if not (ep.startswith("http://") or ep.startswith("https://")):
+                raise ValueError("endpoint_url must start with http:// or https://.")
+        if hurl and not (hurl.startswith("http://") or hurl.startswith("https://")):
+            raise ValueError("health_url must start with http:// or https://.")
+        cfg = dict(config or {})
+        if t_norm == "stdio" and not str(cfg.get("command") or "").strip():
+            raise ValueError("config.command is required when transport='stdio'.")
+
+        ts = time.time() if now is None else float(now)
+        norm_traits = self._normalize_traits(traits)
+        disp_name = str(name or pid).strip()
+        ttl = max(0, int(ttl_seconds))
+
+        with self._lock:
+            existing = self._conn.execute("SELECT last_seen_at, created_at FROM peers WHERE id = ?", (pid,)).fetchone()
+            last_seen = ts if mark_seen else (existing["last_seen_at"] if existing is not None else None)
+            created_at = float(existing["created_at"]) if existing is not None else ts
+            self._conn.execute(
+                """
+                INSERT INTO peers (
+                    id, name, description, traits_json, host_os, harness, transport,
+                    endpoint_url, health_url, account_id, config_json, metadata_json,
+                    owner_agent_id, ttl_seconds, enabled, last_seen_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    description=excluded.description,
+                    traits_json=excluded.traits_json,
+                    host_os=excluded.host_os,
+                    harness=excluded.harness,
+                    transport=excluded.transport,
+                    endpoint_url=excluded.endpoint_url,
+                    health_url=excluded.health_url,
+                    account_id=excluded.account_id,
+                    config_json=excluded.config_json,
+                    metadata_json=excluded.metadata_json,
+                    owner_agent_id=excluded.owner_agent_id,
+                    ttl_seconds=excluded.ttl_seconds,
+                    enabled=excluded.enabled,
+                    last_seen_at=excluded.last_seen_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    pid,
+                    disp_name,
+                    str(description or "").strip(),
+                    json.dumps(norm_traits, ensure_ascii=True),
+                    str(host_os or "").strip().lower(),
+                    str(harness or "").strip().lower(),
+                    t_norm,
+                    ep,
+                    hurl,
+                    account_id,
+                    json.dumps(cfg, ensure_ascii=True),
+                    json.dumps(dict(metadata or {}), ensure_ascii=True),
+                    str(owner_agent_id or "").strip(),
+                    ttl,
+                    int(bool(enabled)),
+                    last_seen,
+                    created_at,
+                    ts,
+                ),
+            )
+            self._conn.commit()
+        peer = self.get_peer(pid, now=ts)
+        assert peer is not None
+        self._sync_peer_upstream(peer)
+        return peer
+
+    def get_peer(self, peer_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        pid = str(peer_id or "").strip().lower()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM peers WHERE id = ?", (pid,)).fetchone()
+        return self._row_to_peer(row, now=now) if row else None
+
+    def list_peers(self, *, now: float | None = None, enabled_only: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            if enabled_only:
+                rows = self._conn.execute("SELECT * FROM peers WHERE enabled = 1 ORDER BY id").fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM peers ORDER BY id").fetchall()
+        ts = time.time() if now is None else now
+        return [self._row_to_peer(r, now=ts) for r in rows]
+
+    def heartbeat_peer(
+        self,
+        peer_id: str,
+        *,
+        traits: list[str] | str | None = None,
+        metadata: dict[str, Any] | None = None,
+        description: str | None = None,
+        endpoint_url: str | None = None,
+        health_url: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        pid = str(peer_id or "").strip().lower()
+        ts = time.time() if now is None else float(now)
+        need_upstream_sync = False
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM peers WHERE id = ?", (pid,)).fetchone()
+            if row is None:
+                return None
+            new_traits_json = row["traits_json"]
+            if traits is not None:
+                new_traits_json = json.dumps(self._normalize_traits(traits), ensure_ascii=True)
+                need_upstream_sync = True
+            new_meta_json = row["metadata_json"]
+            if isinstance(metadata, dict):
+                merged = json.loads(row["metadata_json"] or "{}")
+                merged.update(metadata)
+                new_meta_json = json.dumps(merged, ensure_ascii=True)
+            new_desc = row["description"]
+            if description is not None:
+                new_desc = str(description).strip()
+                need_upstream_sync = True
+            new_ep = row["endpoint_url"]
+            if endpoint_url is not None:
+                ep = str(endpoint_url).strip()
+                if ep and not (ep.startswith("http://") or ep.startswith("https://")):
+                    raise ValueError("endpoint_url must start with http:// or https://.")
+                new_ep = ep
+                need_upstream_sync = True
+            new_hurl = row["health_url"]
+            if health_url is not None:
+                hurl = str(health_url).strip()
+                if hurl and not (hurl.startswith("http://") or hurl.startswith("https://")):
+                    raise ValueError("health_url must start with http:// or https://.")
+                new_hurl = hurl
+            self._conn.execute(
+                """
+                UPDATE peers
+                SET traits_json = ?, metadata_json = ?, description = ?, endpoint_url = ?, health_url = ?,
+                    last_seen_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_traits_json, new_meta_json, new_desc, new_ep, new_hurl, ts, ts, pid),
+            )
+            self._conn.commit()
+        peer = self.get_peer(pid, now=ts)
+        if peer is not None and need_upstream_sync:
+            self._sync_peer_upstream(peer)
+        return peer
+
+    def set_peer_enabled(self, peer_id: str, enabled: bool) -> dict[str, Any] | None:
+        pid = str(peer_id or "").strip().lower()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE peers SET enabled = ?, updated_at = ? WHERE id = ?",
+                (int(bool(enabled)), time.time(), pid),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_peer(pid)
+
+    def delete_peer(self, peer_id: str) -> bool:
+        pid = str(peer_id or "").strip().lower()
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM peers WHERE id = ?", (pid,))
+            self._conn.commit()
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.delete_upstream(make_upstream_id("peer", pid))
+        return deleted

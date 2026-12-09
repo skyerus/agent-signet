@@ -97,7 +97,19 @@ Open **`http://127.0.0.1:8787/`** and authenticate with your mode-`0600` `admin.
 
 - **Account onboarding.** Connect OAuth2 PKCE or API-key accounts directly into the encrypted SQLite Vault (`/admin/api/oauth/start` and `/oauth/callback`). Built-in presets cover Gmail, GitHub, FreeAgent, Slack, Linear, and custom providers. Raw tokens never touch agent configs.
 - **Live judge switcher.** Change between `agy-cli`, `codex-cli`, `claude-cli`, `ollama`, and API providers with no restart, and run live alignment and browser-judge probes.
-- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, rotate or revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
+- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, rotate or revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Peer Network*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
+- **Agent network peers (`mcp:peer/<id>`).** Register remote workstations, VMs, or specialist agents with capability traits (`macos`, `xcode`, `ios-sim`, `gpu`), live heartbeat status, and one-click per-agent access toggles. Authorized agents discover online peers by trait through `signet_search` or `signet.peers()` and invoke `peer_rpc` / HTTP MCP bridges through Signet's existing RBAC and Alignment Judge.
+
+```bash
+agent-signet peers register \
+  --id macbook --name "MacBook Pro" \
+  --traits macos,xcode,ios-sim --host-os macos --harness t3-code \
+  --transport peer_rpc --endpoint http://127.0.0.1:8791/rpc \
+  --health-url http://127.0.0.1:8791/health --auth-token-file ~/.t3-bridge.token \
+  --owner-agent laptop-agent --mark-seen
+
+agent-signet peers access --id macbook --agent vps-agent --allow
+```
 
 ---
 

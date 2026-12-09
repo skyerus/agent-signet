@@ -1,0 +1,15 @@
+{
+  "id": "peer",
+  "display_name": "Agent Network Peer",
+  "protocol": "mcp",
+  "category": "network",
+  "description": "Remote agent, VM, or workstation peer registered on the Agent Signet network.",
+  "auth": {
+    "type": "bearer",
+    "provider": "peer"
+  },
+  "default_transport": {
+    "type": "http"
+  },
+  "plain_english_guidance": "Allow inspecting peer status, projects, threads, sessions, and capabilities freely; allow starting tasks, sending messages, or triggering actions on a peer when aligned with the user's request."
+}
