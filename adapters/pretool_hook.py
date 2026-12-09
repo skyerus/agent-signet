@@ -85,6 +85,18 @@ READONLY_CUA_ACTIONS = frozenset(
         "debug_window_info",
         "move_cursor",
         "scroll",
+        "bring_to_front",
+        "focus_window",
+        "focus",
+        "browser_list_tabs",
+        "browser_tabs",
+        "browser_screenshot",
+        "browser_snapshot",
+        "browser_state",
+        "browser_get_state",
+        "browser_wait",
+        "browser_scroll",
+        "browser_hover",
     }
 )
 

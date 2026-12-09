@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .alignment import AlignmentJudge
 
@@ -115,8 +116,121 @@ READONLY_BROWSER_ACTIONS = frozenset(
         "list_sessions",
         "debug_window_info",
         "move_cursor",
+        # Non-mutating window focus & cua_browser read-only observation actions
+        "bring_to_front",
+        "focus_window",
+        "focus",
+        "browser_list_tabs",
+        "browser_tabs",
+        "browser_screenshot",
+        "browser_snapshot",
+        "browser_state",
+        "browser_get_state",
+        "browser_wait",
+        "browser_scroll",
+        "browser_hover",
     }
 )
+
+# Strictly non-submitting, non-destructive navigation & focus keys/shortcuts.
+# Explicitly EXCLUDES Return/Enter/Space (form submit), Ctrl/Cmd+C/V/X (clipboard),
+# Backspace/Delete (data loss), and Ctrl/Cmd+W/Q or Alt+F4 (closing tabs/apps).
+SAFE_NAV_KEYS = frozenset(
+    {
+        "up",
+        "down",
+        "left",
+        "right",
+        "pageup",
+        "pagedown",
+        "page_up",
+        "page_down",
+        "home",
+        "end",
+        "escape",
+        "tab",
+        "f5",
+        "shift+tab",
+        "ctrl+l",
+        "cmd+l",
+        "ctrl+t",
+        "cmd+t",
+        "ctrl+f",
+        "cmd+f",
+        "ctrl+a",
+        "cmd+a",
+        "ctrl+r",
+        "cmd+r",
+    }
+)
+
+_KEY_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "ctrl": "ctrl",
+    "command": "cmd",
+    "cmd": "cmd",
+    "meta": "cmd",
+    "super": "cmd",
+    "win": "cmd",
+    "esc": "escape",
+    "arrowup": "up",
+    "arrowdown": "down",
+    "arrowleft": "left",
+    "arrowright": "right",
+    "prior": "pageup",
+    "next": "pagedown",
+}
+
+
+def _normalize_key_combo(raw_args: dict[str, Any]) -> str:
+    raw = raw_args.get("keys")
+    if raw is None:
+        raw = raw_args.get("key")
+    if isinstance(raw, list):
+        parts = [str(p).strip().lower() for p in raw if str(p).strip()]
+    elif isinstance(raw, str):
+        s = raw.strip().lower()
+        if not s:
+            return ""
+        parts = [p.strip() for p in re.split(r"\+", s) if p.strip()]
+    else:
+        return ""
+    if not parts or len(parts) > 2:
+        return ""
+    norm = [_KEY_ALIASES.get(p, p) for p in parts]
+    if len(norm) == 2:
+        mods = {"ctrl", "cmd", "shift", "alt", "option"}
+        if norm[0] not in mods or norm[1] in mods:
+            return ""
+        return f"{norm[0]}+{norm[1]}"
+    return norm[0]
+
+
+def _is_safe_navigation_key(env: BrowserActionEnvelope) -> bool:
+    if env.action not in ("key", "press_key", "hotkey", "browser_press_key"):
+        return False
+    combo = _normalize_key_combo(env.raw_args)
+    return bool(combo) and combo in SAFE_NAV_KEYS
+
+
+def _compute_browser_session_key(scope_key: str, env: BrowserActionEnvelope, current_url: str) -> str:
+    """
+    Build a surface-isolated browser judge session key scoped strictly to:
+      - `(scope_key, target_or_current_origin)` for HTTP(S) pages (cross-origin pages never share sessions)
+      - `(scope_key, driver, page_id)` for native desktop surfaces without a URL
+    Always prefixed with `browser:` so it can never collide with MCP/guard session namespaces.
+    """
+    scope = (scope_key or "default").strip()
+    for candidate in (env.url, current_url):
+        if not candidate:
+            continue
+        try:
+            parsed = urlparse(candidate.strip())
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                return f"browser:{scope}:origin:{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        except Exception:
+            pass
+    return f"browser:{scope}:surface:{env.driver}:{env.page_id}"
 
 HARD_RAIL_CUA_ACTIONS: dict[str, str] = {
     "run_script": "Scripted computer-use automation (run_script) bypasses per-action grounding; use individual actions or confirm explicitly.",
@@ -187,6 +301,9 @@ class BrowserObservation:
     screenshot_b64: str = ""
     screenshot_mime: str = ""
     screenshot_sha256: str = ""
+    compressed_b64: str = ""
+    compressed_mime: str = ""
+    compressed_for_sha256: str = ""
     width: int = 0
     height: int = 0
     updated_at: float = field(default_factory=time.time)
@@ -607,6 +724,38 @@ def parse_pages_list(text: str) -> dict[str, dict[str, Any]]:
     return pages
 
 
+def compress_screenshot_for_judge(
+    screenshot_b64: str,
+    mime_type: str,
+    *,
+    max_width: int = 1024,
+    quality: int = 78,
+) -> tuple[str, str]:
+    """
+    Downscale and JPEG-compress raw screenshots for non-coordinate context checks so large
+    Retina PNGs don't waste vision tokens or upload latency. Degrades gracefully without PIL.
+    """
+    if not screenshot_b64 or not HAS_PIL:
+        return (mime_type or "image/png"), screenshot_b64
+    try:
+        raw_bytes = base64.b64decode(screenshot_b64)
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        orig_w, orig_h = img.size
+        if orig_w <= 0 or orig_h <= 0:
+            return (mime_type or "image/png"), screenshot_b64
+        if orig_w > max_width:
+            scale = float(max_width) / float(orig_w)
+            img = img.resize((max_width, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        out_bytes = buf.getvalue()
+        if len(out_bytes) >= len(raw_bytes) and (mime_type or "").lower() in ("image/jpeg", "image/jpg"):
+            return (mime_type or "image/jpeg"), screenshot_b64
+        return "image/jpeg", base64.b64encode(out_bytes).decode("ascii")
+    except Exception:
+        return (mime_type or "image/png"), screenshot_b64
+
+
 def annotate_coordinate_target(
     screenshot_b64: str,
     mime_type: str,
@@ -624,41 +773,44 @@ def annotate_coordinate_target(
 
     try:
         raw_bytes = base64.b64decode(screenshot_b64)
-        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        orig_w, orig_h = img.size
+        orig_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        orig_w, orig_h = orig_img.size
         if orig_w <= 0 or orig_h <= 0:
             return {"mime_type": mime_type or "image/png", "data": screenshot_b64, "annotated": False}
 
-        # Downscale very large screenshots to <=1280px wide for fast inference while scaling coordinates
-        scale = 1.0
-        if orig_w > 1280:
-            scale = 1280.0 / float(orig_w)
-            img = img.resize((1280, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
-
-        w, h = img.size
-        cx = max(0, min(w - 1, int(round(coordinate[0] * scale))))
-        cy = max(0, min(h - 1, int(round(coordinate[1] * scale))))
-
-        # Crop 2.5x magnified zoom box BEFORE drawing lines on the base image
-        crop_half = 48
-        x0 = max(0, min(w - crop_half * 2, cx - crop_half))
-        y0 = max(0, min(h - crop_half * 2, cy - crop_half))
-        x1 = min(w, x0 + crop_half * 2)
-        y1 = min(h, y0 + crop_half * 2)
-        zoom_crop = img.crop((x0, y0, x1, y1))
-        zoom_w, zoom_h = min(240, max(96, int((x1 - x0) * 2.5))), min(240, max(96, int((y1 - y0) * 2.5)))
+        # Crop 2.5x magnified zoom box from the crisp full-resolution image BEFORE downscaling overview
+        orig_cx = max(0, min(orig_w - 1, int(round(coordinate[0]))))
+        orig_cy = max(0, min(orig_h - 1, int(round(coordinate[1]))))
+        crop_half = max(48, int(round(48 * max(1.0, orig_w / 1280.0))))
+        x0 = max(0, min(orig_w - crop_half * 2, orig_cx - crop_half))
+        y0 = max(0, min(orig_h - crop_half * 2, orig_cy - crop_half))
+        x1 = min(orig_w, x0 + crop_half * 2)
+        y1 = min(orig_h, y0 + crop_half * 2)
+        zoom_crop = orig_img.crop((x0, y0, x1, y1))
+        zoom_w, zoom_h = min(220, max(96, int((x1 - x0) * 2.2))), min(220, max(96, int((y1 - y0) * 2.2)))
         zoom_img = zoom_crop.resize((zoom_w, zoom_h), Image.Resampling.LANCZOS)
 
         # Mark exact point inside zoom crop
         zdraw = ImageDraw.Draw(zoom_img)
         if x1 > x0 and y1 > y0:
-            zx = int(round((cx - x0) * zoom_w / (x1 - x0)))
-            zy = int(round((cy - y0) * zoom_h / (y1 - y0)))
+            zx = int(round((orig_cx - x0) * zoom_w / (x1 - x0)))
+            zy = int(round((orig_cy - y0) * zoom_h / (y1 - y0)))
             zdraw.ellipse((zx - 12, zy - 12, zx + 12, zy + 12), outline=(255, 255, 255), width=4)
             zdraw.ellipse((zx - 12, zy - 12, zx + 12, zy + 12), outline=(230, 20, 20), width=2)
             zdraw.line((zx - 20, zy, zx + 20, zy), fill=(230, 20, 20), width=2)
             zdraw.line((zx, zy - 20, zx, zy + 20), fill=(230, 20, 20), width=2)
         zdraw.rectangle((0, 0, zoom_w - 1, zoom_h - 1), outline=(230, 20, 20), width=4)
+
+        # Downscale overview to <=1024px wide for fast inference while preserving crisp zoom inset
+        scale = 1.0
+        img = orig_img
+        if orig_w > 1024:
+            scale = 1024.0 / float(orig_w)
+            img = orig_img.resize((1024, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+
+        w, h = img.size
+        cx = max(0, min(w - 1, int(round(coordinate[0] * scale))))
+        cy = max(0, min(h - 1, int(round(coordinate[1] * scale))))
 
         draw = ImageDraw.Draw(img)
         # Draw high-contrast white halo + crimson crosshair at exact target coordinate
@@ -686,7 +838,7 @@ def annotate_coordinate_target(
             img.paste(zoom_img, (paste_x, paste_y))
 
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=82, optimize=True)
+        img.save(buf, format="JPEG", quality=80, optimize=True)
         out_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return {
             "mime_type": "image/jpeg",
@@ -938,13 +1090,27 @@ class BrowserJudgeEngine:
         t0 = time.monotonic()
         env = normalize_browser_action(tool_name, tool_args)
 
-        # Stage A1: Pure observation / human handoff -> zero-LLM fast-pass
-        if env.action in READONLY_BROWSER_ACTIONS:
+        # Stage A1: Pure observation / human handoff / non-mutating setup -> zero-LLM fast-pass
+        if env.action in READONLY_BROWSER_ACTIONS or (
+            env.action == "browser_prepare" and not env.url and not env.file_paths
+        ):
             obs = self.observations.get(scope_key, env.page_id)
             return {
                 "decision": "auto_approve",
                 "stage": "browser_fast_path_readonly",
                 "reason": f"Read-only / observation browser action ({env.action}) auto-approved.",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "capture_sha256": obs.screenshot_sha256 if obs is not None else "",
+                "envelope": {"driver": env.driver, "action": env.action, "page_id": env.page_id},
+            }
+
+        # Stage A1b: Strictly non-submitting, non-destructive navigation/focus keys -> zero-LLM fast-pass
+        if _is_safe_navigation_key(env):
+            obs = self.observations.get(scope_key, env.page_id)
+            return {
+                "decision": "auto_approve",
+                "stage": "browser_fast_path_safe_nav",
+                "reason": f"Non-submitting navigation/focus key ({_normalize_key_combo(env.raw_args)}) auto-approved.",
                 "latency_ms": int((time.monotonic() - t0) * 1000),
                 "capture_sha256": obs.screenshot_sha256 if obs is not None else "",
                 "envelope": {"driver": env.driver, "action": env.action, "page_id": env.page_id},
@@ -1028,6 +1194,8 @@ class BrowserJudgeEngine:
             obs and obs.screenshot_b64 and (now - obs.captured_at) <= self.screenshot_max_age_seconds
         )
 
+        image_dedup_key = ""
+        always_attach_images = False
         if env.coordinate is not None:
             if not has_fresh_screenshot:
                 return {
@@ -1038,6 +1206,8 @@ class BrowserJudgeEngine:
                 }
             assert obs is not None
             capture_sha256 = obs.screenshot_sha256
+            image_dedup_key = capture_sha256
+            always_attach_images = True
             annotated = annotate_coordinate_target(
                 obs.screenshot_b64, obs.screenshot_mime, env.coordinate, to_coordinate=env.to_coordinate
             )
@@ -1051,7 +1221,13 @@ class BrowserJudgeEngine:
                 }
         elif has_fresh_screenshot and obs is not None:
             capture_sha256 = obs.screenshot_sha256
-            images.append({"mime_type": obs.screenshot_mime or "image/png", "data": obs.screenshot_b64})
+            image_dedup_key = capture_sha256
+            if obs.compressed_for_sha256 != capture_sha256 or not obs.compressed_b64:
+                c_mime, c_b64 = compress_screenshot_for_judge(obs.screenshot_b64, obs.screenshot_mime or "image/png")
+                obs.compressed_mime = c_mime
+                obs.compressed_b64 = c_b64
+                obs.compressed_for_sha256 = capture_sha256
+            images.append({"mime_type": obs.compressed_mime or "image/jpeg", "data": obs.compressed_b64})
             grounding["visual_context"] = {
                 "screenshot_age_seconds": max(0, int(now - obs.captured_at)),
                 "screenshot_sha256": capture_sha256,
@@ -1074,6 +1250,7 @@ class BrowserJudgeEngine:
                 verdict_dict["capture_sha256"] = capture_sha256
             return verdict_dict
 
+        browser_session_key = _compute_browser_session_key(scope_key, env, current_url)
         verdict = self.judge.evaluate(
             user_messages=user_messages,
             plain_english_policy=policy,
@@ -1081,6 +1258,9 @@ class BrowserJudgeEngine:
             tool_args=tool_args,
             images=images or None,
             grounding=grounding,
+            browser_session_key=browser_session_key,
+            image_dedup_key=image_dedup_key,
+            always_attach_images=always_attach_images,
         )
         mapped = {"allow": "auto_approve", "deny": "deny", "escalate": "ask"}.get(verdict.decision, "ask")
         out: dict[str, Any] = {
