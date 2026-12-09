@@ -205,15 +205,15 @@ class TestAlignmentJudgeTrustedRules(unittest.TestCase):
         )
         self.assertNotIn("trusted_user_rules", raw_without)
 
-        raw_with = json.loads(
-            _build_user_payload(
-                ["Yeah, merge to main"],
-                "policy",
-                "mcp:google-workspace/sable-house:drive_create_folder",
-                {"name": "2026-12-09-launch"},
-                trusted_user_rules=["[source: ~/.gemini/config/AGENTS.md]\nUpload ship-time visuals via drive_create_folder."],
-            )
+        payload_str = _build_user_payload(
+            ["Yeah, merge to main"],
+            "policy",
+            "mcp:google-workspace/sable-house:drive_create_folder",
+            {"name": "2026-12-09-launch"},
+            trusted_user_rules=["[source: ~/.gemini/config/AGENTS.md]\nUpload ship-time visuals via drive_create_folder."],
         )
+        self.assertTrue(payload_str.startswith('{"trusted_user_rules":'))
+        raw_with = json.loads(payload_str)
         self.assertEqual(len(raw_with["trusted_user_rules"]), 1)
         self.assertIn("drive_create_folder", raw_with["trusted_user_rules"][0])
 

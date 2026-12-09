@@ -311,16 +311,16 @@ def _build_user_payload(
 ) -> str:
     clean_msgs = select_human_history(user_messages)
     clean_rules = normalize_trusted_rules(trusted_user_rules)
-    body: dict[str, Any] = {
-        "plain_english_policy": plain_english_policy,
-        "verified_user_messages": clean_msgs,
-        "proposed_tool_call": {
-            "tool_uri": tool_uri,
-            "arguments": tool_args,
-        },
-    }
+    body: dict[str, Any] = {}
+    # Place stable standing rules first so stateless API judges hit automatic prompt-prefix caching.
     if clean_rules:
         body["trusted_user_rules"] = clean_rules
+    body["plain_english_policy"] = plain_english_policy
+    body["verified_user_messages"] = clean_msgs
+    body["proposed_tool_call"] = {
+        "tool_uri": tool_uri,
+        "arguments": tool_args,
+    }
     if grounding:
         body["untrusted_environment_observation"] = grounding
     return json.dumps(body, separators=(",", ":"), ensure_ascii=True)
