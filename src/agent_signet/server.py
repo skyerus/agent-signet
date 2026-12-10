@@ -25,6 +25,14 @@ from .crypto import SecretBox, load_or_create_master_key
 from .escalations import EscalationManager
 from .guard import PriorDenialMemory
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
+from .oauth_onboarding import (
+    OAUTH_PROVIDER_PRESETS,
+    complete_oauth_flow,
+    list_oauth_providers_status,
+    normalize_id,
+    resolve_oauth_client_credentials,
+    save_oauth_client_credentials,
+)
 from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
@@ -462,6 +470,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         },
                     )
                     return
+                if path == "/admin/api/oauth/providers":
+                    self._send_json(200, list_oauth_providers_status(ctx))
+                    return
                 if path == "/admin/api/judge":
                     self._send_json(
                         200,
@@ -676,63 +687,24 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if not state or not code:
                 render_result("Invalid OAuth Callback", "Missing state or authorization code.", False)
                 return
-            flow = ctx.oauth_flows.pop(state)
-            if not flow:
-                render_result("Expired or Unknown OAuth State", "Please restart the connection from the Agent Signet dashboard.", False)
-                return
             try:
-                tok = _exchange_oauth_code(flow, code)
-                access_token = str(tok.get("access_token") or "").strip()
-                if not access_token:
-                    raise ValueError(f"Token response missing access_token: {list(tok.keys())}")
-                expires_in = float(tok.get("expires_in") or 3600)
-                secrets_dict: dict[str, Any] = {
-                    "access_token": access_token,
-                    "refresh_token": str(tok.get("refresh_token") or ""),
-                    "expires_at": time.time() + max(60.0, expires_in - 60.0),
-                    "client_id": str(flow.get("client_id") or ""),
-                    "client_secret": str(flow.get("client_secret") or ""),
-                    "token_url": str(flow.get("token_url") or ""),
-                    "token_auth_style": str(flow.get("token_auth_style") or "post"),
-                    "scope": str(tok.get("scope") or flow.get("scopes") or ""),
-                }
-                acct_id = str(flow["account_id"])
-                ctx.store.upsert_account(
-                    account_id=acct_id,
-                    provider=str(flow["integration_id"]),
-                    label=str(flow.get("label") or acct_id),
-                    auth_type="oauth2",
-                    secrets_dict=secrets_dict,
-                    metadata={"onboarded_via": "web_ui_oauth"},
+                result = complete_oauth_flow(
+                    ctx,
+                    state=state,
+                    code=code,
+                    exchange_fn=_exchange_oauth_code,
+                    onboarded_via="web_ui_oauth",
                 )
-                if flow.get("register_upstream", True):
-                    integ = str(flow["integration_id"])
-                    inst = str(flow.get("instance_id") or "default")
-                    manifest = ctx.registry.get(integ)
-                    default_t = (manifest or {}).get("default_transport") or {}
-                    transport = str(flow.get("transport") or default_t.get("type") or "http")
-                    ucfg = dict(flow.get("upstream_config") or {})
-                    if not ucfg:
-                        if transport == "stdio" and default_t.get("command"):
-                            ucfg = {
-                                "command": default_t["command"],
-                                "args": list(default_t.get("args") or []),
-                            }
-                        elif default_t.get("url"):
-                            ucfg = {"url": default_t["url"]}
-                    ctx.store.upsert_upstream(
-                        integration_id=integ,
-                        instance_id=inst,
-                        transport=transport,
-                        config=ucfg,
-                        account_id=acct_id,
-                        description=str(flow.get("label") or (manifest or {}).get("description") or ""),
-                    )
+                acct_id = str(result["account_id"])
                 render_result(
                     "Account Connected & Encrypted",
                     f"Stored OAuth2 credentials for '{acct_id}' inside Agent Signet's encrypted Vault. You may close this tab.",
                     True,
                 )
+            except LookupError:
+                render_result("Expired or Unknown OAuth State", "Please restart the connection from the Agent Signet dashboard.", False)
+            except ValueError as exc:
+                render_result("Invalid OAuth Callback", str(exc), False)
             except Exception as exc:
                 render_result("OAuth Token Exchange Failed", f"{type(exc).__name__}: {exc}", False)
 
@@ -1555,36 +1527,78 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(200, {"latency_ms": int((time.monotonic() - t0) * 1000), "result": res})
                 return
 
+            if path == "/admin/api/oauth/clients":
+                try:
+                    saved_client = save_oauth_client_credentials(
+                        ctx,
+                        integration_id=str(body.get("integration_id") or ""),
+                        client_id=str(body.get("client_id") or ""),
+                        client_secret=str(body.get("client_secret") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "client": saved_client})
+                return
+
             if path == "/admin/api/oauth/start":
-                integ = str(body.get("integration_id") or "").strip()
-                inst = str(body.get("instance_id") or "default").strip()
+                integ = normalize_id(str(body.get("integration_id") or ""), "")
+                inst = normalize_id(str(body.get("instance_id") or "personal"), "personal")
                 acct_id = str(body.get("account_id") or f"{integ}-{inst}").strip()
-                auth_url = str(body.get("authorize_url") or "").strip()
-                tok_url = str(body.get("token_url") or "").strip()
+                preset = OAUTH_PROVIDER_PRESETS.get(integ) or {}
+                auth_url = str(body.get("authorize_url") or preset.get("authorize_url") or "").strip()
+                tok_url = str(body.get("token_url") or preset.get("token_url") or "").strip()
                 client_id = str(body.get("client_id") or "").strip()
+                client_secret = str(body.get("client_secret") or "").strip()
+                if not client_id and integ:
+                    res_cid, res_csec, _ = resolve_oauth_client_credentials(ctx, integ)
+                    client_id = res_cid
+                    if not client_secret:
+                        client_secret = res_csec
                 if not all([integ, auth_url, tok_url, client_id]):
-                    self._send_json(400, {"error": "integration_id, authorize_url, token_url, and client_id are required."})
+                    missing = [
+                        k
+                        for k, v in (
+                            ("integration_id", integ),
+                            ("authorize_url", auth_url),
+                            ("token_url", tok_url),
+                            ("client_id", client_id),
+                        )
+                        if not v
+                    ]
+                    self._send_json(
+                        400,
+                        {
+                            "error": (
+                                f"Missing OAuth configuration for '{integ or 'provider'}': {', '.join(missing)}. "
+                                "Save an OAuth client ID in Agent Signet or pass client_id explicitly."
+                            )
+                        },
+                    )
                     return
                 host_hdr = self.headers.get("Host") or "127.0.0.1:8787"
                 redirect_uri = str(body.get("redirect_uri") or f"http://{host_hdr}/oauth/callback").strip()
-                scopes = str(body.get("scopes") or "").strip()
-                use_pkce = bool(body.get("use_pkce", True))
+                scopes = str(body.get("scopes") if body.get("scopes") is not None else preset.get("default_scopes") or "").strip()
+                token_auth_style = str(body.get("token_auth_style") or preset.get("token_auth_style") or "post").strip()
+                use_pkce = bool(body.get("use_pkce", preset.get("use_pkce", True)))
+                grant_agent_id = str(body.get("grant_agent_id") or "").strip()
                 state, _, challenge = ctx.oauth_flows.create(
                     {
                         "account_id": acct_id,
                         "integration_id": integ,
                         "instance_id": inst,
-                        "label": str(body.get("label") or f"{integ}/{inst}"),
+                        "label": str(body.get("label") or f"{preset.get('name') or integ} ({inst})"),
                         "token_url": tok_url,
                         "client_id": client_id,
-                        "client_secret": str(body.get("client_secret") or ""),
+                        "client_secret": client_secret,
                         "scopes": scopes,
                         "redirect_uri": redirect_uri,
-                        "token_auth_style": str(body.get("token_auth_style") or "post"),
+                        "token_auth_style": token_auth_style,
                         "use_pkce": use_pkce,
                         "register_upstream": bool(body.get("register_upstream", True)),
                         "transport": str(body.get("transport") or ""),
                         "upstream_config": body.get("upstream_config") if isinstance(body.get("upstream_config"), dict) else {},
+                        "grant_agent_id": grant_agent_id,
                     }
                 )
                 q: dict[str, str] = {
@@ -1604,7 +1618,45 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         q[str(k)] = str(v)
                 sep = "&" if "?" in auth_url else "?"
                 full_url = auth_url + sep + urllib.parse.urlencode(q)
-                self._send_json(200, {"authorize_url": full_url, "state": state, "redirect_uri": redirect_uri, "account_id": acct_id})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "authorize_url": full_url,
+                        "state": state,
+                        "redirect_uri": redirect_uri,
+                        "account_id": acct_id,
+                        "integration_id": integ,
+                        "instance_id": inst,
+                        "provider_name": str(preset.get("name") or integ),
+                        "scopes": scopes,
+                    },
+                )
+                return
+
+            if path == "/admin/api/oauth/complete":
+                state = str(body.get("state") or "").strip()
+                code = str(body.get("code") or "").strip()
+                grant_agent_id = str(body.get("grant_agent_id") or "").strip()
+                try:
+                    result = complete_oauth_flow(
+                        ctx,
+                        state=state,
+                        code=code,
+                        exchange_fn=_exchange_oauth_code,
+                        grant_agent_id=grant_agent_id,
+                        onboarded_via="mobile_oauth",
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except LookupError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(502, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+                self._send_json(200, result)
                 return
 
             if path == "/admin/api/integrations":
