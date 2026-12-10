@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
+import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-
-import pytest
 
 from agent_signet.server import SignetContext, create_server
 
@@ -33,143 +33,157 @@ def _admin_req(base_url: str, token: str, path: str, payload: dict | None = None
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def test_mobile_oauth_onboarding_flow_encrypts_vault_and_grants_agent(tmp_path: Path) -> None:
-    captured_token_forms: list[dict[str, list[str]]] = []
+class TestOAuthOnboarding(unittest.TestCase):
+    def test_mobile_oauth_onboarding_flow_encrypts_vault_and_grants_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self._run_mobile_oauth_onboarding_flow(Path(tmp_dir))
 
-    class FakeOAuthProviderHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(length).decode("utf-8")
-            captured_token_forms.append(urllib.parse.parse_qs(raw))
-            body = json.dumps(
+    def _run_mobile_oauth_onboarding_flow(self, tmp_path: Path) -> None:
+        captured_token_forms: list[dict[str, list[str]]] = []
+
+        class FakeOAuthProviderHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8")
+                captured_token_forms.append(urllib.parse.parse_qs(raw))
+                body = json.dumps(
+                    {
+                        "access_token": "gho_super_secret_token_never_returned",
+                        "refresh_token": "ghr_super_secret_refresh",
+                        "expires_in": 3600,
+                        "scope": "repo read:user",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        fake_provider = HTTPServer(("127.0.0.1", 0), FakeOAuthProviderHandler)
+        provider_port = fake_provider.server_address[1]
+        provider_thread = threading.Thread(target=fake_provider.serve_forever, daemon=True)
+        provider_thread.start()
+
+        ctx = SignetContext(data_dir=tmp_path)
+        ctx.store.create_agent(agent_id="hermes", name="Hermes", grants=[])
+        server = create_server("127.0.0.1", 0, ctx)
+        hub_port = server.server_address[1]
+        hub_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        hub_thread.start()
+        base_url = f"http://127.0.0.1:{hub_port}"
+
+        try:
+            # 1. Provider catalog starts unconfigured for github
+            st, body = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
+            self.assertEqual(st, 200)
+            self.assertTrue(body["ok"])
+            gh = next(p for p in body["providers"] if p["id"] == "github")
+            self.assertFalse(gh["configured"])
+            self.assertEqual(gh["connected_instances"], [])
+
+            # 2. Save reusable OAuth client credentials (encrypted at rest)
+            st, body = _admin_req(
+                base_url,
+                ctx.admin_token,
+                "/admin/api/oauth/clients",
                 {
-                    "access_token": "gho_super_secret_token_never_returned",
-                    "refresh_token": "ghr_super_secret_refresh",
-                    "expires_in": 3600,
-                    "scope": "repo read:user",
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                    "integration_id": "github",
+                    "client_id": "Ov23liTestClientId",
+                    "client_secret": "super_secret_client_secret",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["client"]["has_client_secret"])
 
-        def log_message(self, format: str, *args: object) -> None:
-            return
+            st, body = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
+            gh = next(p for p in body["providers"] if p["id"] == "github")
+            self.assertTrue(gh["configured"])
+            self.assertEqual(gh["credential_source"], "saved_client")
 
-    fake_provider = HTTPServer(("127.0.0.1", 0), FakeOAuthProviderHandler)
-    provider_port = fake_provider.server_address[1]
-    provider_thread = threading.Thread(target=fake_provider.serve_forever, daemon=True)
-    provider_thread.start()
+            # 3. Start mobile OAuth PKCE flow using custom URL scheme redirect_uri
+            st, start_res = _admin_req(
+                base_url,
+                ctx.admin_token,
+                "/admin/api/oauth/start",
+                {
+                    "integration_id": "github",
+                    "instance_id": "personal",
+                    "redirect_uri": "riptide://signet/oauth/callback",
+                    "token_url": f"http://127.0.0.1:{provider_port}/login/oauth/access_token",
+                    "grant_agent_id": "hermes",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(start_res["ok"])
+            self.assertEqual(start_res["integration_id"], "github")
+            self.assertEqual(start_res["instance_id"], "personal")
+            self.assertEqual(start_res["redirect_uri"], "riptide://signet/oauth/callback")
+            self.assertIn("code_challenge=", start_res["authorize_url"])
+            self.assertIn("client_id=Ov23liTestClientId", start_res["authorize_url"])
+            self.assertNotIn("super_secret", json.dumps(start_res))
 
-    ctx = SignetContext(data_dir=tmp_path)
-    ctx.store.create_agent(agent_id="hermes", name="Hermes", grants=[])
-    server = create_server("127.0.0.1", 0, ctx)
-    hub_port = server.server_address[1]
-    hub_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    hub_thread.start()
-    base_url = f"http://127.0.0.1:{hub_port}"
+            # 4. Complete flow server-side with authorization code
+            st, comp_res = _admin_req(
+                base_url,
+                ctx.admin_token,
+                "/admin/api/oauth/complete",
+                {
+                    "state": start_res["state"],
+                    "code": "auth_code_12345",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(comp_res["ok"])
+            self.assertEqual(comp_res["upstream_id"], "github/personal")
+            self.assertEqual(comp_res["granted_agents"], ["hermes"])
+            # Raw tokens MUST NEVER be returned to mobile client
+            self.assertNotIn("gho_super_secret", json.dumps(comp_res))
+            self.assertNotIn("ghr_super_secret", json.dumps(comp_res))
 
-    try:
-        # 1. Provider catalog starts unconfigured for github
-        st, body = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
-        assert st == 200 and body["ok"] is True
-        gh = next(p for p in body["providers"] if p["id"] == "github")
-        assert gh["configured"] is False
-        assert gh["connected_instances"] == []
+            # Verify provider received PKCE code_verifier & client_secret server-side
+            self.assertEqual(len(captured_token_forms), 1)
+            form = captured_token_forms[0]
+            self.assertEqual(form["code"], ["auth_code_12345"])
+            self.assertEqual(form["client_id"], ["Ov23liTestClientId"])
+            self.assertEqual(form["client_secret"], ["super_secret_client_secret"])
+            self.assertEqual(form["redirect_uri"], ["riptide://signet/oauth/callback"])
+            self.assertTrue(form["code_verifier"][0])
 
-        # 2. Save reusable OAuth client credentials (encrypted at rest)
-        st, body = _admin_req(
-            base_url,
-            ctx.admin_token,
-            "/admin/api/oauth/clients",
-            {
-                "integration_id": "github",
-                "client_id": "Ov23liTestClientId",
-                "client_secret": "super_secret_client_secret",
-            },
-        )
-        assert st == 200 and body["ok"] is True
-        assert body["client"]["has_client_secret"] is True
+            # Verify encrypted Vault secrets, registered upstream, and RBAC grant
+            acct_row = ctx.store.get_account("github-personal", include_secrets=True)
+            self.assertIsNotNone(acct_row)
+            vault_sec = acct_row["secrets"]
+            self.assertEqual(vault_sec["access_token"], "gho_super_secret_token_never_returned")
+            self.assertEqual(vault_sec["refresh_token"], "ghr_super_secret_refresh")
 
-        st, body = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
-        gh = next(p for p in body["providers"] if p["id"] == "github")
-        assert gh["configured"] is True
-        assert gh["credential_source"] == "saved_client"
+            st, prov_after = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
+            gh_after = next(p for p in prov_after["providers"] if p["id"] == "github")
+            self.assertEqual(len(gh_after["connected_instances"]), 1)
+            self.assertEqual(gh_after["connected_instances"][0]["upstream_id"], "github/personal")
 
-        # 3. Start mobile OAuth PKCE flow using custom URL scheme redirect_uri
-        st, start_res = _admin_req(
-            base_url,
-            ctx.admin_token,
-            "/admin/api/oauth/start",
-            {
-                "integration_id": "github",
-                "instance_id": "personal",
-                "redirect_uri": "riptide://signet/oauth/callback",
-                "token_url": f"http://127.0.0.1:{provider_port}/login/oauth/access_token",
-                "grant_agent_id": "hermes",
-            },
-        )
-        assert st == 200 and start_res["ok"] is True
-        assert start_res["integration_id"] == "github"
-        assert start_res["instance_id"] == "personal"
-        assert start_res["redirect_uri"] == "riptide://signet/oauth/callback"
-        assert "code_challenge=" in start_res["authorize_url"]
-        assert "client_id=Ov23liTestClientId" in start_res["authorize_url"]
-        assert "super_secret" not in json.dumps(start_res)
+            hermes = ctx.store.get_agent("hermes")
+            self.assertIn({"integration": "github", "instance": "personal"}, hermes["grants"] or [])
 
-        # 4. Complete flow server-side with authorization code
-        st, comp_res = _admin_req(
-            base_url,
-            ctx.admin_token,
-            "/admin/api/oauth/complete",
-            {
-                "state": start_res["state"],
-                "code": "auth_code_12345",
-            },
-        )
-        assert st == 200 and comp_res["ok"] is True
-        assert comp_res["upstream_id"] == "github/personal"
-        assert comp_res["granted_agents"] == ["hermes"]
-        # Raw tokens MUST NEVER be returned to mobile client
-        assert "gho_super_secret" not in json.dumps(comp_res)
-        assert "ghr_super_secret" not in json.dumps(comp_res)
+            # 5. Replaying state fails closed (single-use)
+            st, replay = _admin_req(
+                base_url,
+                ctx.admin_token,
+                "/admin/api/oauth/complete",
+                {"state": start_res["state"], "code": "auth_code_12345"},
+            )
+            self.assertEqual(st, 404)
+            self.assertFalse(replay["ok"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            fake_provider.shutdown()
+            fake_provider.server_close()
 
-        # Verify provider received PKCE code_verifier & client_secret server-side
-        assert len(captured_token_forms) == 1
-        form = captured_token_forms[0]
-        assert form["code"] == ["auth_code_12345"]
-        assert form["client_id"] == ["Ov23liTestClientId"]
-        assert form["client_secret"] == ["super_secret_client_secret"]
-        assert form["redirect_uri"] == ["riptide://signet/oauth/callback"]
-        assert form["code_verifier"][0]
 
-        # Verify encrypted Vault secrets, registered upstream, and RBAC grant
-        acct_row = ctx.store.get_account("github-personal", include_secrets=True)
-        assert acct_row is not None
-        vault_sec = acct_row["secrets"]
-        assert vault_sec["access_token"] == "gho_super_secret_token_never_returned"
-        assert vault_sec["refresh_token"] == "ghr_super_secret_refresh"
-
-        st, prov_after = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
-        gh_after = next(p for p in prov_after["providers"] if p["id"] == "github")
-        assert len(gh_after["connected_instances"]) == 1
-        assert gh_after["connected_instances"][0]["upstream_id"] == "github/personal"
-
-        hermes = ctx.store.get_agent("hermes")
-        assert {"integration": "github", "instance": "personal"} in (hermes["grants"] or [])
-
-        # 5. Replaying state fails closed (single-use)
-        st, replay = _admin_req(
-            base_url,
-            ctx.admin_token,
-            "/admin/api/oauth/complete",
-            {"state": start_res["state"], "code": "auth_code_12345"},
-        )
-        assert st == 404 and replay["ok"] is False
-    finally:
-        server.shutdown()
-        server.server_close()
-        fake_provider.shutdown()
-        fake_provider.server_close()
+if __name__ == "__main__":
+    unittest.main()
