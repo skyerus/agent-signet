@@ -275,6 +275,12 @@ class SignetStore:
             for r in rows
         ]
 
+    def delete_account(self, account_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     # --- Upstreams (integration/instance) ---
 
     def upsert_upstream(

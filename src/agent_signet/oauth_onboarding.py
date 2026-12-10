@@ -415,3 +415,317 @@ def complete_oauth_flow(
         "scopes": resolved_scopes,
         "granted_agents": granted_agents,
     }
+
+
+_TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack"}
+_HIDDEN_CATALOG_IDS = {"demo-mail", "peer"}
+
+
+def _infer_catalog_entry(
+    ctx: Any,
+    integ_id: str,
+    manifest: dict[str, Any] | None,
+    preset: dict[str, Any] | None,
+    connected_ups: list[dict[str, Any]],
+    accounts_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    auth = (manifest or {}).get("auth") if isinstance((manifest or {}).get("auth"), dict) else {}
+    default_t = (manifest or {}).get("default_transport") if isinstance((manifest or {}).get("default_transport"), dict) else {}
+    auth_type_raw = str(auth.get("type") or "").strip().lower()
+    supports_oauth = preset is not None or auth_type_raw == "oauth2"
+    cid, _, cred_source = resolve_oauth_client_credentials(ctx, integ_id) if supports_oauth else ("", "", "")
+
+    if not supports_oauth:
+        supports_token = auth_type_raw != "none"
+    else:
+        supports_token = integ_id in _TOKEN_FRIENDLY_OAUTH_IDS
+
+    if auth_type_raw in ("api_key", "bearer", "oauth2", "none"):
+        effective_auth_type = auth_type_raw
+    elif supports_oauth:
+        effective_auth_type = "oauth2"
+    else:
+        effective_auth_type = "api_key"
+
+    if integ_id == "github":
+        token_label = "Personal Access Token"
+    elif effective_auth_type == "api_key":
+        token_label = "API Key"
+    elif effective_auth_type == "bearer":
+        token_label = "Access Token"
+    else:
+        token_label = "API Token"
+
+    connected_list: list[dict[str, Any]] = []
+    for up in connected_ups:
+        aid = str(up.get("account_id") or "")
+        acct = accounts_by_id.get(aid) or {}
+        cfg = up.get("config") if isinstance(up.get("config"), dict) else {}
+        connected_list.append(
+            {
+                "upstream_id": str(up.get("id") or f"{integ_id}/{up.get('instance_id') or 'default'}"),
+                "integration_id": integ_id,
+                "instance_id": str(up.get("instance_id") or "default"),
+                "account_id": aid,
+                "label": str(acct.get("label") or up.get("description") or up.get("id") or integ_id),
+                "transport": str(up.get("transport") or "http"),
+                "url": str(cfg.get("url") or ""),
+                "auth_type": str(acct.get("auth_type") or effective_auth_type),
+            }
+        )
+
+    name = str(
+        (preset or {}).get("name")
+        or (manifest or {}).get("display_name")
+        or (manifest or {}).get("name")
+        or integ_id.replace("-", " ").title()
+    )
+    desc = str((preset or {}).get("description") or (manifest or {}).get("description") or "")
+    category = str((manifest or {}).get("category") or ("productivity" if integ_id.startswith("google-") else "integrations"))
+    default_scopes = str((preset or {}).get("default_scopes") or "")
+    if not default_scopes and isinstance(auth.get("default_scopes"), list):
+        default_scopes = " ".join(str(s) for s in auth["default_scopes"])
+
+    return {
+        "id": integ_id,
+        "name": name,
+        "description": desc,
+        "category": category,
+        "supports_oauth": supports_oauth,
+        "oauth_configured": bool(cid),
+        "oauth_credential_source": cred_source,
+        "default_scopes": default_scopes,
+        "supports_token": supports_token,
+        "token_label": token_label,
+        "auth_type": effective_auth_type,
+        "default_transport": str(default_t.get("type") or "http"),
+        "default_url": str(default_t.get("url") or ""),
+        "connected_instances": connected_list,
+    }
+
+
+def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[dict[str, Any]]]) -> dict[str, Any]:
+    """Return full Agent Signet mobile control-plane state (catalog, upstreams, agents, judge, escalations, audit)."""
+    accounts = ctx.store.list_accounts()
+    upstreams = ctx.store.list_upstreams()
+    agents = ctx.store.list_agents()
+    manifests = ctx.registry.list_all()
+    pending_escs = ctx.store.list_escalations(status="pending")
+    audit_entries = ctx.store.list_audit(limit=30)
+
+    accounts_by_id = {str(a.get("id") or ""): a for a in accounts}
+    manifests_by_id = {str(m.get("id") or ""): m for m in manifests if isinstance(m, dict) and m.get("id")}
+    upstreams_by_integ: dict[str, list[dict[str, Any]]] = {}
+    formatted_upstreams: list[dict[str, Any]] = []
+    for up in upstreams:
+        integ = str(up.get("integration_id") or "")
+        if integ == "peer":
+            continue
+        upstreams_by_integ.setdefault(integ, []).append(up)
+        aid = str(up.get("account_id") or "")
+        acct = accounts_by_id.get(aid) or {}
+        cfg = up.get("config") if isinstance(up.get("config"), dict) else {}
+        formatted_upstreams.append(
+            {
+                "upstream_id": str(up.get("id") or f"{integ}/{up.get('instance_id') or 'default'}"),
+                "integration_id": integ,
+                "instance_id": str(up.get("instance_id") or "default"),
+                "account_id": aid,
+                "label": str(acct.get("label") or up.get("description") or up.get("id") or integ),
+                "transport": str(up.get("transport") or "http"),
+                "url": str(cfg.get("url") or ""),
+                "auth_type": str(acct.get("auth_type") or "none"),
+            }
+        )
+
+    ordered_ids: list[str] = []
+    for pid in OAUTH_PROVIDER_PRESETS:
+        if pid not in ordered_ids:
+            ordered_ids.append(pid)
+    for mid in sorted(manifests_by_id):
+        if mid not in ordered_ids and mid not in _HIDDEN_CATALOG_IDS:
+            ordered_ids.append(mid)
+    for uid_integ in sorted(upstreams_by_integ):
+        if uid_integ and uid_integ not in ordered_ids and uid_integ not in _HIDDEN_CATALOG_IDS:
+            ordered_ids.append(uid_integ)
+
+    catalog = [
+        _infer_catalog_entry(
+            ctx,
+            cid,
+            manifests_by_id.get(cid),
+            OAUTH_PROVIDER_PRESETS.get(cid),
+            upstreams_by_integ.get(cid, []),
+            accounts_by_id,
+        )
+        for cid in ordered_ids
+    ]
+
+    jcfg = ctx.judge.config
+    oauth_status = list_oauth_providers_status(ctx)
+
+    return {
+        "ok": True,
+        "health": {
+            "status": "ok",
+            "service": "agent-signet",
+            "judge_provider": jcfg.provider,
+            "judge_model": jcfg.model,
+            "integrations": len(catalog),
+            "accounts": len(accounts),
+            "upstreams": len(formatted_upstreams),
+            "agents": len(agents),
+            "pending_escalations": len(pending_escs),
+        },
+        "catalog": catalog,
+        "providers": oauth_status["providers"],
+        "accounts": oauth_status["accounts"],
+        "upstreams": formatted_upstreams,
+        "agents": agents,
+        "judge": {
+            "judge": jcfg.to_public_dict(),
+            "available_providers": detect_providers_fn(),
+        },
+        "escalations": pending_escs,
+        "audit": audit_entries,
+    }
+
+
+def connect_direct_integration(
+    ctx: Any,
+    *,
+    integration_id: str,
+    instance_id: str = "personal",
+    label: str = "",
+    auth_type: str = "",
+    token: str = "",
+    secrets: dict[str, Any] | None = None,
+    url: str = "",
+    transport: str = "",
+    grant_agent_id: str = "*",
+) -> dict[str, Any]:
+    """Connect an API-key, Bearer-token, or custom HTTP MCP integration directly from mobile into Signet Vault."""
+    integ = normalize_id(integration_id, "")
+    inst = normalize_id(instance_id or "personal", "personal")
+    if not integ:
+        raise ValueError("Valid integration_id is required.")
+
+    manifest = ctx.registry.get(integ)
+    auth_meta = (manifest or {}).get("auth") if isinstance((manifest or {}).get("auth"), dict) else {}
+    default_t = (manifest or {}).get("default_transport") if isinstance((manifest or {}).get("default_transport"), dict) else {}
+
+    eff_auth = str(auth_type or auth_meta.get("type") or ("bearer" if token.strip() else "none")).strip().lower()
+    if eff_auth not in ("api_key", "bearer", "none", "oauth2", "custom"):
+        raise ValueError(f"Unsupported auth_type '{eff_auth}'.")
+
+    clean_url = str(url or "").strip()
+    if clean_url and not (clean_url.startswith("https://") or clean_url.startswith("http://")):
+        raise ValueError("MCP server URL must start with https:// or http://.")
+
+    eff_transport = str(transport or ("http" if clean_url else default_t.get("type") or "http")).strip().lower()
+    ucfg: dict[str, Any] = {}
+    if clean_url:
+        ucfg = {"url": clean_url}
+        eff_transport = "http"
+    elif eff_transport == "stdio" and default_t.get("command"):
+        ucfg = {
+            "command": default_t["command"],
+            "args": list(default_t.get("args") or []),
+        }
+    elif default_t.get("url"):
+        ucfg = {"url": default_t["url"]}
+        eff_transport = "http"
+    else:
+        raise ValueError(
+            f"Provide an MCP server URL for '{integ}' (no default transport URL is defined)."
+        )
+
+    clean_label = str(label or f"{(manifest or {}).get('display_name') or integ} ({inst})").strip()
+    acct_id: str | None = None
+    secrets_dict: dict[str, Any] = dict(secrets or {})
+    tok = str(token or "").strip()
+    if eff_auth != "none":
+        if tok:
+            if eff_auth == "api_key":
+                secrets_dict.setdefault("api_key", tok)
+                env_var = str(auth_meta.get("env_var") or "").strip()
+                if env_var:
+                    secrets_dict.setdefault(env_var, tok)
+            else:
+                secrets_dict.setdefault("token", tok)
+                secrets_dict.setdefault("access_token", tok)
+        if not secrets_dict:
+            raise ValueError("Provide an API key or access token (or select No Auth).")
+        acct_id = f"{integ}-{inst}"
+        ctx.store.upsert_account(
+            account_id=acct_id,
+            provider=integ,
+            label=clean_label,
+            auth_type=eff_auth,
+            secrets_dict=secrets_dict,
+            metadata={"onboarded_via": "mobile_direct"},
+        )
+
+    up = ctx.store.upsert_upstream(
+        integration_id=integ,
+        instance_id=inst,
+        transport=eff_transport,
+        config=ucfg,
+        account_id=acct_id,
+        description=clean_label,
+    )
+    upstream_id = str(up.get("id") or f"{integ}/{inst}")
+    ctx.upstreams.invalidate_tool_cache(upstream_id)
+    granted_agents = _grant_agents_access(ctx, integ, inst, grant_agent_id) if grant_agent_id else []
+    ctx.store.record_audit(
+        "admin",
+        "connection_created",
+        upstream_id,
+        "allow",
+        f"Connected '{upstream_id}' ({eff_auth}) via mobile setup",
+        "admin",
+        0,
+    )
+    return {
+        "ok": True,
+        "account_id": acct_id or "",
+        "integration_id": integ,
+        "instance_id": inst,
+        "upstream_id": upstream_id,
+        "label": clean_label,
+        "auth_type": eff_auth,
+        "granted_agents": granted_agents,
+    }
+
+
+def disconnect_integration(ctx: Any, *, upstream_id: str, delete_account: bool = True) -> dict[str, Any]:
+    """Remove an MCP upstream and clean up its Vault account if no other upstream references it."""
+    uid = str(upstream_id or "").strip()
+    if not uid or "/" not in uid:
+        raise ValueError("Valid upstream_id ('integration/instance') is required.")
+    existing = ctx.store.get_upstream(uid)
+    if not existing:
+        raise LookupError(f"Connection '{uid}' not found.")
+    acct_id = str(existing.get("account_id") or "")
+    deleted_up = ctx.store.delete_upstream(uid)
+    ctx.upstreams.invalidate_tool_cache(uid)
+    deleted_acct = False
+    if delete_account and acct_id:
+        still_used = any(str(u.get("account_id") or "") == acct_id for u in ctx.store.list_upstreams())
+        if not still_used:
+            deleted_acct = ctx.store.delete_account(acct_id)
+    ctx.store.record_audit(
+        "admin",
+        "connection_removed",
+        uid,
+        "allow",
+        f"Disconnected '{uid}' (account_removed={deleted_acct})",
+        "admin",
+        0,
+    )
+    return {
+        "ok": True,
+        "upstream_id": uid,
+        "deleted_upstream": deleted_up,
+        "deleted_account": deleted_acct,
+    }

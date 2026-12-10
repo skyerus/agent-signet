@@ -184,6 +184,95 @@ class TestOAuthOnboarding(unittest.TestCase):
             fake_provider.shutdown()
             fake_provider.server_close()
 
+    def test_mobile_overview_direct_connect_and_disconnect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctx = SignetContext(data_dir=Path(tmp_dir))
+            ctx.store.create_agent(agent_id="hermes", name="Hermes", grants=[])
+            server = create_server("127.0.0.1", 0, ctx)
+            hub_port = server.server_address[1]
+            hub_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            hub_thread.start()
+            base_url = f"http://127.0.0.1:{hub_port}"
+
+            try:
+                # 1. Overview returns catalog, agents, judge, and health
+                st, ov = _admin_req(base_url, ctx.admin_token, "/admin/api/mobile/overview")
+                self.assertEqual(st, 200)
+                self.assertTrue(ov["ok"])
+                catalog_ids = {item["id"] for item in ov["catalog"]}
+                self.assertIn("github", catalog_ids)
+                self.assertIn("elevenlabs", catalog_ids)
+                self.assertEqual(len(ov["agents"]), 1)
+                self.assertIn("judge", ov)
+
+                # 2. Direct API-key connection (ElevenLabs) encrypts into Vault and grants Hermes
+                st, conn = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/connections",
+                    {
+                        "integration_id": "elevenlabs",
+                        "instance_id": "studio",
+                        "token": "sk_eleven_super_secret_123",
+                        "grant_agent_id": "*",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(conn["ok"])
+                self.assertEqual(conn["upstream_id"], "elevenlabs/studio")
+                self.assertNotIn("sk_eleven_super_secret", json.dumps(conn))
+
+                acct = ctx.store.get_account("elevenlabs-studio", include_secrets=True)
+                self.assertIsNotNone(acct)
+                self.assertEqual(acct["secrets"]["api_key"], "sk_eleven_super_secret_123")
+                self.assertEqual(acct["secrets"]["ELEVENLABS_API_KEY"], "sk_eleven_super_secret_123")
+
+                hermes = ctx.store.get_agent("hermes")
+                self.assertIn({"integration": "elevenlabs", "instance": "studio"}, hermes["grants"] or [])
+
+                # 3. Custom remote HTTP MCP server with Bearer token
+                st, custom = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/connections",
+                    {
+                        "integration_id": "stripe-mcp",
+                        "instance_id": "prod",
+                        "label": "Stripe Production",
+                        "auth_type": "bearer",
+                        "token": "rk_live_secret_999",
+                        "url": "https://mcp.stripe.com/v1",
+                        "grant_agent_id": "hermes",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(custom["ok"])
+                self.assertEqual(custom["upstream_id"], "stripe-mcp/prod")
+                self.assertNotIn("rk_live_secret", json.dumps(custom))
+
+                # 4. Overview reflects both new upstreams
+                st, ov2 = _admin_req(base_url, ctx.admin_token, "/admin/api/mobile/overview")
+                self.assertEqual(st, 200)
+                up_ids = {u["upstream_id"] for u in ov2["upstreams"]}
+                self.assertIn("elevenlabs/studio", up_ids)
+                self.assertIn("stripe-mcp/prod", up_ids)
+
+                # 5. Disconnect removes upstream and orphaned Vault account cleanly
+                st, disc = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/connections/disconnect",
+                    {"upstream_id": "stripe-mcp/prod"},
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(disc["ok"])
+                self.assertTrue(disc["deleted_upstream"])
+                self.assertTrue(disc["deleted_account"])
+                self.assertIsNone(ctx.store.get_account("stripe-mcp-prod"))
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
