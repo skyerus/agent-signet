@@ -120,6 +120,54 @@ OAUTH_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
+def _parse_scopes(raw: Any) -> list[str]:
+    """Normalize a space/comma-delimited scope string or list into unique scope strings."""
+    if not raw:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str):
+                tokens.extend(re.split(r"[\s,]+", item.strip()))
+    elif isinstance(raw, str):
+        tokens.extend(re.split(r"[\s,]+", raw.strip()))
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in tokens:
+        clean = tok.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _extract_account_scopes(
+    ctx: Any,
+    account_id: str,
+    cache: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """Return non-sensitive granted OAuth scopes stored on a Vault account (never tokens/secrets)."""
+    aid = str(account_id or "").strip()
+    if not aid:
+        return []
+    if cache is not None and aid in cache:
+        return cache[aid]
+    scopes: list[str] = []
+    try:
+        full = ctx.store.get_account(aid, include_secrets=True)
+    except Exception:
+        full = None
+    if isinstance(full, dict):
+        secrets = full.get("secrets") if isinstance(full.get("secrets"), dict) else {}
+        meta = full.get("metadata") if isinstance(full.get("metadata"), dict) else {}
+        scopes = _parse_scopes(secrets.get("scope") or secrets.get("scopes"))
+        if not scopes:
+            scopes = _parse_scopes(meta.get("scope") or meta.get("scopes"))
+    if cache is not None:
+        cache[aid] = scopes
+    return scopes
+
+
 def normalize_id(raw: str, fallback: str = "default") -> str:
     val = re.sub(r"[^a-z0-9._-]+", "-", str(raw or "").strip().lower()).strip("-")
     if not val or not _SAFE_ID_RE.fullmatch(val):
@@ -237,19 +285,22 @@ def list_oauth_providers_status(ctx: Any) -> dict[str, Any]:
         if integ:
             upstreams_by_integ.setdefault(integ, []).append(up)
 
+    scope_cache: dict[str, list[str]] = {}
     providers: list[dict[str, Any]] = []
     for pid, preset in OAUTH_PROVIDER_PRESETS.items():
         cid, _, source = resolve_oauth_client_credentials(ctx, pid)
         connected: list[dict[str, Any]] = []
         for up in upstreams_by_integ.get(pid, []):
+            aid = str(up.get("account_id") or "")
             connected.append(
                 {
                     "upstream_id": str(up.get("id") or f"{pid}/{up.get('instance_id') or 'default'}"),
                     "integration_id": pid,
                     "instance_id": str(up.get("instance_id") or "default"),
-                    "account_id": str(up.get("account_id") or ""),
+                    "account_id": aid,
                     "label": str(up.get("description") or up.get("id") or pid),
                     "transport": str(up.get("transport") or "http"),
+                    "scopes": _extract_account_scopes(ctx, aid, scope_cache),
                 }
             )
         providers.append(
@@ -428,6 +479,7 @@ def _infer_catalog_entry(
     preset: dict[str, Any] | None,
     connected_ups: list[dict[str, Any]],
     accounts_by_id: dict[str, dict[str, Any]],
+    scope_cache: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     auth = (manifest or {}).get("auth") if isinstance((manifest or {}).get("auth"), dict) else {}
     default_t = (manifest or {}).get("default_transport") if isinstance((manifest or {}).get("default_transport"), dict) else {}
@@ -471,6 +523,7 @@ def _infer_catalog_entry(
                 "transport": str(up.get("transport") or "http"),
                 "url": str(cfg.get("url") or ""),
                 "auth_type": str(acct.get("auth_type") or effective_auth_type),
+                "scopes": _extract_account_scopes(ctx, aid, scope_cache),
             }
         )
 
@@ -515,6 +568,7 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
 
     accounts_by_id = {str(a.get("id") or ""): a for a in accounts}
     manifests_by_id = {str(m.get("id") or ""): m for m in manifests if isinstance(m, dict) and m.get("id")}
+    scope_cache: dict[str, list[str]] = {}
     upstreams_by_integ: dict[str, list[dict[str, Any]]] = {}
     formatted_upstreams: list[dict[str, Any]] = []
     for up in upstreams:
@@ -535,6 +589,7 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
                 "transport": str(up.get("transport") or "http"),
                 "url": str(cfg.get("url") or ""),
                 "auth_type": str(acct.get("auth_type") or "none"),
+                "scopes": _extract_account_scopes(ctx, aid, scope_cache),
             }
         )
 
@@ -557,6 +612,7 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
             OAUTH_PROVIDER_PRESETS.get(cid),
             upstreams_by_integ.get(cid, []),
             accounts_by_id,
+            scope_cache,
         )
         for cid in ordered_ids
     ]

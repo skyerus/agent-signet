@@ -250,12 +250,43 @@ class TestOAuthOnboarding(unittest.TestCase):
                 self.assertEqual(custom["upstream_id"], "stripe-mcp/prod")
                 self.assertNotIn("rk_live_secret", json.dumps(custom))
 
-                # 4. Overview reflects both new upstreams
+                # 4. Overview reflects both new upstreams + granted OAuth scopes without leaking secrets
+                ctx.store.upsert_account(
+                    account_id="google-workspace-personal",
+                    provider="google-workspace",
+                    label="Skye Workspace",
+                    auth_type="oauth2",
+                    secrets_dict={
+                        "access_token": "ya29.super-secret",
+                        "scope": (
+                            "https://www.googleapis.com/auth/drive "
+                            "https://www.googleapis.com/auth/calendar "
+                            "https://www.googleapis.com/auth/documents"
+                        ),
+                    },
+                )
+                ctx.store.upsert_upstream(
+                    integration_id="google-workspace",
+                    instance_id="personal",
+                    transport="stdio",
+                    config={"command": "python3", "args": ["-m", "agent_signet.servers.google_workspace_mcp"]},
+                    account_id="google-workspace-personal",
+                    description="Skye Workspace",
+                )
                 st, ov2 = _admin_req(base_url, ctx.admin_token, "/admin/api/mobile/overview")
                 self.assertEqual(st, 200)
-                up_ids = {u["upstream_id"] for u in ov2["upstreams"]}
-                self.assertIn("elevenlabs/studio", up_ids)
-                self.assertIn("stripe-mcp/prod", up_ids)
+                self.assertNotIn("ya29.super-secret", json.dumps(ov2))
+                up_by_id = {u["upstream_id"]: u for u in ov2["upstreams"]}
+                self.assertIn("elevenlabs/studio", up_by_id)
+                self.assertIn("stripe-mcp/prod", up_by_id)
+                self.assertEqual(
+                    up_by_id["google-workspace/personal"]["scopes"],
+                    [
+                        "https://www.googleapis.com/auth/drive",
+                        "https://www.googleapis.com/auth/calendar",
+                        "https://www.googleapis.com/auth/documents",
+                    ],
+                )
 
                 # 5. Disconnect removes upstream and orphaned Vault account cleanly
                 st, disc = _admin_req(
