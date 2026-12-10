@@ -27,7 +27,10 @@ from .guard import PriorDenialMemory
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
 from .oauth_onboarding import (
     OAUTH_PROVIDER_PRESETS,
+    build_mobile_overview,
     complete_oauth_flow,
+    connect_direct_integration,
+    disconnect_integration,
     list_oauth_providers_status,
     normalize_id,
     resolve_oauth_client_credentials,
@@ -472,6 +475,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 if path == "/admin/api/oauth/providers":
                     self._send_json(200, list_oauth_providers_status(ctx))
+                    return
+                if path == "/admin/api/mobile/overview":
+                    self._send_json(200, build_mobile_overview(ctx, detect_providers_fn=detect_available_providers))
                     return
                 if path == "/admin/api/judge":
                     self._send_json(
@@ -1539,6 +1545,42 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     self._send_json(400, {"error": str(exc)})
                     return
                 self._send_json(200, {"ok": True, "client": saved_client})
+                return
+
+            if path == "/admin/api/connections":
+                try:
+                    connected = connect_direct_integration(
+                        ctx,
+                        integration_id=str(body.get("integration_id") or ""),
+                        instance_id=str(body.get("instance_id") or "personal"),
+                        label=str(body.get("label") or ""),
+                        auth_type=str(body.get("auth_type") or ""),
+                        token=str(body.get("token") or ""),
+                        secrets=body.get("secrets") if isinstance(body.get("secrets"), dict) else None,
+                        url=str(body.get("url") or ""),
+                        transport=str(body.get("transport") or ""),
+                        grant_agent_id=str(body.get("grant_agent_id") if body.get("grant_agent_id") is not None else "*"),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, connected)
+                return
+
+            if path == "/admin/api/connections/disconnect":
+                try:
+                    removed = disconnect_integration(
+                        ctx,
+                        upstream_id=str(body.get("upstream_id") or ""),
+                        delete_account=bool(body.get("delete_account", True)),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except LookupError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, removed)
                 return
 
             if path == "/admin/api/oauth/start":
