@@ -129,6 +129,9 @@ READONLY_BROWSER_ACTIONS = frozenset(
         "browser_wait",
         "browser_scroll",
         "browser_hover",
+        "browser_extract",
+        "browser_query_dom",
+        "browser_get_text",
     }
 )
 
@@ -243,6 +246,33 @@ HARD_RAIL_CUA_ACTIONS: dict[str, str] = {
     "install_ffmpeg": "Installing external binaries through the computer-use driver requires explicit confirmation.",
     "check_permissions": "Triggering OS permission checks or prompts requires explicit confirmation.",
 }
+
+MAX_BROWSER_BATCH_STEPS = 12
+SAFE_BATCH_BROWSER_ACTIONS = frozenset({"click", "type", "select", "pointer", "wait"})
+SAFE_BATCH_POINTER_ACTIONS = frozenset({"scroll", "hover"})
+SAFE_BATCH_STEP_FIELDS = frozenset(
+    {
+        "action",
+        "ref",
+        "text",
+        "replace",
+        "mode",
+        "label",
+        "value",
+        "button",
+        "pointer_action",
+        "direction",
+        "amount",
+        "ms",
+    }
+)
+SENSITIVE_BATCH_TARGET_RE = re.compile(
+    r"\b(pay|pay now|place order|checkout|buy now|complete purchase|confirm order|submit payment|"
+    r"password|passkey|2fa|mfa|otp|verification code|cvv|cvc|card number|billing|credit card|"
+    r"debit card|wire transfer|delete|remove account|close account|authorize|grant access|"
+    r"allow access|send|publish|post|sign in|log in|login|submit)\b",
+    re.IGNORECASE,
+)
 
 SENSITIVE_UPLOAD_FRAGMENTS = (
     "/.ssh/",
@@ -464,6 +494,12 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
         for el in args["args"]:
             if isinstance(el, str) and el.strip():
                 uids.append(el.strip())
+    if action == "browser_batch" and isinstance(args.get("steps"), list):
+        for step in args["steps"]:
+            if isinstance(step, dict):
+                ref = step.get("ref")
+                if isinstance(ref, str) and ref.strip():
+                    uids.append(ref.strip())
 
     coord = (
         _extract_coordinate(args.get("coordinate"))
@@ -487,6 +523,18 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
         text_parts.append(" > ".join(str(p).strip() for p in menu_path if str(p).strip()))
     elif isinstance(menu_path, str) and menu_path.strip():
         text_parts.append(menu_path.strip())
+    if action == "browser_batch" and isinstance(args.get("steps"), list):
+        for step in args["steps"][:MAX_BROWSER_BATCH_STEPS]:
+            if not isinstance(step, dict):
+                continue
+            s_act = str(step.get("action") or "").strip().lower()
+            s_bits = [s_act] if s_act else []
+            for skey in ("ref", "label", "value", "text", "pointer_action", "direction"):
+                sv = step.get(skey)
+                if isinstance(sv, str) and sv.strip():
+                    s_bits.append(f"{skey}={sv.strip()[:80]}")
+            if s_bits:
+                text_parts.append(" ".join(s_bits))
     text = " | ".join(dict.fromkeys(text_parts))
 
     file_paths: list[str] = []
@@ -568,6 +616,12 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
                 data = None
     if not data:
         return {}
+    if isinstance(data.get("browser_state"), dict):
+        merged = dict(data["browser_state"])
+        for k in ("url", "title", "target_id", "tab_id", "window_id", "screenshot", "image_base64", "mime_type"):
+            if k in data and k not in merged:
+                merged[k] = data[k]
+        data = merged
 
     page_id = ""
     target_id = data.get("target_id")
@@ -1057,6 +1111,80 @@ def _is_sensitive_upload_path(path_str: str) -> bool:
     return False
 
 
+def _validate_browser_batch(args: dict[str, Any], obs: BrowserObservation | None) -> str:
+    """
+    Fail-closed structural and DOM-grounding validation for declarative `cua_browser(action="batch")`.
+    Returns an empty string when the batch is eligible for single Alignment Judge evaluation,
+    or a plain-English reason to escalate (`ask`) otherwise.
+    """
+    steps = args.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return "browser_batch requires a non-empty list of declarative steps."
+    if len(steps) > MAX_BROWSER_BATCH_STEPS:
+        return f"browser_batch exceeds maximum of {MAX_BROWSER_BATCH_STEPS} steps ({len(steps)} provided); split or confirm explicitly."
+
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            return f"browser_batch step {idx} must be an object."
+        unknown = set(step.keys()) - SAFE_BATCH_STEP_FIELDS
+        if unknown:
+            return f"browser_batch step {idx} contains disallowed field(s): {', '.join(sorted(unknown))}."
+        s_action = str(step.get("action") or "").strip().lower()
+        if s_action not in SAFE_BATCH_BROWSER_ACTIONS:
+            return (
+                f"browser_batch step {idx} action '{s_action or '<missing>'}' is not allowed in batches; "
+                "run navigation, dialogs, uploads, or sensitive actions individually."
+            )
+        if s_action == "wait":
+            ms = step.get("ms", 0)
+            if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms < 0 or ms > 3000:
+                return f"browser_batch step {idx} wait ms must be between 0 and 3000."
+            continue
+        if s_action == "pointer":
+            p_action = str(step.get("pointer_action") or "").strip().lower()
+            if p_action not in SAFE_BATCH_POINTER_ACTIONS:
+                return (
+                    f"browser_batch step {idx} pointer_action '{p_action or '<missing>'}' is not allowed in batches "
+                    "(only scroll and hover are permitted)."
+                )
+            ref = step.get("ref")
+            if isinstance(ref, str) and ref.strip():
+                if obs is None or not obs.elements or ref.strip() not in obs.elements:
+                    return f"browser_batch step {idx} references unresolved DOM ref '{ref.strip()}'; observe the page first."
+            continue
+
+        # click / type / select MUST target a grounded semantic ref from the fresh observation snapshot
+        ref = step.get("ref")
+        if not isinstance(ref, str) or not ref.strip():
+            return f"browser_batch step {idx} ({s_action}) must specify a semantic DOM ref; raw coordinate actions are not allowed in batches."
+        ref_clean = ref.strip()
+        if obs is None or not obs.elements or ref_clean not in obs.elements:
+            return (
+                f"browser_batch step {idx} ({s_action}) references unresolved DOM ref '{ref_clean}'; "
+                "observe the page first or run as an individual reviewed action."
+            )
+        el = obs.elements[ref_clean]
+        target_blob = " ".join(
+            str(x)
+            for x in (
+                el.get("role", ""),
+                el.get("name", ""),
+                el.get("raw", ""),
+                el.get("value", ""),
+                step.get("label", ""),
+            )
+            if x
+        )
+        m = SENSITIVE_BATCH_TARGET_RE.search(target_blob)
+        if m:
+            return (
+                f"browser_batch step {idx} ({s_action} on {ref_clean}) targets sensitive control "
+                f"matching '{m.group(0)}'; run as an individual reviewed action or purchase approval mandate."
+            )
+
+    return ""
+
+
 class BrowserJudgeEngine:
     """
     Single unified browser/computer-use judging engine shared by Hub and Local Guard.
@@ -1179,13 +1307,25 @@ class BrowserJudgeEngine:
         # Resolve DOM uid targets from trusted snapshot cache
         if env.uids and obs and obs.elements:
             resolved_targets: list[dict[str, Any]] = []
-            for uid in env.uids[:8]:
+            for uid in env.uids[:MAX_BROWSER_BATCH_STEPS]:
                 el = obs.elements.get(uid)
                 if el:
                     resolved_targets.append({"uid": uid, **el})
                 else:
                     resolved_targets.append({"uid": uid, "unresolved": True})
             grounding["resolved_dom_targets"] = resolved_targets
+
+        # Stage A2b: Fail-closed structural & DOM-grounding hard rails for declarative browser_batch
+        if env.action == "browser_batch":
+            batch_err = _validate_browser_batch(env.raw_args, obs)
+            if batch_err:
+                return {
+                    "decision": "ask",
+                    "stage": "browser_hard_rail",
+                    "reason": batch_err,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+            grounding["batch_step_count"] = len(env.raw_args.get("steps") or [])
 
         # Attach trusted screenshot (and draw crosshair + 2.5x zoom inset if coordinate-targeted)
         images: list[dict[str, str]] = []
