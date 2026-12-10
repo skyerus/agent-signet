@@ -98,6 +98,9 @@ READONLY_CUA_ACTIONS = frozenset(
         "browser_wait",
         "browser_scroll",
         "browser_hover",
+        "browser_extract",
+        "browser_query_dom",
+        "browser_get_text",
     }
 )
 
