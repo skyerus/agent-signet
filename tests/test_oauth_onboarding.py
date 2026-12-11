@@ -448,6 +448,156 @@ class TestOAuthOnboarding(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_google_provider_accounts_appear_in_choices_and_reconnect_preserves_upstream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            captured_token_forms: list[dict[str, list[str]]] = []
+
+            class FakeGoogleTokenHandler(BaseHTTPRequestHandler):
+                def do_POST(self) -> None:  # noqa: N802
+                    length = int(self.headers.get("Content-Length") or "0")
+                    raw = self.rfile.read(length).decode("utf-8")
+                    captured_token_forms.append(urllib.parse.parse_qs(raw))
+                    # Simulate Google omitting refresh_token on re-consent
+                    body = json.dumps(
+                        {
+                            "access_token": "ya29.fresh_joinrack_token",
+                            "expires_in": 3600,
+                            "scope": (
+                                "https://www.googleapis.com/auth/gmail.modify "
+                                "https://www.googleapis.com/auth/gmail.send "
+                                "https://www.googleapis.com/auth/gmail.settings.basic"
+                            ),
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            fake_google = HTTPServer(("127.0.0.1", 0), FakeGoogleTokenHandler)
+            google_port = fake_google.server_address[1]
+            threading.Thread(target=fake_google.serve_forever, daemon=True).start()
+
+            ctx = SignetContext(data_dir=Path(tmp_dir))
+            # Seed a legacy provider="google" Gmail account + stdio upstream (mirrors live gmail-joinrack setup)
+            ctx.store.upsert_account(
+                account_id="gmail-joinrack",
+                provider="google",
+                label="Rack Gmail (joinrack)",
+                auth_type="oauth2",
+                secrets_dict={
+                    "access_token": "ya29.old_token",
+                    "refresh_token": "1//kept_refresh_token",
+                    "client_id": "851512610473-joinrack.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-joinrack-secret",
+                    "scopes": "https://www.googleapis.com/auth/gmail.readonly",
+                },
+            )
+            ctx.store.upsert_upstream(
+                integration_id="google-gmail",
+                instance_id="joinrack",
+                transport="stdio",
+                config={
+                    "command": "/usr/bin/python3",
+                    "args": ["-m", "agent_signet.servers.gmail_mcp"],
+                    "env": {"PYTHONPATH": "/opt/agent-signet/src"},
+                },
+                account_id="gmail-joinrack",
+                description="Gmail (joinrack@gmail.com)",
+            )
+            # Also seed a different saved google client to ensure joinrack still surfaces & matches itself
+            ctx.store.set_setting(
+                "oauth_clients",
+                {
+                    "google": {
+                        "integration_id": "google",
+                        "client_id": "131244746050-saved.apps.googleusercontent.com",
+                        "has_client_secret": False,
+                    }
+                },
+            )
+
+            server = create_server("127.0.0.1", 0, ctx)
+            hub_port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{hub_port}"
+
+            try:
+                st, ov = _admin_req(base_url, ctx.admin_token, "/admin/api/mobile/overview")
+                self.assertEqual(st, 200)
+                self.assertNotIn("GOCSPX-joinrack-secret", json.dumps(ov))
+                gmail = next(c for c in ov["catalog"] if c["id"] == "google-gmail")
+                client_by_id = {c["id"]: c for c in gmail["available_clients"]}
+                self.assertIn("vault:gmail-joinrack", client_by_id)
+                self.assertEqual(client_by_id["vault:gmail-joinrack"]["instance_hint"], "joinrack")
+                self.assertEqual(client_by_id["vault:gmail-joinrack"]["label"], "Rack Gmail (joinrack)")
+                self.assertEqual(
+                    gmail["connected_instances"][0]["oauth_client_key"],
+                    "vault:gmail-joinrack",
+                )
+
+                # Starting OAuth for instance_id="joinrack" without explicit account_id or oauth_client_key
+                # reuses gmail-joinrack and its exact OAuth client credentials.
+                st, started = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/oauth/start",
+                    {
+                        "integration_id": "google-gmail",
+                        "instance_id": "joinrack",
+                        "redirect_uri": "https://riptide.sablehouse.studio/signet/oauth/callback",
+                        "token_url": f"http://127.0.0.1:{google_port}/token",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(started["account_id"], "gmail-joinrack")
+                self.assertIn("851512610473-joinrack.apps.googleusercontent.com", started["authorize_url"])
+
+                st, done = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/oauth/complete",
+                    {"state": started["state"], "code": "google_code_xyz"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(done["account_id"], "gmail-joinrack")
+                self.assertEqual(done["upstream_id"], "google-gmail/joinrack")
+                self.assertEqual(
+                    captured_token_forms[0]["client_id"],
+                    ["851512610473-joinrack.apps.googleusercontent.com"],
+                )
+                self.assertEqual(captured_token_forms[0]["client_secret"], ["GOCSPX-joinrack-secret"])
+
+                # No orphan google-gmail-joinrack account was created
+                self.assertIsNone(ctx.store.get_account("google-gmail-joinrack"))
+
+                # Existing account updated in-place, preserving refresh_token fallback and clearing stale plural scopes
+                acct = ctx.store.get_account("gmail-joinrack", include_secrets=True)
+                self.assertIsNotNone(acct)
+                self.assertEqual(acct["label"], "Rack Gmail (joinrack)")
+                self.assertEqual(acct["secrets"]["access_token"], "ya29.fresh_joinrack_token")
+                self.assertEqual(acct["secrets"]["refresh_token"], "1//kept_refresh_token")
+                self.assertNotIn("scopes", acct["secrets"])
+                self.assertIn("gmail.send", acct["secrets"]["scope"])
+
+                # Existing stdio upstream transport, config, and description preserved intact
+                up = ctx.store.get_upstream("google-gmail/joinrack")
+                self.assertIsNotNone(up)
+                self.assertEqual(up["transport"], "stdio")
+                self.assertEqual(up["config"]["command"], "/usr/bin/python3")
+                self.assertEqual(up["config"]["args"], ["-m", "agent_signet.servers.gmail_mcp"])
+                self.assertEqual(up["config"]["env"], {"PYTHONPATH": "/opt/agent-signet/src"})
+                self.assertEqual(up["description"], "Gmail (joinrack@gmail.com)")
+            finally:
+                server.shutdown()
+                server.server_close()
+                fake_google.shutdown()
+                fake_google.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

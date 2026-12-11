@@ -17,8 +17,12 @@
     ]
   },
   "default_transport": {
-    "type": "http",
-    "url": "https://gmailmcp.googleapis.com/mcp/v1"
+    "type": "stdio",
+    "command": "python3",
+    "args": [
+      "-m",
+      "agent_signet.servers.gmail_mcp"
+    ]
   },
   "plain_english_guidance": "Allow reading/searching Gmail and reading send-as settings/signatures freely; only allow drafting, sending, modifying messages, or updating send-as signatures/settings when clearly aligned with the user's conversation."
 }

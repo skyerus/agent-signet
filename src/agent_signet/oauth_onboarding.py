@@ -219,6 +219,10 @@ def _infer_instance_hint(account_id: str, provider: str, upstreams: list[dict[st
         suffix = normalize_id(aid[len(prov) + 1 :], "")
         if suffix and suffix not in hints:
             hints.append(suffix)
+    elif prov == "google" and aid.startswith("gmail-"):
+        suffix = normalize_id(aid[len("gmail-") :], "")
+        if suffix and suffix not in hints:
+            hints.append(suffix)
     return hints
 
 
@@ -317,34 +321,70 @@ def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict
 
     # 3. Reuse existing OAuth app client_id / client_secret from already-connected Vault accounts
     upstreams = ctx.store.list_upstreams()
+    direct_acct_ids = {
+        str(up.get("account_id") or "")
+        for up in upstreams
+        if str(up.get("integration_id") or "").strip().lower() == integ and str(up.get("account_id") or "")
+    }
+    matching_accounts: list[dict[str, Any]] = []
     for acct in ctx.store.list_accounts():
         prov = str(acct.get("provider") or "").strip().lower()
-        if prov == integ or (family == "google" and prov.startswith("google-")):
-            aid = str(acct.get("id") or "")
-            try:
-                full = ctx.store.get_account(aid, include_secrets=True) or {}
-                sec = full.get("secrets") or {}
-            except Exception:
-                continue
-            cid = str((sec or {}).get("client_id") or "").strip()
-            if cid:
-                csec = str((sec or {}).get("client_secret") or "").strip()
-                hints = _infer_instance_hint(aid, prov, upstreams)
-                raw_label = str(acct.get("label") or aid).strip()
-                if hints and hints[0].lower() not in raw_label.lower():
-                    label = f"{raw_label} ({hints[0]})"
-                else:
-                    label = raw_label
-                _add_candidate(
-                    key=f"vault:{aid}",
-                    label=label,
-                    source="vault_account",
-                    client_id=cid,
-                    client_secret=csec,
-                    hints=hints,
-                )
+        if prov == integ or (family == "google" and (prov == "google" or prov.startswith("google-"))):
+            matching_accounts.append(acct)
+    # Prefer accounts already linked to an upstream of this integration so their labels/hints win deduplication.
+    matching_accounts.sort(key=lambda a: 0 if str(a.get("id") or "") in direct_acct_ids else 1)
+
+    for acct in matching_accounts:
+        prov = str(acct.get("provider") or "").strip().lower()
+        aid = str(acct.get("id") or "")
+        try:
+            full = ctx.store.get_account(aid, include_secrets=True) or {}
+            sec = full.get("secrets") or {}
+        except Exception:
+            continue
+        cid = str((sec or {}).get("client_id") or "").strip()
+        if cid:
+            csec = str((sec or {}).get("client_secret") or "").strip()
+            hints = _infer_instance_hint(aid, prov, upstreams)
+            raw_label = str(acct.get("label") or aid).strip()
+            if hints and hints[0].lower() not in raw_label.lower():
+                label = f"{raw_label} ({hints[0]})"
+            else:
+                label = raw_label
+            _add_candidate(
+                key=f"vault:{aid}",
+                label=label,
+                source="vault_account",
+                client_id=cid,
+                client_secret=csec,
+                hints=hints,
+            )
 
     return candidates
+
+
+def _resolve_account_oauth_client_meta(
+    ctx: Any,
+    account_id: str,
+    candidates: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Return non-sensitive (oauth_client_key, client_id_preview) for an existing Vault account."""
+    aid = str(account_id or "").strip()
+    if not aid:
+        return "", ""
+    try:
+        full = ctx.store.get_account(aid, include_secrets=True) or {}
+        sec = full.get("secrets") or {}
+    except Exception:
+        return "", ""
+    cid = str((sec or {}).get("client_id") or "").strip()
+    if not cid:
+        return "", ""
+    preview = _mask_client_id(cid)
+    for c in candidates:
+        if c.get("id") == f"vault:{aid}" or c.get("client_id") == cid:
+            return str(c.get("id") or ""), preview
+    return f"vault:{aid}", preview
 
 
 def list_oauth_client_choices(ctx: Any, integration_id: str) -> list[dict[str, Any]]:
@@ -369,11 +409,10 @@ def resolve_oauth_client_credentials(
     *,
     instance_id: str = "",
     oauth_client_key: str = "",
+    existing_account_id: str = "",
 ) -> tuple[str, str, str]:
     """Resolve (client_id, client_secret, source) for an integration from encrypted settings, env, or existing Vault accounts."""
     candidates = _collect_oauth_client_candidates(ctx, integration_id)
-    if not candidates:
-        return "", "", ""
 
     wanted_key = str(oauth_client_key or "").strip()
     if wanted_key:
@@ -381,6 +420,25 @@ def resolve_oauth_client_credentials(
             if c["id"] == wanted_key or c["id"] in (f"vault:{wanted_key}", f"saved:{wanted_key}"):
                 return c["client_id"], c["client_secret"], c["source"]
         raise ValueError(f"Unknown oauth_client_key '{wanted_key}' for integration '{integration_id}'.")
+
+    # When reconnecting an existing Vault account, prefer its exact stored OAuth app credentials first.
+    existing_aid = str(existing_account_id or "").strip()
+    if existing_aid:
+        try:
+            full = ctx.store.get_account(existing_aid, include_secrets=True) or {}
+            sec = full.get("secrets") or {}
+        except Exception:
+            sec = {}
+        ecid = str((sec or {}).get("client_id") or "").strip()
+        if ecid:
+            ecsec = str((sec or {}).get("client_secret") or "").strip()
+            for c in candidates:
+                if c["client_id"] == ecid:
+                    return c["client_id"], ecsec or c["client_secret"], c["source"]
+            return ecid, ecsec, "vault_account"
+
+    if not candidates:
+        return "", "", ""
 
     norm_inst = normalize_id(instance_id, "") if str(instance_id or "").strip() else ""
     if norm_inst:
@@ -442,11 +500,13 @@ def list_oauth_providers_status(ctx: Any) -> dict[str, Any]:
     scope_cache: dict[str, list[str]] = {}
     providers: list[dict[str, Any]] = []
     for pid, preset in OAUTH_PROVIDER_PRESETS.items():
+        candidates = _collect_oauth_client_candidates(ctx, pid)
         cid, _, source = resolve_oauth_client_credentials(ctx, pid)
         available_clients = list_oauth_client_choices(ctx, pid)
         connected: list[dict[str, Any]] = []
         for up in upstreams_by_integ.get(pid, []):
             aid = str(up.get("account_id") or "")
+            client_key, client_preview = _resolve_account_oauth_client_meta(ctx, aid, candidates)
             connected.append(
                 {
                     "upstream_id": str(up.get("id") or f"{pid}/{up.get('instance_id') or 'default'}"),
@@ -456,6 +516,8 @@ def list_oauth_providers_status(ctx: Any) -> dict[str, Any]:
                     "label": str(up.get("description") or up.get("id") or pid),
                     "transport": str(up.get("transport") or "http"),
                     "scopes": _extract_account_scopes(ctx, aid, scope_cache),
+                    "oauth_client_key": client_key,
+                    "client_id_preview": client_preview,
                 }
             )
         providers.append(
@@ -549,21 +611,37 @@ def complete_oauth_flow(
 
     expires_in = float(tok.get("expires_in") or 3600)
     resolved_scopes = str(tok.get("scope") or flow.get("scopes") or "")
-    secrets_dict: dict[str, Any] = {
-        "access_token": access_token,
-        "refresh_token": str(tok.get("refresh_token") or ""),
-        "expires_at": time.time() + max(60.0, expires_in - 60.0),
-        "client_id": str(flow.get("client_id") or ""),
-        "client_secret": str(flow.get("client_secret") or ""),
-        "token_url": str(flow.get("token_url") or ""),
-        "token_auth_style": str(flow.get("token_auth_style") or "post"),
-        "scope": resolved_scopes,
-    }
 
     acct_id = str(flow["account_id"])
     integ = str(flow["integration_id"])
     inst = str(flow.get("instance_id") or "default")
     label = str(flow.get("label") or f"{integ}/{inst}")
+
+    existing_acct = ctx.store.get_account(acct_id, include_secrets=True) or {}
+    existing_sec = existing_acct.get("secrets") if isinstance(existing_acct.get("secrets"), dict) else {}
+    existing_meta = existing_acct.get("metadata") if isinstance(existing_acct.get("metadata"), dict) else {}
+
+    refresh_token = str(tok.get("refresh_token") or "").strip()
+    if not refresh_token:
+        refresh_token = str(existing_sec.get("refresh_token") or "").strip()
+
+    secrets_dict: dict[str, Any] = dict(existing_sec)
+    secrets_dict.pop("scopes", None)
+    secrets_dict.update(
+        {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_at": time.time() + max(60.0, expires_in - 60.0),
+            "client_id": str(flow.get("client_id") or ""),
+            "client_secret": str(flow.get("client_secret") or ""),
+            "token_url": str(flow.get("token_url") or ""),
+            "token_auth_style": str(flow.get("token_auth_style") or "post"),
+            "scope": resolved_scopes,
+        }
+    )
+
+    merged_meta = dict(existing_meta)
+    merged_meta["onboarded_via"] = onboarded_via
 
     ctx.store.upsert_account(
         account_id=acct_id,
@@ -571,34 +649,59 @@ def complete_oauth_flow(
         label=label,
         auth_type="oauth2",
         secrets_dict=secrets_dict,
-        metadata={"onboarded_via": onboarded_via},
+        metadata=merged_meta,
     )
 
     upstream_id = ""
     if flow.get("register_upstream", True):
         manifest = ctx.registry.get(integ)
         default_t = (manifest or {}).get("default_transport") or {}
-        transport = str(flow.get("transport") or default_t.get("type") or "http")
+        existing_up = ctx.store.get_upstream(f"{integ}/{inst}")
+        explicit_transport = str(flow.get("transport") or "").strip()
+        if explicit_transport:
+            transport = explicit_transport
+        elif existing_up and existing_up.get("transport"):
+            transport = str(existing_up.get("transport"))
+        else:
+            transport = str(default_t.get("type") or "http")
+
         ucfg = dict(flow.get("upstream_config") or {})
         if not ucfg:
-            if transport == "stdio" and default_t.get("command"):
+            if (
+                existing_up
+                and str(existing_up.get("transport") or "") == transport
+                and isinstance(existing_up.get("config"), dict)
+                and existing_up.get("config")
+            ):
+                ucfg = dict(existing_up["config"])
+            elif transport == "stdio" and default_t.get("command"):
                 ucfg = {
                     "command": default_t["command"],
                     "args": list(default_t.get("args") or []),
                 }
+                if isinstance(default_t.get("env"), dict) and default_t["env"]:
+                    ucfg["env"] = dict(default_t["env"])
             elif default_t.get("url"):
                 ucfg = {"url": default_t["url"]}
                 if default_t.get("timeout") is not None:
                     ucfg["timeout"] = default_t["timeout"]
                 if isinstance(default_t.get("headers"), dict) and default_t["headers"]:
                     ucfg["headers"] = dict(default_t["headers"])
+
+        up_desc = str(
+            flow.get("upstream_description")
+            or (existing_up.get("description") if existing_up else "")
+            or flow.get("label")
+            or (manifest or {}).get("description")
+            or ""
+        )
         up = ctx.store.upsert_upstream(
             integration_id=integ,
             instance_id=inst,
             transport=transport,
             config=ucfg,
             account_id=acct_id,
-            description=str(flow.get("label") or (manifest or {}).get("description") or ""),
+            description=up_desc,
         )
         upstream_id = str(up.get("id") or f"{integ}/{inst}")
         ctx.upstreams.invalidate_tool_cache(upstream_id)
@@ -645,6 +748,7 @@ def _infer_catalog_entry(
     default_t = (manifest or {}).get("default_transport") if isinstance((manifest or {}).get("default_transport"), dict) else {}
     auth_type_raw = str(auth.get("type") or "").strip().lower()
     supports_oauth = preset is not None or auth_type_raw == "oauth2"
+    candidates = _collect_oauth_client_candidates(ctx, integ_id) if supports_oauth else []
     cid, _, cred_source = resolve_oauth_client_credentials(ctx, integ_id) if supports_oauth else ("", "", "")
     available_clients = list_oauth_client_choices(ctx, integ_id) if supports_oauth else []
 
@@ -674,6 +778,7 @@ def _infer_catalog_entry(
         aid = str(up.get("account_id") or "")
         acct = accounts_by_id.get(aid) or {}
         cfg = up.get("config") if isinstance(up.get("config"), dict) else {}
+        client_key, client_preview = _resolve_account_oauth_client_meta(ctx, aid, candidates) if supports_oauth else ("", "")
         connected_list.append(
             {
                 "upstream_id": str(up.get("id") or f"{integ_id}/{up.get('instance_id') or 'default'}"),
@@ -685,6 +790,8 @@ def _infer_catalog_entry(
                 "url": str(cfg.get("url") or ""),
                 "auth_type": str(acct.get("auth_type") or effective_auth_type),
                 "scopes": _extract_account_scopes(ctx, aid, scope_cache),
+                "oauth_client_key": client_key,
+                "client_id_preview": client_preview,
             }
         )
 
@@ -731,6 +838,7 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
     accounts_by_id = {str(a.get("id") or ""): a for a in accounts}
     manifests_by_id = {str(m.get("id") or ""): m for m in manifests if isinstance(m, dict) and m.get("id")}
     scope_cache: dict[str, list[str]] = {}
+    candidates_by_integ: dict[str, list[dict[str, Any]]] = {}
     upstreams_by_integ: dict[str, list[dict[str, Any]]] = {}
     formatted_upstreams: list[dict[str, Any]] = []
     for up in upstreams:
@@ -741,6 +849,9 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
         aid = str(up.get("account_id") or "")
         acct = accounts_by_id.get(aid) or {}
         cfg = up.get("config") if isinstance(up.get("config"), dict) else {}
+        if integ not in candidates_by_integ:
+            candidates_by_integ[integ] = _collect_oauth_client_candidates(ctx, integ)
+        client_key, client_preview = _resolve_account_oauth_client_meta(ctx, aid, candidates_by_integ[integ])
         formatted_upstreams.append(
             {
                 "upstream_id": str(up.get("id") or f"{integ}/{up.get('instance_id') or 'default'}"),
@@ -752,6 +863,8 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
                 "url": str(cfg.get("url") or ""),
                 "auth_type": str(acct.get("auth_type") or "none"),
                 "scopes": _extract_account_scopes(ctx, aid, scope_cache),
+                "oauth_client_key": client_key,
+                "client_id_preview": client_preview,
             }
         )
 
