@@ -1586,7 +1586,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if path == "/admin/api/oauth/start":
                 integ = normalize_id(str(body.get("integration_id") or ""), "")
                 inst = normalize_id(str(body.get("instance_id") or "personal"), "personal")
-                acct_id = str(body.get("account_id") or f"{integ}-{inst}").strip()
+                existing_up = ctx.store.get_upstream(f"{integ}/{inst}") if (integ and inst) else None
+                explicit_acct_id = str(body.get("account_id") or "").strip()
+                acct_id = explicit_acct_id or str((existing_up or {}).get("account_id") or "").strip() or f"{integ}-{inst}"
+                existing_acct = ctx.store.get_account(acct_id) if acct_id else None
                 preset = OAUTH_PROVIDER_PRESETS.get(integ) or {}
                 auth_url = str(body.get("authorize_url") or preset.get("authorize_url") or "").strip()
                 tok_url = str(body.get("token_url") or preset.get("token_url") or "").strip()
@@ -1600,6 +1603,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             integ,
                             instance_id=inst,
                             oauth_client_key=oauth_client_key,
+                            existing_account_id=acct_id if existing_acct else "",
                         )
                     except ValueError as exc:
                         self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1634,12 +1638,25 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 token_auth_style = str(body.get("token_auth_style") or preset.get("token_auth_style") or "post").strip()
                 use_pkce = bool(body.get("use_pkce", preset.get("use_pkce", True)))
                 grant_agent_id = str(body.get("grant_agent_id") or "").strip()
+                explicit_label = str(body.get("label") or "").strip()
+                resolved_label = (
+                    explicit_label
+                    or str((existing_acct or {}).get("label") or "").strip()
+                    or str((existing_up or {}).get("description") or "").strip()
+                    or f"{preset.get('name') or integ} ({inst})"
+                )
+                upstream_description = (
+                    explicit_label
+                    or str((existing_up or {}).get("description") or "").strip()
+                    or resolved_label
+                )
                 state, _, challenge = ctx.oauth_flows.create(
                     {
                         "account_id": acct_id,
                         "integration_id": integ,
                         "instance_id": inst,
-                        "label": str(body.get("label") or f"{preset.get('name') or integ} ({inst})"),
+                        "label": resolved_label,
+                        "upstream_description": upstream_description,
                         "token_url": tok_url,
                         "client_id": client_id,
                         "client_secret": client_secret,
