@@ -304,6 +304,56 @@ class TestOAuthOnboarding(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_google_colab_manifest_preset_and_timeout_hydration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctx = SignetContext(data_dir=Path(tmp_dir))
+            ctx.store.upsert_account(
+                account_id="google-workspace-sable-house",
+                provider="google-workspace",
+                label="Sable Workspace",
+                auth_type="oauth2",
+                secrets_dict={
+                    "access_token": "ya29.ws-token",
+                    "client_id": "12345.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-secret",
+                },
+            )
+            server = create_server("127.0.0.1", 0, ctx)
+            hub_port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{hub_port}"
+            try:
+                manifest = ctx.registry.get("google-colab")
+                self.assertIsNotNone(manifest)
+                self.assertEqual(manifest["default_transport"]["url"], "https://colaboratory.googleapis.com/mcp")
+                self.assertEqual(manifest["default_transport"]["timeout"], 180)
+                self.assertIn("https://www.googleapis.com/auth/colaboratory", manifest["auth"]["default_scopes"])
+
+                st, body = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
+                self.assertEqual(st, 200)
+                colab = next(p for p in body["providers"] if p["id"] == "google-colab")
+                self.assertTrue(colab["configured"])
+                self.assertEqual(colab["credential_source"], "vault_account")
+
+                st, up_res = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/upstreams",
+                    {
+                        "integration_id": "google-colab",
+                        "instance_id": "sable-house",
+                        "account_id": "google-workspace-sable-house",
+                    },
+                )
+                self.assertEqual(st, 200)
+                up = up_res["upstream"]
+                self.assertEqual(up["transport"], "http")
+                self.assertEqual(up["config"]["url"], "https://colaboratory.googleapis.com/mcp")
+                self.assertEqual(up["config"]["timeout"], 180)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

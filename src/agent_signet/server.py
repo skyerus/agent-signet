@@ -1737,6 +1737,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         }
                     elif default_t.get("url"):
                         cfg = {"url": default_t["url"]}
+                        if default_t.get("timeout") is not None:
+                            cfg["timeout"] = default_t["timeout"]
+                        if isinstance(default_t.get("headers"), dict) and default_t["headers"]:
+                            cfg["headers"] = dict(default_t["headers"])
                 up = ctx.store.upsert_upstream(
                     integration_id=integ,
                     instance_id=inst,

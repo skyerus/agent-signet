@@ -321,7 +321,18 @@ def _cmd_add_upstream(args: argparse.Namespace) -> int:
         manifest = ctx.registry.get(args.integration)
         default_t = (manifest or {}).get("default_transport") or {}
         transport = args.transport or str(default_t.get("type") or "http")
-        cfg = json.loads(args.config_json) if args.config_json else ({} if not default_t.get("url") else {"url": default_t["url"]})
+        if args.config_json:
+            cfg = json.loads(args.config_json)
+        elif transport == "stdio" and default_t.get("command"):
+            cfg = {"command": default_t["command"], "args": list(default_t.get("args") or [])}
+        elif default_t.get("url"):
+            cfg = {"url": default_t["url"]}
+            if default_t.get("timeout") is not None:
+                cfg["timeout"] = default_t["timeout"]
+            if isinstance(default_t.get("headers"), dict) and default_t["headers"]:
+                cfg["headers"] = dict(default_t["headers"])
+        else:
+            cfg = {}
         up = ctx.store.upsert_upstream(
             integration_id=args.integration,
             instance_id=args.instance,
