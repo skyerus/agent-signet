@@ -1,7 +1,16 @@
 {
   "id": "supabase",
   "display_name": "Supabase",
+  "protocol": "mcp",
   "category": "databases",
-  "description": "Supabase Postgres databases, migrations, edge functions, and branches.",
-  "policy": "Allow read-only schema/table/log inspection. Require clear user intent for SQL writes, migrations, or branch operations; escalate destructive DDL or deletes unless explicitly confirmed."
+  "description": "Supabase Postgres databases, migrations, Edge Functions, branches, notebooks, and secretless Supabase Storage file transfers.",
+  "auth": {
+    "type": "bearer",
+    "provider": "supabase"
+  },
+  "default_transport": {
+    "type": "http",
+    "url": "https://mcp.supabase.com/mcp?features=docs,account,database,debugging,development,functions,branching,feedback,notebooks,storage"
+  },
+  "plain_english_guidance": "Allow read-only schema, table, extension, migration, log, advisor, Edge Function, branch, notebook, Storage bucket/object listing, and short-lived signed download URLs freely. Require clear user intent for SQL writes, migrations, Edge Function deployments, branch mutations, Storage config updates, or minting Storage upload sessions (storage_create_upload_session). Escalate destructive DDL, branch deletions, or Storage object deletions (storage_delete_object) unless explicitly confirmed."
 }
