@@ -516,6 +516,27 @@ def _cmd_guard(args: argparse.Namespace) -> int:
             print(json.dumps({"hot_swapped": False, "saved_to_file": True, "judge": updated.to_public_dict()}, indent=2))
         return 0
 
+    if args.guard_cmd == "mcp-list":
+        eng = LocalGuardEngine(config_path=cfg_path)
+        print(json.dumps({"config_path": str(cfg_path), "allowed_mcp_servers": eng.get_allowed_mcp_servers()}, indent=2))
+        return 0
+
+    if args.guard_cmd == "allow-mcp":
+        eng = LocalGuardEngine(config_path=cfg_path)
+        try:
+            servers = eng.allow_mcp_server(args.server)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"config_path": str(cfg_path), "allowed_mcp_servers": servers}, indent=2))
+        return 0
+
+    if args.guard_cmd == "disallow-mcp":
+        eng = LocalGuardEngine(config_path=cfg_path)
+        servers = eng.disallow_mcp_server(args.server)
+        print(json.dumps({"config_path": str(cfg_path), "allowed_mcp_servers": servers}, indent=2))
+        return 0
+
     return 1
 
 
@@ -988,6 +1009,11 @@ def main(argv: list[str] | None = None) -> int:
     p_gjset = g_sub.add_parser("judge-set", help="Hot-swap local guard judge provider/model")
     p_gjset.add_argument("--provider", required=True)
     p_gjset.add_argument("--model", default="")
+    g_sub.add_parser("mcp-list", help="List user-whitelisted local MCP servers in guard.json")
+    p_gmallow = g_sub.add_parser("allow-mcp", help="Whitelist a trusted local MCP server for <1ms Stage A auto-approval")
+    p_gmallow.add_argument("server", help="MCP server name (e.g. pique-world)")
+    p_gmdis = g_sub.add_parser("disallow-mcp", help="Remove an MCP server from guard.json allowlist")
+    p_gmdis.add_argument("server", help="MCP server name to remove")
     p_guard.set_defaults(func=_cmd_guard)
 
     p_conn = sub.add_parser("connect", help="Auto-discover and wire Agent Signet MCP + hooks into local harnesses")
