@@ -1592,8 +1592,18 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 tok_url = str(body.get("token_url") or preset.get("token_url") or "").strip()
                 client_id = str(body.get("client_id") or "").strip()
                 client_secret = str(body.get("client_secret") or "").strip()
+                oauth_client_key = str(body.get("oauth_client_key") or "").strip()
                 if not client_id and integ:
-                    res_cid, res_csec, _ = resolve_oauth_client_credentials(ctx, integ)
+                    try:
+                        res_cid, res_csec, _ = resolve_oauth_client_credentials(
+                            ctx,
+                            integ,
+                            instance_id=inst,
+                            oauth_client_key=oauth_client_key,
+                        )
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
                     client_id = res_cid
                     if not client_secret:
                         client_secret = res_csec

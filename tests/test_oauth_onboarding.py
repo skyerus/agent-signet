@@ -354,6 +354,100 @@ class TestOAuthOnboarding(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_oauth_client_choices_instance_match_and_explicit_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctx = SignetContext(data_dir=Path(tmp_dir))
+            ctx.store.upsert_account(
+                account_id="google-workspace-personal",
+                provider="google-workspace",
+                label="Skye Personal Workspace",
+                auth_type="oauth2",
+                secrets_dict={
+                    "access_token": "ya29.personal",
+                    "client_id": "111111111111-personal.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-personal-secret",
+                },
+            )
+            ctx.store.upsert_account(
+                account_id="google-workspace-sable-house",
+                provider="google-workspace",
+                label="Sable House Workspace",
+                auth_type="oauth2",
+                secrets_dict={
+                    "access_token": "ya29.sable",
+                    "client_id": "222222222222-sablehouse.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-sable-secret",
+                },
+            )
+            server = create_server("127.0.0.1", 0, ctx)
+            hub_port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{hub_port}"
+            try:
+                st, provs = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
+                self.assertEqual(st, 200)
+                self.assertNotIn("GOCSPX-personal-secret", json.dumps(provs))
+                self.assertNotIn("GOCSPX-sable-secret", json.dumps(provs))
+                colab = next(p for p in provs["providers"] if p["id"] == "google-colab")
+                choice_ids = [c["id"] for c in colab["available_clients"]]
+                self.assertEqual(
+                    choice_ids,
+                    ["vault:google-workspace-personal", "vault:google-workspace-sable-house"],
+                )
+
+                st, ov = _admin_req(base_url, ctx.admin_token, "/admin/api/mobile/overview")
+                self.assertEqual(st, 200)
+                self.assertNotIn("GOCSPX-sable-secret", json.dumps(ov))
+                cat_colab = next(c for c in ov["catalog"] if c["id"] == "google-colab")
+                self.assertEqual(len(cat_colab["available_clients"]), 2)
+
+                # Auto-match instance_id="sable-house" -> selects sable-house OAuth client
+                st, start_auto = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/oauth/start",
+                    {
+                        "integration_id": "google-colab",
+                        "instance_id": "sable-house",
+                        "redirect_uri": "https://connect.sablehouse.studio/signet/oauth/callback",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertIn("222222222222-sablehouse.apps.googleusercontent.com", start_auto["authorize_url"])
+
+                # Explicit oauth_client_key overrides default even for a custom instance slug
+                st, start_explicit = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/oauth/start",
+                    {
+                        "integration_id": "google-colab",
+                        "instance_id": "gpu-lab",
+                        "oauth_client_key": "vault:google-workspace-sable-house",
+                        "redirect_uri": "https://connect.sablehouse.studio/signet/oauth/callback",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertIn("222222222222-sablehouse.apps.googleusercontent.com", start_explicit["authorize_url"])
+
+                # Unknown oauth_client_key fails closed with 400
+                st, start_bad = _admin_req(
+                    base_url,
+                    ctx.admin_token,
+                    "/admin/api/oauth/start",
+                    {
+                        "integration_id": "google-colab",
+                        "instance_id": "gpu-lab",
+                        "oauth_client_key": "vault:nonexistent",
+                        "redirect_uri": "https://connect.sablehouse.studio/signet/oauth/callback",
+                    },
+                )
+                self.assertEqual(st, 400)
+                self.assertFalse(start_bad["ok"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
