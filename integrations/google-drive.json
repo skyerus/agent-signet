@@ -3,7 +3,7 @@
   "display_name": "Google Drive",
   "protocol": "mcp",
   "category": "storage",
-  "description": "Google Drive integration supporting search, read/export, folders, resumable file uploads, and link/email sharing.",
+  "description": "Google Drive integration supporting search, read/export, secretless binary downloads, folders, resumable file uploads, and link/email sharing.",
   "auth": {
     "type": "oauth2",
     "provider": "google",

@@ -22,6 +22,15 @@ from urllib.parse import parse_qs, urlparse
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers
 from .browser import HAS_PIL, BrowserJudgeEngine, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
 from .crypto import SecretBox, load_or_create_master_key
+from .drive_downloads import (
+    DRIVE_DOWNLOAD_PATH_PREFIX,
+    STREAM_CHUNK_SIZE,
+    DriveDownloadAuthError,
+    _extract_bearer_secrets,
+    _redact_secrets,
+    build_content_disposition,
+    is_google_drive_upstream,
+)
 from .escalations import EscalationManager
 from .guard import PriorDenialMemory
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
@@ -161,7 +170,7 @@ class SignetContext:
         self.judge = AlignmentJudge(resolved_judge)
         self.browser = BrowserJudgeEngine(self.judge)
 
-        self.upstreams = UpstreamManager(self.store, data_dir=data_dir)
+        self.upstreams = UpstreamManager(self.store, data_dir=data_dir, secret_box=self.secret_box)
         self.escalations = EscalationManager(self.store)
         self.purchases = PurchaseMandateManager(self.store, self.leases)
         self.denials = PriorDenialMemory(persist_path=data_dir / "hub_denials.json")
@@ -232,6 +241,106 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
         def _bearer_token(self) -> str:
             auth = self.headers.get("Authorization") or ""
             return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+        def _request_base_url(self) -> str:
+            env_public = os.environ.get("SIGNET_PUBLIC_URL", "").strip().rstrip("/")
+            if env_public:
+                parsed_env = urlparse(env_public)
+                if parsed_env.scheme in ("http", "https") and parsed_env.netloc:
+                    return env_public
+            raw_proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            proto = raw_proto if raw_proto in ("http", "https") else "http"
+            raw_host = (
+                (self.headers.get("X-Forwarded-Host") or "").split(",", 1)[0].strip()
+                or (self.headers.get("Host") or "").strip()
+            )
+            if not raw_host or any(ch in raw_host for ch in (" ", "\t", "\r", "\n", "/", "\\", "@", "?", "#")):
+                srv_port = int(self.server.server_address[1])
+                raw_host = f"127.0.0.1:{srv_port}"
+            return f"{proto}://{raw_host}"
+
+        def _handle_drive_download(self, raw_token: str) -> None:
+            try:
+                grant = ctx.upstreams.drive_downloads.verify_download_token(raw_token)
+            except DriveDownloadAuthError as exc:
+                self._send_json(exc.status, {"error": exc.message})
+                return
+
+            upstream = ctx.store.get_upstream(grant.upstream_id)
+            if (
+                not upstream
+                or str(upstream.get("account_id") or "") != grant.account_id
+                or not is_google_drive_upstream(upstream)
+            ):
+                self._send_json(403, {"error": "Download link is no longer valid for this account."})
+                return
+
+            if grant.agent_id:
+                agent_row = ctx.store.get_agent(grant.agent_id)
+                if not agent_row or not agent_row.get("active"):
+                    self._send_json(403, {"error": "Download link has been revoked."})
+                    return
+
+            vault_headers = ctx.upstreams.resolve_account_headers(grant.account_id)
+            secrets_list = _extract_bearer_secrets(vault_headers)
+            try:
+                upstream_resp = ctx.upstreams.drive_downloads.open_upstream_stream(
+                    grant,
+                    vault_headers=vault_headers,
+                    range_header=self.headers.get("Range"),
+                )
+            except DriveDownloadAuthError as exc:
+                self._send_json(exc.status, {"error": exc.message})
+                return
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                safe_err = _redact_secrets(err_body, secrets_list)
+                status = exc.code if exc.code in (400, 403, 404, 416) else 502
+                self._send_json(status, {"error": f"Google Drive download failed (HTTP {exc.code}): {safe_err}"})
+                return
+            except Exception as exc:
+                safe_err = _redact_secrets(str(exc), secrets_list)
+                self._send_json(502, {"error": f"Google Drive download error: {safe_err}"})
+                return
+
+            try:
+                with upstream_resp:
+                    resp_status = int(getattr(upstream_resp, "status", 200) or 200)
+                    ctype = (upstream_resp.headers.get("Content-Type") or grant.mime_type or "application/octet-stream").strip()
+                    clen = (upstream_resp.headers.get("Content-Length") or "").strip()
+                    crange = (upstream_resp.headers.get("Content-Range") or "").strip()
+                    aranges = (upstream_resp.headers.get("Accept-Ranges") or "").strip()
+
+                    self.send_response(resp_status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Disposition", build_content_disposition(grant.filename))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    if crange:
+                        self.send_header("Content-Range", crange)
+                    if aranges:
+                        self.send_header("Accept-Ranges", aranges)
+                    if clen and clen.isdigit():
+                        self.send_header("Content-Length", clen)
+                    else:
+                        # HTTP/1.1 without Content-Length requires explicit connection close for clean EOF.
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
+                    self.end_headers()
+
+                    while True:
+                        chunk = upstream_resp.read(STREAM_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _require_admin(self) -> bool:
             tok = self._bearer_token()
@@ -348,6 +457,11 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             if path == "/oauth/callback":
                 self._handle_oauth_callback(qs)
+                return
+
+            if path.startswith(DRIVE_DOWNLOAD_PATH_PREFIX):
+                raw_token = path[len(DRIVE_DOWNLOAD_PATH_PREFIX):]
+                self._handle_drive_download(raw_token)
                 return
 
             if path == "/healthz":
@@ -1455,7 +1569,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
 
                 try:
-                    result = ctx.upstreams.call_tool(upstream, addr.tool, args)
+                    result = ctx.upstreams.call_tool(
+                        upstream,
+                        addr.tool,
+                        args,
+                        request_base_url=self._request_base_url(),
+                        agent_id=agent["id"],
+                    )
                     latency = int((time.monotonic() - t0) * 1000)
                     ctx.store.record_audit(agent["id"], "mcp_call", uri, "allow", "Executed upstream", policy.tier, latency, args)
                     self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": result})

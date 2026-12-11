@@ -3,7 +3,7 @@
   "display_name": "Google Workspace (Global Google Suite)",
   "protocol": "mcp",
   "category": "productivity",
-  "description": "Unified Google Workspace & Google APIs integration covering Drive (with resumable uploads & sharing), Docs, Sheets, Calendar, Tasks, and generic googleapis.com endpoints.",
+  "description": "Unified Google Workspace & Google APIs integration covering Drive (with secretless binary downloads, resumable uploads & sharing), Docs, Sheets, Calendar, Tasks, and generic googleapis.com endpoints.",
   "auth": {
     "type": "oauth2",
     "provider": "google",
