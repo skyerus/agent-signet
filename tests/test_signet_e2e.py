@@ -1521,7 +1521,7 @@ for line in sys.stdin:
         )
         self.assertEqual(status, 200)
         tools = {t["name"]: t for t in list_res["result"]["tools"]}
-        for ro in ("drive_list_files", "drive_get_file", "drive_read_text", "docs_get", "sheets_read_range", "calendar_list_events", "google_api_get"):
+        for ro in ("drive_list_files", "drive_get_file", "drive_read_text", "drive_create_download_session", "docs_get", "sheets_read_range", "calendar_list_events", "google_api_get"):
             wire = f"google-workspace__personal__{ro}"
             self.assertIn(wire, tools)
             self.assertTrue(tools[wire]["annotations"]["readOnlyHint"], wire)
@@ -1543,6 +1543,7 @@ for line in sys.stdin:
         )
         self.assertEqual(status, 200)
         drv_tools = {t["name"] for t in drv_list["result"]["tools"]}
+        self.assertIn("google-drive__personal__drive_create_download_session", drv_tools)
         self.assertIn("google-drive__personal__drive_create_upload_session", drv_tools)
         self.assertIn("google-drive__personal__drive_share_file", drv_tools)
         self.assertNotIn("google-drive__personal__calendar_create_event", drv_tools)

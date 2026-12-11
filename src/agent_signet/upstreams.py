@@ -16,6 +16,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .crypto import SecretBox
+from .drive_downloads import (
+    DriveDownloadManager,
+    get_drive_download_tool_spec,
+    is_google_drive_upstream,
+)
 from .storage import SignetStore
 from .supabase_tools import (
     SupabaseStorageManager,
@@ -132,6 +138,7 @@ class UpstreamManager:
         data_dir: Path | None = None,
         stdio_idle_ttl_seconds: float | None = None,
         schema_cache_ttl_seconds: float = 3600.0,
+        secret_box: SecretBox | None = None,
     ) -> None:
         self._store = store
         self._runtime_dir = (data_dir / "runtime") if data_dir is not None else None
@@ -141,6 +148,7 @@ class UpstreamManager:
         self._http_sessions: dict[str, str] = {}
         self._tool_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._supabase_storage = SupabaseStorageManager()
+        self.drive_downloads = DriveDownloadManager(secret_box or store._box)
         self._lock = threading.Lock()
         self._id_lock = threading.Lock()
         self._rpc_id = 1
@@ -370,6 +378,11 @@ class UpstreamManager:
                     persisted_names = {str(t.get("name") or "") for t in persisted if isinstance(t, dict)}
                     if not expected.issubset(persisted_names):
                         persisted = None
+                if persisted is not None and is_google_drive_upstream(upstream):
+                    expected = self.drive_downloads.expected_tool_names(upstream)
+                    persisted_names = {str(t.get("name") or "") for t in persisted if isinstance(t, dict)}
+                    if not expected.issubset(persisted_names):
+                        persisted = None
                 if persisted is not None:
                     by_name = {str(t.get("name") or ""): t for t in persisted if isinstance(t, dict)}
                     with self._lock:
@@ -394,6 +407,14 @@ class UpstreamManager:
                     if st["name"] not in seen_names:
                         tools.append(st)
                         seen_names.add(st["name"])
+        if is_google_drive_upstream(upstream):
+            dl_tools = self.drive_downloads.list_tools(upstream)
+            if dl_tools:
+                seen_names = {str(t.get("name") or "") for t in tools if isinstance(t, dict)}
+                for dt in dl_tools:
+                    if dt["name"] not in seen_names:
+                        tools.append(dt)
+                        seen_names.add(dt["name"])
         by_name = {str(t.get("name") or ""): t for t in tools if isinstance(t, dict)}
         with self._lock:
             self._tool_cache[uid] = (time.monotonic() + 300.0, by_name)
@@ -419,6 +440,10 @@ class UpstreamManager:
             storage_spec = get_supabase_storage_tool_spec(tool_name)
             if storage_spec is not None:
                 return storage_spec
+        if upstream_id.startswith(("google-workspace/", "google-drive/")):
+            drive_spec = get_drive_download_tool_spec(tool_name)
+            if drive_spec is not None:
+                return drive_spec
         now = time.monotonic()
         with self._lock:
             cached = self._tool_cache.get(upstream_id)
@@ -452,7 +477,29 @@ class UpstreamManager:
         m = re.search(r"https://[a-z0-9-]+\.supabase\.co\b", text, re.IGNORECASE)
         return m.group(0) if m else ""
 
-    def call_tool(self, upstream: dict[str, Any], tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
+    def resolve_account_headers(self, account_id: str | None, *, fallback_url: str = "") -> dict[str, str]:
+        """Resolve freshly refreshed Vault auth headers strictly inside Hub RAM."""
+        vault_headers, _ = self._resolve_account_auth(account_id, fallback_url=fallback_url)
+        return vault_headers
+
+    def call_tool(
+        self,
+        upstream: dict[str, Any],
+        tool_name: str,
+        tool_args: dict[str, Any],
+        *,
+        request_base_url: str = "",
+        agent_id: str = "",
+    ) -> dict[str, Any]:
+        if is_google_drive_upstream(upstream) and self.drive_downloads.handles_tool(tool_name):
+            vault_headers = self.resolve_account_headers(upstream.get("account_id"))
+            return self.drive_downloads.create_download_session(
+                upstream,
+                tool_args,
+                vault_headers=vault_headers,
+                public_base_url=request_base_url,
+                agent_id=agent_id,
+            )
         if upstream.get("integration_id") == "supabase" and self._supabase_storage.handles_tool(tool_name):
             cfg = upstream.get("config") if isinstance(upstream.get("config"), dict) else {}
             acct_id = upstream.get("account_id")
