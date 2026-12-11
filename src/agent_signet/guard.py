@@ -367,6 +367,86 @@ def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> boo
     return any(hint in lower for hint in SAFE_READONLY_MCP_HINTS)
 
 
+_MCP_SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+DISALLOWED_ALLOWLIST_MCP_SERVERS = frozenset(
+    {
+        "agent-signet",
+        "agent_signet",
+        "chrome_devtools",
+        "chrome-devtools",
+        "cua_driver",
+        "cua-driver",
+        "riptide_hermes_browser",
+        "riptide-hermes-browser",
+    }
+)
+
+
+def validate_allowed_mcp_server_name(raw: str) -> str:
+    """Validate and normalize a local MCP server name for guard.json allowlisting."""
+    name = str(raw or "").strip().lower()
+    if not name or not _MCP_SERVER_NAME_RE.match(name):
+        raise ValueError(
+            "Invalid MCP server name (expected 1-64 chars of [a-z0-9_-], starting with a letter or digit)."
+        )
+    if name in DISALLOWED_ALLOWLIST_MCP_SERVERS or name.replace("_", "-") in DISALLOWED_ALLOWLIST_MCP_SERVERS:
+        raise ValueError(f"MCP server '{name}' cannot be added to allowed_mcp_servers.")
+    return name
+
+
+def normalize_allowed_mcp_servers(raw: Any) -> list[str]:
+    """Return a deduplicated, validated list of allowlisted local MCP server names."""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        try:
+            clean = validate_allowed_mcp_server_name(item)
+        except ValueError:
+            continue
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def match_allowed_mcp_server(tool_name: str, allowed_servers: list[str]) -> str | None:
+    """Return the matched allowlisted MCP server name if `tool_name` belongs to one."""
+    if not allowed_servers:
+        return None
+    low = (tool_name or "").strip().lower()
+    if not low.startswith("mcp_"):
+        return None
+
+    # Canonical double-underscore format: mcp__<server>__<tool>
+    if low.startswith("mcp__"):
+        parts = low[5:].split("__", 1)
+        if len(parts) == 2 and parts[0] and parts[1]:
+            server = parts[0]
+            if server in allowed_servers:
+                return server
+            alt = server.replace("_", "-")
+            if alt in allowed_servers:
+                return alt
+            alt_u = server.replace("-", "_")
+            if alt_u in allowed_servers:
+                return alt_u
+        return None
+
+    # Legacy single-underscore format: mcp_<server>_<tool>
+    rest = low[4:]
+    for srv in allowed_servers:
+        for variant in {srv, srv.replace("-", "_"), srv.replace("_", "-")}:
+            prefix = f"{variant}_"
+            if rest.startswith(prefix) and len(rest) > len(prefix):
+                return srv
+    return None
+
+
 class LocalGuardEngine:
     """Two-stage Codex-style local guardian reusing Agent Signet's AlignmentJudge."""
 
@@ -378,15 +458,62 @@ class LocalGuardEngine:
     ) -> None:
         self.config_path = config_path
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self._config_lock = threading.Lock()
+        self._config_mtime_ns: int | None = None
         persisted = self._load_persisted_config()
+        self._config_mtime_ns = self._stat_config_mtime_ns()
         resolved = judge_config if judge_config is not None else JudgeConfig.from_env(persisted=persisted.get("judge"))
         self.escalation_action = str(persisted.get("escalation_action") or escalation_action).strip().lower()
         if self.escalation_action not in ("deny", "ask"):
             self.escalation_action = "deny"
+        self.allowed_mcp_servers: list[str] = normalize_allowed_mcp_servers(persisted.get("allowed_mcp_servers"))
         self.judge = AlignmentJudge(resolved)
         self.browser = BrowserJudgeEngine(self.judge)
         self.denials = PriorDenialMemory(persist_path=config_path.with_name("guard_denials.json"))
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
+
+    def _stat_config_mtime_ns(self) -> int | None:
+        try:
+            return self.config_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _refresh_allowed_mcp_servers(self) -> list[str]:
+        """Hot-reload allowed_mcp_servers if protected guard.json changed on disk."""
+        mtime = self._stat_config_mtime_ns()
+        with self._config_lock:
+            if mtime != self._config_mtime_ns:
+                persisted = self._load_persisted_config()
+                self.allowed_mcp_servers = normalize_allowed_mcp_servers(persisted.get("allowed_mcp_servers"))
+                self._config_mtime_ns = mtime
+            return list(self.allowed_mcp_servers)
+
+    def get_allowed_mcp_servers(self) -> list[str]:
+        return self._refresh_allowed_mcp_servers()
+
+    def allow_mcp_server(self, server: str) -> list[str]:
+        clean = validate_allowed_mcp_server_name(server)
+        with self._config_lock:
+            existing = self._load_persisted_config()
+            servers = normalize_allowed_mcp_servers(existing.get("allowed_mcp_servers"))
+            if clean not in servers:
+                servers.append(clean)
+            existing["allowed_mcp_servers"] = servers
+            self.config_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            self.allowed_mcp_servers = servers
+            self._config_mtime_ns = self._stat_config_mtime_ns()
+            return list(servers)
+
+    def disallow_mcp_server(self, server: str) -> list[str]:
+        clean = str(server or "").strip().lower()
+        with self._config_lock:
+            existing = self._load_persisted_config()
+            servers = [s for s in normalize_allowed_mcp_servers(existing.get("allowed_mcp_servers")) if s != clean]
+            existing["allowed_mcp_servers"] = servers
+            self.config_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            self.allowed_mcp_servers = servers
+            self._config_mtime_ns = self._stat_config_mtime_ns()
+            return list(servers)
 
     def _load_persisted_config(self) -> dict[str, Any]:
         if not self.config_path.is_file():
@@ -502,6 +629,16 @@ class LocalGuardEngine:
                 "stage": "fast_path_readonly_mcp",
                 "reason": f"Read-only local MCP tool ({tool_name}) auto-approved.",
             }
+
+        # 5. Explicitly user-whitelisted local MCP servers from protected guard.json (hard rails above still enforced)
+        if not is_browser_tool(tool_name):
+            matched_server = match_allowed_mcp_server(tool_name, self._refresh_allowed_mcp_servers())
+            if matched_server:
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_allowed_mcp_server",
+                    "reason": f"User-whitelisted local MCP server ({matched_server}) auto-approved.",
+                }
 
         return None
 
@@ -791,6 +928,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                         "service": "agent-signet-guard",
                         "judge_provider": cfg.provider,
                         "judge_model": cfg.model,
+                        "allowed_mcp_servers": engine.get_allowed_mcp_servers(),
                     },
                 )
                 return
