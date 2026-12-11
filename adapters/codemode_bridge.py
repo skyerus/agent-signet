@@ -24,6 +24,7 @@ Env:
 from __future__ import annotations
 
 import ast
+from collections import deque
 import hashlib
 import http.client
 import json
@@ -491,7 +492,7 @@ class CodeModeBridge:
         force = bool(args.get("refresh"))
 
         tokens = [tok for tok in query.split() if tok]
-        matches: list[str] = []
+        matched_peers: list[str] = []
         matched_peer_scopes: set[str] = set()
 
         # Include matching network peers (by trait, OS, harness, name, or description)
@@ -524,40 +525,121 @@ class CodeModeBridge:
                 callable_txt = "callable" if p.get("callable") else "directory-only"
                 meta_txt = f" metadata={json.dumps(meta, ensure_ascii=True)[:160]}" if (meta and not p.get("callable")) else ""
                 desc = str(p.get("description") or "").strip()
-                matches.append(
+                matched_peers.append(
                     f"[peer] {p['scope']} ({p.get('name') or p['id']}) [{status}, {callable_txt}{os_txt}{harness_txt}{trait_txt}]"
                     + (f" — {desc}" if desc else "")
                     + meta_txt
                 )
-                if len(matches) >= limit:
-                    break
 
-        if len(matches) < limit:
+        selected_peers = matched_peers[:limit]
+        tool_slots = limit - len(selected_peers)
+
+        # Collect all matching downstream tools before truncating so multi-account queries
+        # diversify round-robin across matching accounts instead of saturating on the first one.
+        tiers: dict[tuple[int, int], dict[str, list[tuple[str, str, str, str, dict[str, Any]]]]] = {}
+        # scope_low -> [display_scope, total_count, best_score, first_seen_idx]
+        scope_meta: dict[str, list[Any]] = {}
+        total_tools = 0
+
+        if tool_slots > 0:
             for t in self.fetch_downstream_tools(force=force, upstream_filter=integ_filter):
                 wire = str(t.get("name") or "")
                 integ, inst, tool_name = self._parse_wire(wire)
                 scope = f"{integ}/{inst}"
-                if integ_filter and integ_filter not in scope.lower():
+                scope_low = scope.lower()
+                if integ_filter and integ_filter not in scope_low:
                     continue
                 desc = str(t.get("description") or "")
                 haystack = f"{scope} {tool_name} {desc}".lower()
+                peer_matched = scope_low in matched_peer_scopes
                 # Also surface tools belonging to a peer that matched by capability/trait
-                if tokens and scope.lower() not in matched_peer_scopes and not any(tok in haystack for tok in tokens):
-                    continue
+                if tokens:
+                    matched_toks = sum(1 for tok in tokens if tok in haystack)
+                    if matched_toks == 0 and not peer_matched:
+                        continue
+                    scope_hit = 1 if (peer_matched or any(tok in scope_low for tok in tokens)) else 0
+                    score = (max(matched_toks, 1 if peer_matched else 0), scope_hit)
+                else:
+                    score = (0, 0)
 
-                schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
-                props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-                required = set(schema.get("required") or [])
-                params = ", ".join(f"{k}{'' if k in required else '?'}" for k in list(props.keys())[:8])
-                ann = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
-                ro_label = "read-only" if ann.get("readOnlyHint") is True else "write/judged"
-                clean_desc = desc.split("] ", 1)[-1][:120]
-                matches.append(f"signet.call('{scope}:{tool_name}', {params}) [{ro_label}] — {clean_desc}")
-                if len(matches) >= limit:
+                total_tools += 1
+                meta_entry = scope_meta.get(scope_low)
+                if meta_entry is None:
+                    scope_meta[scope_low] = [scope if integ else "default", 1, score, len(scope_meta)]
+                else:
+                    meta_entry[1] += 1
+                    if score > meta_entry[2]:
+                        meta_entry[2] = score
+                tiers.setdefault(score, {}).setdefault(scope_low, []).append((scope_low, scope, tool_name, desc, t))
+
+        selected_tool_lines: list[str] = []
+        shown_per_scope: dict[str, int] = {}
+        if tool_slots > 0 and tiers:
+            for score in sorted(tiers.keys(), reverse=True):
+                buckets = tiers[score]
+                ordered_scopes = sorted(
+                    buckets.keys(),
+                    key=lambda s: (-scope_meta[s][2][0], -scope_meta[s][2][1], scope_meta[s][3]),
+                )
+                queues = [deque(buckets[s]) for s in ordered_scopes]
+                while len(selected_tool_lines) < tool_slots and queues:
+                    next_queues: list[deque[tuple[str, str, str, str, dict[str, Any]]]] = []
+                    for q in queues:
+                        if len(selected_tool_lines) >= tool_slots:
+                            break
+                        scope_low, scope, tool_name, desc, t = q.popleft()
+                        schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+                        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+                        required = set(schema.get("required") or [])
+                        params = ", ".join(f"{k}{'' if k in required else '?'}" for k in list(props.keys())[:8])
+                        ann = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
+                        ro_label = "read-only" if ann.get("readOnlyHint") is True else "write/judged"
+                        clean_desc = desc.split("] ", 1)[-1][:120]
+                        selected_tool_lines.append(f"signet.call('{scope}:{tool_name}', {params}) [{ro_label}] — {clean_desc}")
+                        shown_per_scope[scope_low] = shown_per_scope.get(scope_low, 0) + 1
+                        if q:
+                            next_queues.append(q)
+                    queues = next_queues
+                if len(selected_tool_lines) >= tool_slots:
                     break
 
+        matches = selected_peers + selected_tool_lines
+        truncated_peers = len(selected_peers) < len(matched_peers)
+        truncated_tools = len(selected_tool_lines) < total_tools
         if matches:
-            text = "\n".join(matches)
+            lines: list[str] = []
+            if truncated_peers or truncated_tools:
+                ordered_all_scopes = sorted(
+                    scope_meta.keys(),
+                    key=lambda s: (-scope_meta[s][2][0], -scope_meta[s][2][1], scope_meta[s][3]),
+                )
+                acct_summary = ", ".join(
+                    f"{scope_meta[s][0]} ({shown_per_scope.get(s, 0)}/{scope_meta[s][1]})"
+                    for s in ordered_all_scopes
+                )
+                n_accts = len(ordered_all_scopes)
+                acct_word = "account" if n_accts == 1 else "accounts"
+                if truncated_peers:
+                    header = (
+                        f"[Showing {len(selected_peers)} of {len(matched_peers)} matching peers "
+                        "— pass integration='<account>' or higher limit (max 60) to see more]"
+                    )
+                elif selected_peers:
+                    peer_word = "peer" if len(selected_peers) == 1 else "peers"
+                    header = (
+                        f"[Showing {len(selected_peers)} {peer_word} and {len(selected_tool_lines)} of {total_tools} matching tools "
+                        f"across {n_accts} {acct_word}: {acct_summary} "
+                        "— pass integration='<account>' or higher limit (max 60) to see more]"
+                    )
+                else:
+                    header = (
+                        f"[Showing {len(selected_tool_lines)} of {total_tools} matching tools "
+                        f"across {n_accts} {acct_word}: {acct_summary} "
+                        "— pass integration='<account>' or higher limit (max 60) to see more]"
+                    )
+                lines.append(header)
+            lines.extend(matches)
+            text = "\n".join(lines)
         else:
             scope_hint = f" in '{integ_filter}'" if integ_filter else ""
             text = (
