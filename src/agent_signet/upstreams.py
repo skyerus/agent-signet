@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
@@ -15,6 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from .storage import SignetStore
+from .supabase_tools import (
+    SupabaseStorageManager,
+    enrich_supabase_mcp_url,
+    get_supabase_storage_tool_spec,
+)
 
 
 @dataclass
@@ -133,6 +140,7 @@ class UpstreamManager:
         self._upstream_locks: dict[str, threading.Lock] = {}
         self._http_sessions: dict[str, str] = {}
         self._tool_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+        self._supabase_storage = SupabaseStorageManager()
         self._lock = threading.Lock()
         self._id_lock = threading.Lock()
         self._rpc_id = 1
@@ -357,6 +365,11 @@ class UpstreamManager:
             # Persistent SQLite schema cache avoids spawning cold stdio MCP servers just for search/discovery
             if self._schema_cache_ttl > 0 and upstream["transport"] != "builtin_demo":
                 persisted = self._store.get_cached_tools(uid, max_age_seconds=self._schema_cache_ttl)
+                if persisted is not None and upstream.get("integration_id") == "supabase":
+                    expected = self._supabase_storage.expected_tool_names(upstream)
+                    persisted_names = {str(t.get("name") or "") for t in persisted if isinstance(t, dict)}
+                    if not expected.issubset(persisted_names):
+                        persisted = None
                 if persisted is not None:
                     by_name = {str(t.get("name") or ""): t for t in persisted if isinstance(t, dict)}
                     with self._lock:
@@ -373,6 +386,14 @@ class UpstreamManager:
             tools = list((self._stdio_rpc(upstream, "tools/list", {})).get("tools") or [])
         else:
             raise ValueError(f"Unsupported upstream transport: {transport}")
+        if upstream.get("integration_id") == "supabase":
+            storage_tools = self._supabase_storage.list_tools(upstream)
+            if storage_tools:
+                seen_names = {str(t.get("name") or "") for t in tools if isinstance(t, dict)}
+                for st in storage_tools:
+                    if st["name"] not in seen_names:
+                        tools.append(st)
+                        seen_names.add(st["name"])
         by_name = {str(t.get("name") or ""): t for t in tools if isinstance(t, dict)}
         with self._lock:
             self._tool_cache[uid] = (time.monotonic() + 300.0, by_name)
@@ -389,10 +410,15 @@ class UpstreamManager:
                 self._tool_cache.pop(upstream_id, None)
             else:
                 self._tool_cache.clear()
+        self._supabase_storage.invalidate_cache(upstream_id)
         self._store.invalidate_cached_tools(upstream_id)
 
     def get_tool_metadata(self, upstream_id: str, tool_name: str) -> dict[str, Any] | None:
         """Look up downstream MCP tool annotations (e.g. readOnlyHint), caching tools/list briefly."""
+        if upstream_id.startswith("supabase/"):
+            storage_spec = get_supabase_storage_tool_spec(tool_name)
+            if storage_spec is not None:
+                return storage_spec
         now = time.monotonic()
         with self._lock:
             cached = self._tool_cache.get(upstream_id)
@@ -409,7 +435,42 @@ class UpstreamManager:
             cached = self._tool_cache.get(upstream_id)
             return cached[1].get(tool_name) if cached else None
 
+    def _fetch_supabase_project_url_via_mcp(self, upstream: dict[str, Any]) -> str:
+        """Fallback: ask the connected Supabase MCP upstream for its project URL."""
+        transport = upstream["transport"]
+        if transport == "http":
+            res = self._http_rpc(upstream, "tools/call", {"name": "get_project_url", "arguments": {}})
+        elif transport == "stdio":
+            res = self._stdio_rpc(upstream, "tools/call", {"name": "get_project_url", "arguments": {}})
+        else:
+            return ""
+        text = " ".join(
+            str(item.get("text") or "")
+            for item in (res.get("content") or [])
+            if isinstance(item, dict)
+        )
+        m = re.search(r"https://[a-z0-9-]+\.supabase\.co\b", text, re.IGNORECASE)
+        return m.group(0) if m else ""
+
     def call_tool(self, upstream: dict[str, Any], tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
+        if upstream.get("integration_id") == "supabase" and self._supabase_storage.handles_tool(tool_name):
+            cfg = upstream.get("config") if isinstance(upstream.get("config"), dict) else {}
+            acct_id = upstream.get("account_id")
+            vault_headers, vault_env = self._resolve_account_auth(acct_id, fallback_url=str(cfg.get("url") or ""))
+            acct_meta: dict[str, Any] = {}
+            if acct_id:
+                acct_row = self._store.get_account(acct_id, include_secrets=False)
+                if isinstance(acct_row, dict) and isinstance(acct_row.get("metadata"), dict):
+                    acct_meta = acct_row["metadata"]
+            return self._supabase_storage.call_tool(
+                upstream,
+                tool_name,
+                tool_args,
+                vault_headers=vault_headers,
+                vault_env=vault_env,
+                account_meta=acct_meta,
+                fetch_project_url_fn=lambda: self._fetch_supabase_project_url_via_mcp(upstream),
+            )
         transport = upstream["transport"]
         if transport == "builtin_demo":
             return self._get_demo(upstream["id"]).call_tool(tool_name, tool_args)
@@ -563,9 +624,47 @@ class UpstreamManager:
                 pass
         return sid
 
+    def _http_rpc_url(
+        self,
+        session_key: str,
+        url: str,
+        headers: dict[str, str],
+        method: str,
+        params: dict[str, Any],
+        timeout: float,
+    ) -> dict[str, Any]:
+        with self._lock:
+            sid = self._http_sessions.get(session_key, "")
+        if not sid:
+            try:
+                sid = self._ensure_http_session(session_key, url, headers, timeout)
+            except Exception:
+                sid = ""
+
+        call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
+        body = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params}
+        try:
+            result, new_sid = self._http_post_raw(url, call_headers, body, timeout)
+            if new_sid and new_sid != sid:
+                with self._lock:
+                    self._http_sessions[session_key] = new_sid
+            return result
+        except Exception:
+            # Session may have expired on the remote MCP server; re-initialize once and retry
+            sid = self._ensure_http_session(session_key, url, headers, timeout)
+            call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
+            result, _ = self._http_post_raw(url, call_headers, body, timeout)
+            return result
+
     def _http_rpc(self, upstream: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
         uid = upstream["id"]
         cfg = upstream["config"]
+        raw_url = str(cfg["url"])
+        target_url = (
+            enrich_supabase_mcp_url(raw_url, cfg)
+            if upstream.get("integration_id") == "supabase"
+            else raw_url
+        )
         timeout = float(cfg.get("timeout", 30))
         headers = {
             "Content-Type": "application/json",
@@ -573,31 +672,17 @@ class UpstreamManager:
             "User-Agent": "Agent-Signet/0.1",
         }
         headers.update(cfg.get("headers") or {})
-        vault_headers, _ = self._resolve_account_auth(upstream.get("account_id"), fallback_url=str(cfg.get("url") or ""))
+        vault_headers, _ = self._resolve_account_auth(upstream.get("account_id"), fallback_url=raw_url)
         headers.update(vault_headers)
 
-        with self._lock:
-            sid = self._http_sessions.get(uid, "")
-        if not sid:
-            try:
-                sid = self._ensure_http_session(uid, cfg["url"], headers, timeout)
-            except Exception:
-                sid = ""
-
-        call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
-        body = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params}
         try:
-            result, new_sid = self._http_post_raw(cfg["url"], call_headers, body, timeout)
-            if new_sid and new_sid != sid:
+            return self._http_rpc_url(f"{uid}|{target_url}", target_url, headers, method, params, timeout)
+        except urllib.error.HTTPError as exc:
+            if target_url != raw_url and exc.code == 400:
                 with self._lock:
-                    self._http_sessions[uid] = new_sid
-            return result
-        except Exception:
-            # Session may have expired on the remote MCP server; re-initialize once and retry
-            sid = self._ensure_http_session(uid, cfg["url"], headers, timeout)
-            call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
-            result, _ = self._http_post_raw(cfg["url"], call_headers, body, timeout)
-            return result
+                    self._http_sessions.pop(f"{uid}|{target_url}", None)
+                return self._http_rpc_url(f"{uid}|{raw_url}", raw_url, headers, method, params, timeout)
+            raise
 
     def _materialize_secret_files(self, uid: str, cfg: dict[str, Any], vault_env: dict[str, str]) -> dict[str, str]:
         """Write Vault-encrypted JSON/key blobs to Hub-only 0600 files when a stdio MCP requires a file path."""

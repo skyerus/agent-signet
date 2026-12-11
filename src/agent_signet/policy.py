@@ -331,6 +331,7 @@ def evaluate_rbac_and_tier(
         plain_policy = str(
             grant.get("plain_english")
             or (manifest or {}).get("plain_english_guidance")
+            or (manifest or {}).get("policy")
             or f"Agent is assigned access to {addr.upstream_id}; allow actions clearly aligned with the user's conversation."
         )
 
