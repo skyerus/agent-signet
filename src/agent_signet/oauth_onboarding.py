@@ -199,18 +199,85 @@ def _env_keys_for_provider(integration_id: str) -> list[str]:
     return prefixes
 
 
-def resolve_oauth_client_credentials(ctx: Any, integration_id: str) -> tuple[str, str, str]:
-    """Resolve (client_id, client_secret, source) for an integration from encrypted settings, env, or existing Vault accounts."""
+def _mask_client_id(client_id: str) -> str:
+    cid = str(client_id or "").strip()
+    if len(cid) <= 18:
+        return cid
+    return f"{cid[:10]}…{cid[-12:]}"
+
+
+def _infer_instance_hint(account_id: str, provider: str, upstreams: list[dict[str, Any]]) -> list[str]:
+    hints: list[str] = []
+    for up in upstreams:
+        if str(up.get("account_id") or "") == account_id:
+            inst = normalize_id(str(up.get("instance_id") or ""), "")
+            if inst and inst not in hints:
+                hints.append(inst)
+    aid = str(account_id or "").strip().lower()
+    prov = str(provider or "").strip().lower()
+    if prov and aid.startswith(f"{prov}-"):
+        suffix = normalize_id(aid[len(prov) + 1 :], "")
+        if suffix and suffix not in hints:
+            hints.append(suffix)
+    return hints
+
+
+def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict[str, Any]]:
+    """Collect deduplicated reusable OAuth app candidates for an integration or provider family."""
     integ = str(integration_id or "").strip().lower()
     if not integ:
-        return "", "", ""
+        return []
+
+    family = "google" if integ.startswith("google-") else integ
+    candidates: list[dict[str, Any]] = []
+    by_client_id: dict[str, dict[str, Any]] = {}
+
+    def _add_candidate(
+        *,
+        key: str,
+        label: str,
+        source: str,
+        client_id: str,
+        client_secret: str,
+        hints: list[str],
+    ) -> None:
+        cid = str(client_id or "").strip()
+        if not cid:
+            return
+        existing = by_client_id.get(cid)
+        if existing is not None:
+            for h in hints:
+                if h and h not in existing["instance_hints"]:
+                    existing["instance_hints"].append(h)
+            if not existing["instance_hint"] and existing["instance_hints"]:
+                existing["instance_hint"] = existing["instance_hints"][0]
+            if not existing["client_secret"] and client_secret:
+                existing["client_secret"] = client_secret
+            return
+        clean_hints = [h for h in hints if h]
+        item = {
+            "id": key,
+            "label": label,
+            "source": source,
+            "client_id": cid,
+            "client_secret": str(client_secret or ""),
+            "client_id_preview": _mask_client_id(cid),
+            "instance_hint": clean_hints[0] if clean_hints else "",
+            "instance_hints": clean_hints,
+        }
+        by_client_id[cid] = item
+        candidates.append(item)
 
     # 1. Encrypted OAuth client credentials saved via /admin/api/oauth/clients
     saved = ctx.store.get_setting("oauth_clients") or {}
     if isinstance(saved, dict):
         keys_to_try = [integ]
-        if integ.startswith("google-"):
-            keys_to_try.append("google")
+        if family == "google":
+            if "google" not in keys_to_try:
+                keys_to_try.append("google")
+            for k in sorted(saved.keys()):
+                if str(k).startswith("google-") and k not in keys_to_try:
+                    keys_to_try.append(str(k))
         for key in keys_to_try:
             entry = saved.get(key)
             if isinstance(entry, dict) and entry.get("client_id"):
@@ -224,32 +291,105 @@ def resolve_oauth_client_credentials(ctx: Any, integration_id: str) -> tuple[str
                         csec = ""
                 elif entry.get("client_secret"):
                     csec = str(entry.get("client_secret") or "")
-                if cid:
-                    return cid, csec, "saved_client"
+                preset_name = (OAUTH_PROVIDER_PRESETS.get(key) or {}).get("name") or key
+                _add_candidate(
+                    key=f"saved:{key}",
+                    label=f"Saved {preset_name} app",
+                    source="saved_client",
+                    client_id=cid,
+                    client_secret=csec,
+                    hints=[],
+                )
 
     # 2. Environment variables: SIGNET_OAUTH_<INTEGRATION>_CLIENT_ID / _CLIENT_SECRET
     for prefix in _env_keys_for_provider(integ):
         cid = os.environ.get(f"SIGNET_OAUTH_{prefix}_CLIENT_ID", "").strip()
         if cid:
             csec = os.environ.get(f"SIGNET_OAUTH_{prefix}_CLIENT_SECRET", "").strip()
-            return cid, csec, "env"
+            _add_candidate(
+                key=f"env:{prefix.lower()}",
+                label=f"Env {prefix} OAuth app",
+                source="env",
+                client_id=cid,
+                client_secret=csec,
+                hints=[],
+            )
 
-    # 3. Reuse existing OAuth app client_id / client_secret from an already-connected Vault account of same provider family
-    family = "google" if integ.startswith("google-") else integ
+    # 3. Reuse existing OAuth app client_id / client_secret from already-connected Vault accounts
+    upstreams = ctx.store.list_upstreams()
     for acct in ctx.store.list_accounts():
         prov = str(acct.get("provider") or "").strip().lower()
         if prov == integ or (family == "google" and prov.startswith("google-")):
+            aid = str(acct.get("id") or "")
             try:
-                full = ctx.store.get_account(str(acct["id"]), include_secrets=True) or {}
+                full = ctx.store.get_account(aid, include_secrets=True) or {}
                 sec = full.get("secrets") or {}
             except Exception:
                 continue
             cid = str((sec or {}).get("client_id") or "").strip()
             if cid:
                 csec = str((sec or {}).get("client_secret") or "").strip()
-                return cid, csec, "vault_account"
+                hints = _infer_instance_hint(aid, prov, upstreams)
+                raw_label = str(acct.get("label") or aid).strip()
+                if hints and hints[0].lower() not in raw_label.lower():
+                    label = f"{raw_label} ({hints[0]})"
+                else:
+                    label = raw_label
+                _add_candidate(
+                    key=f"vault:{aid}",
+                    label=label,
+                    source="vault_account",
+                    client_id=cid,
+                    client_secret=csec,
+                    hints=hints,
+                )
 
-    return "", "", ""
+    return candidates
+
+
+def list_oauth_client_choices(ctx: Any, integration_id: str) -> list[dict[str, Any]]:
+    """Return sanitized reusable OAuth app choices (never exposing raw client_secret)."""
+    out: list[dict[str, Any]] = []
+    for c in _collect_oauth_client_candidates(ctx, integration_id):
+        out.append(
+            {
+                "id": c["id"],
+                "label": c["label"],
+                "source": c["source"],
+                "client_id_preview": c["client_id_preview"],
+                "instance_hint": c["instance_hint"],
+            }
+        )
+    return out
+
+
+def resolve_oauth_client_credentials(
+    ctx: Any,
+    integration_id: str,
+    *,
+    instance_id: str = "",
+    oauth_client_key: str = "",
+) -> tuple[str, str, str]:
+    """Resolve (client_id, client_secret, source) for an integration from encrypted settings, env, or existing Vault accounts."""
+    candidates = _collect_oauth_client_candidates(ctx, integration_id)
+    if not candidates:
+        return "", "", ""
+
+    wanted_key = str(oauth_client_key or "").strip()
+    if wanted_key:
+        for c in candidates:
+            if c["id"] == wanted_key or c["id"] in (f"vault:{wanted_key}", f"saved:{wanted_key}"):
+                return c["client_id"], c["client_secret"], c["source"]
+        raise ValueError(f"Unknown oauth_client_key '{wanted_key}' for integration '{integration_id}'.")
+
+    norm_inst = normalize_id(instance_id, "") if str(instance_id or "").strip() else ""
+    if norm_inst:
+        for c in candidates:
+            if norm_inst in c["instance_hints"] or c["id"].endswith(f"-{norm_inst}") or c["id"].endswith(f":{norm_inst}"):
+                return c["client_id"], c["client_secret"], c["source"]
+
+    first = candidates[0]
+    return first["client_id"], first["client_secret"], first["source"]
 
 
 def save_oauth_client_credentials(
@@ -303,6 +443,7 @@ def list_oauth_providers_status(ctx: Any) -> dict[str, Any]:
     providers: list[dict[str, Any]] = []
     for pid, preset in OAUTH_PROVIDER_PRESETS.items():
         cid, _, source = resolve_oauth_client_credentials(ctx, pid)
+        available_clients = list_oauth_client_choices(ctx, pid)
         connected: list[dict[str, Any]] = []
         for up in upstreams_by_integ.get(pid, []):
             aid = str(up.get("account_id") or "")
@@ -325,6 +466,7 @@ def list_oauth_providers_status(ctx: Any) -> dict[str, Any]:
                 "default_scopes": preset["default_scopes"],
                 "configured": bool(cid),
                 "credential_source": source,
+                "available_clients": available_clients,
                 "connected_instances": connected,
             }
         )
@@ -504,6 +646,7 @@ def _infer_catalog_entry(
     auth_type_raw = str(auth.get("type") or "").strip().lower()
     supports_oauth = preset is not None or auth_type_raw == "oauth2"
     cid, _, cred_source = resolve_oauth_client_credentials(ctx, integ_id) if supports_oauth else ("", "", "")
+    available_clients = list_oauth_client_choices(ctx, integ_id) if supports_oauth else []
 
     if not supports_oauth:
         supports_token = auth_type_raw != "none"
@@ -565,6 +708,7 @@ def _infer_catalog_entry(
         "supports_oauth": supports_oauth,
         "oauth_configured": bool(cid),
         "oauth_credential_source": cred_source,
+        "available_clients": available_clients,
         "default_scopes": default_scopes,
         "supports_token": supports_token,
         "token_label": token_label,
