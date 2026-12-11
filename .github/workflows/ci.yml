@@ -4,23 +4,26 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
-        include_pillow: [false, true]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install optional vision dependency (Pillow)
-        if: matrix.include_pillow
-        run: python -m pip install --upgrade pip pillow
-      - name: Install editable package (zero-dep core)
-        run: python -m pip install -e .
-      - name: Run test suite
-        run: python -m unittest discover -s tests -v
+  guardrails:
+    uses: skyerus/ci/.github/workflows/guardrails.yml@d004955e9e3df2d0acb2d6412da806f2f84b7a85
+    with:
+      ci_ref: d004955e9e3df2d0acb2d6412da806f2f84b7a85
+      secret_allowlist_paths: "tests/"
+      pr_media_labels: "flagship,launch"
+
+  python-tests:
+    uses: skyerus/ci/.github/workflows/python-tests.yml@d004955e9e3df2d0acb2d6412da806f2f84b7a85
+    with:
+      working_directory: "."
+      pythonpath: "src"
+      discover_dir: "tests"
