@@ -1,0 +1,23 @@
+{
+  "id": "google-colab",
+  "display_name": "Google Colab",
+  "protocol": "mcp",
+  "category": "developer",
+  "description": "Official Google Colab remote MCP integration for provisioning CPU/GPU/TPU runtimes, managing sessions, and executing Python code.",
+  "auth": {
+    "type": "oauth2",
+    "provider": "google",
+    "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent",
+    "token_url": "https://oauth2.googleapis.com/token",
+    "default_scopes": [
+      "https://www.googleapis.com/auth/colaboratory",
+      "https://www.googleapis.com/auth/userinfo.email"
+    ]
+  },
+  "default_transport": {
+    "type": "http",
+    "url": "https://colaboratory.googleapis.com/mcp",
+    "timeout": 180
+  },
+  "plain_english_guidance": "Allow checking subscription, listing runtime specs, listing runtimes/sessions, and reading runtime status freely. Only allow creating runtimes (especially GPU/TPU runtimes that consume compute units), executing code, or deleting runtimes/sessions when clearly aligned with the user's conversation."
+}

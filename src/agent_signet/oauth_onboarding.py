@@ -82,6 +82,20 @@ OAUTH_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "use_pkce": True,
         "env_prefix": "GOOGLE",
     },
+    "google-colab": {
+        "id": "google-colab",
+        "name": "Google Colab",
+        "description": "Provision CPU/GPU/TPU Colab runtimes and execute Python code via official Colab MCP.",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "default_scopes": (
+            "https://www.googleapis.com/auth/colaboratory "
+            "https://www.googleapis.com/auth/userinfo.email"
+        ),
+        "token_auth_style": "post",
+        "use_pkce": True,
+        "env_prefix": "GOOGLE",
+    },
     "slack": {
         "id": "slack",
         "name": "Slack",
@@ -432,6 +446,10 @@ def complete_oauth_flow(
                 }
             elif default_t.get("url"):
                 ucfg = {"url": default_t["url"]}
+                if default_t.get("timeout") is not None:
+                    ucfg["timeout"] = default_t["timeout"]
+                if isinstance(default_t.get("headers"), dict) and default_t["headers"]:
+                    ucfg["headers"] = dict(default_t["headers"])
         up = ctx.store.upsert_upstream(
             integration_id=integ,
             instance_id=inst,
@@ -690,6 +708,10 @@ def connect_direct_integration(
         }
     elif default_t.get("url"):
         ucfg = {"url": default_t["url"]}
+        if default_t.get("timeout") is not None:
+            ucfg["timeout"] = default_t["timeout"]
+        if isinstance(default_t.get("headers"), dict) and default_t["headers"]:
+            ucfg["headers"] = dict(default_t["headers"])
         eff_transport = "http"
     else:
         raise ValueError(

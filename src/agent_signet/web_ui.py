@@ -833,6 +833,7 @@ DASHBOARD_HTML = """<!doctype html>
               <option value="google-workspace">Google Workspace — All Products (Drive, Docs, Sheets, Calendar, Tasks)</option>
               <option value="google-drive">Google Drive (OAuth2)</option>
               <option value="google-calendar">Google Calendar (OAuth2)</option>
+              <option value="google-colab">Google Colab (OAuth2 — Official Colab MCP)</option>
               <option value="google-gmail">Google Gmail (OAuth2)</option>
               <option value="github">GitHub (OAuth2)</option>
               <option value="freeagent">FreeAgent (OAuth2)</option>
@@ -1031,6 +1032,13 @@ const OAUTH_PRESETS = {
     auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
     token: 'https://oauth2.googleapis.com/token',
     scopes: 'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email',
+    style: 'post',
+  },
+  'google-colab': {
+    integ: 'google-colab',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
+    token: 'https://oauth2.googleapis.com/token',
+    scopes: 'https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/userinfo.email',
     style: 'post',
   },
   'google-gmail': {
