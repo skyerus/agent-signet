@@ -40,7 +40,7 @@ class TestConversationLedgerAndTiers(unittest.TestCase):
             "demo",
             "Demo",
             [{"integration": "demo-mail", "instance": "work", "hard_confirm": ["delete_permanently"]}],
-            assurance_tier="isolated_host",
+            assurance_tier="isolated",
         )
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.addCleanup(self.server.server_close)
@@ -164,8 +164,12 @@ class TestConversationLedgerAndTiers(unittest.TestCase):
         self.assertIn("closed", r_closed["reason"].lower())
 
     def test_assurance_tier_enforces_oob_hard_confirm_and_unverified_block(self):
-        # 1. sandboxed_workstation allows routine write, but hard_confirm NEVER bypasses via chat "yes"
-        self.ctx.store.update_agent_assurance_tier("demo", "sandboxed_workstation")
+        # 1. standard allows routine write, but hard_confirm NEVER bypasses via chat "yes"
+        updated = self.ctx.store.update_agent_assurance_tier("demo", "standard")
+        self.assertEqual(updated["assurance_tier"], "standard")
+        # Legacy aliases normalize cleanly
+        self.assertEqual(self.ctx.store.update_agent_assurance_tier("demo", "isolated_host")["assurance_tier"], "isolated")
+        self.assertEqual(self.ctx.store.update_agent_assurance_tier("demo", "sandboxed_workstation")["assurance_tier"], "standard")
         st_ok, r_ok = self._signed_post(
             "/v1/evaluate",
             {"tool_name": TOOL, "tool_args": ARGS, "conversation_id": "ws-1", "user_messages": [INTENT]},
@@ -173,7 +177,7 @@ class TestConversationLedgerAndTiers(unittest.TestCase):
         self.assertEqual(st_ok, 200)
         self.assertEqual(r_ok["decision"], "allow")
 
-        # Hard-confirm tool on sandboxed_workstation goes straight to hub_hold (out-of-band), not verbal chat retry
+        # Hard-confirm tool on standard goes straight to hub_hold (out-of-band), not verbal chat retry
         self.ctx.escalation_timeout = 0.25
         st_hc, r_hc = self._signed_post(
             "/v1/evaluate",

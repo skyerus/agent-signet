@@ -1490,14 +1490,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     self._send_json(200, _with_img_meta({"decision": "deny", "tier": "peer_disabled", "reason": msg, "tool_uri": parsed_addr.canonical_uri}))
                     return
             tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
-            assurance_tier = str(agent.get("assurance_tier") or "isolated_host").strip().lower()
+            assurance_tier = ctx.store.normalize_assurance_tier(agent.get("assurance_tier"))
             policy = evaluate_rbac_and_tier(
                 agent["grants"],
                 tool_name,
                 registry=ctx.registry,
                 tool_meta=tool_meta,
                 tool_args=tool_args,
-                confirm_destructive=(assurance_tier == "sandboxed_workstation"),
+                confirm_destructive=(assurance_tier == "standard"),
             )
             uri = policy.address.canonical_uri
 
@@ -1543,9 +1543,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             prior_denials = ctx.denials.recent(denial_key)
             has_prior_for_uri = any(d.get("tool_name") == uri for d in prior_denials)
 
-            # On sandboxed_workstation (shared-UID Mac), hard_confirm / destructive tools MUST NOT
+            # On standard (shared-UID workstation), hard_confirm / destructive tools MUST NOT
             # be bypassed by a verbal chat reply; they require out-of-band Touch ID or hub_hold.
-            require_oob_confirm = policy.tier == "hard_confirm" and assurance_tier == "sandboxed_workstation"
+            require_oob_confirm = policy.tier == "hard_confirm" and assurance_tier == "standard"
 
             def _build_judge_policy(base_policy: str, *, hard_confirm_retry: bool = False) -> str:
                 parts = [base_policy]
@@ -2208,7 +2208,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         description=str(body.get("description") or ""),
                         escalation_mode=str(body.get("escalation_mode") or "conversational_deny"),
                         enforce_lease=bool(body.get("enforce_lease", True)),
-                        assurance_tier=str(body.get("assurance_tier") or "isolated_host"),
+                        assurance_tier=str(body.get("assurance_tier") or "isolated"),
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})

@@ -69,7 +69,7 @@ class TestTouchIdApproval(unittest.TestCase):
             "mac-agent",
             "Mac Agent",
             [{"integration": "demo-mail", "instance": "work", "hard_confirm": ["delete_permanently"]}],
-            assurance_tier="sandboxed_workstation",
+            assurance_tier="standard",
         )
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.addCleanup(self.server.server_close)
@@ -117,7 +117,7 @@ class TestTouchIdApproval(unittest.TestCase):
         )
         self.assertEqual(st_reg, 200, reg)
 
-        # 1. Trigger hard_confirm delete from sandboxed_workstation with touchid_capable=True
+        # 1. Trigger hard_confirm delete from standard with touchid_capable=True
         st_ev, ev = self._post(
             "/v1/evaluate",
             {

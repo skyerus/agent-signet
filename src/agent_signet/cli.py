@@ -1239,14 +1239,24 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--description", default="")
     p_ag.add_argument("--grants-json", required=True)
     p_ag.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
-    p_ag.add_argument("--assurance-tier", default="isolated_host", choices=["isolated_host", "sandboxed_workstation", "unverified"])
+    p_ag.add_argument(
+        "--assurance-tier",
+        default="isolated",
+        choices=["unverified", "standard", "isolated", "sandboxed_workstation", "isolated_host"],
+        metavar="{unverified,standard,isolated}",
+    )
     p_ag.add_argument("--no-enforce-lease", action="store_true")
     p_ag.add_argument("--store-keychain", nargs="?", const="", default=None, metavar="ACCOUNT", help="Store token in OS Keychain/DPAPI (default account: agent id) instead of printing it")
     p_ag.set_defaults(func=_cmd_create_agent)
 
-    p_tier = sub.add_parser("set-assurance-tier", help="Set an agent's Hub assurance tier (isolated_host | sandboxed_workstation | unverified)")
+    p_tier = sub.add_parser("set-assurance-tier", help="Set an agent's Hub protection tier (unverified | standard | isolated)")
     p_tier.add_argument("--id", required=True)
-    p_tier.add_argument("--tier", required=True, choices=["isolated_host", "sandboxed_workstation", "unverified"])
+    p_tier.add_argument(
+        "--tier",
+        required=True,
+        choices=["unverified", "standard", "isolated", "sandboxed_workstation", "isolated_host"],
+        metavar="{unverified,standard,isolated}",
+    )
     p_tier.set_defaults(func=_cmd_set_assurance_tier)
 
     p_host = sub.add_parser("export-host-key", help="Export a signing key for an isolated trusted host only")
