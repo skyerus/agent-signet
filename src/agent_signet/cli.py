@@ -905,10 +905,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 host_key_file=host_key_file,
             )
             hook_entry["PreInvocation"] = [
-                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+                {"type": "command", "command": intent_cmd, "timeout": 10}
             ]
             hook_entry["Stop"] = [
-                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+                {"type": "command", "command": intent_cmd, "timeout": 10}
             ]
         if guard_url:
             hook_entry["PostToolUse"] = [
