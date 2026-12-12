@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_signet.alignment import JudgeConfig
 from agent_signet.server import SignetContext, create_server
+from host_fixture import evaluation_headers, use_host
 
 
 def http_json(url: str, payload: dict | None = None, token: str = "", method: str | None = None) -> tuple[int, dict]:
@@ -29,6 +30,7 @@ def http_json(url: str, payload: dict | None = None, token: str = "", method: st
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    headers.update(evaluation_headers(url, data))
     req = urllib.request.Request(url, data=data, headers=headers, method=req_method)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -171,8 +173,8 @@ for line in sys.stdin:
 
         # get_and_charge_card has readOnlyHint=False -> MUST NOT fast-pass despite 'get_' prefix!
         _, r2 = http_json(f"{self.base_url}/v1/evaluate", {"tool_name": "acme-crm__prod__get_and_charge_card", "tool_args": {}, "user_messages": []}, token=tok)
-        self.assertEqual(r2["decision"], "ask")
-        self.assertEqual(r2["tier"], "alignment_judge:heuristic")
+        self.assertEqual(r2["decision"], "deny")
+        self.assertEqual(r2["tier"], "unverified_intent")
 
     def test_runtime_hot_swappable_judge_config_persists(self) -> None:
         status, swapped = http_json(
@@ -203,6 +205,7 @@ for line in sys.stdin:
         self.assertEqual(self.ctx.store.get_account("google-personal", include_secrets=True)["secrets"]["access_token"], "ya29.SUPER_SECRET_ACCESS")
 
     def test_fail_closed_single_use_lease_and_replay_protection(self) -> None:
+        use_host(self, "vps-hermes")
         args = {"to": "alex@example.com", "subject": "Friday", "body": "2pm works!"}
         _, direct = http_json(
             f"{self.base_url}/mcp",
@@ -238,6 +241,7 @@ for line in sys.stdin:
         self.assertTrue(replay["result"].get("isError"))
 
     def test_pretool_hook_prompt_injection_and_recursion_guard(self) -> None:
+        use_host(self, "vps-hermes")
         transcript = self.data_dir / "session.jsonl"
         transcript.write_text(
             "\n".join(
@@ -276,7 +280,7 @@ for line in sys.stdin:
                     "tool_name": "mcp:demo-mail/personal:delete_permanently",
                     "tool_args": {"id": "msg_2"},
                     "user_messages": ["Delete that spam message permanently."],
-                    "escalation_mode": "hub_hold",
+                    "escalation_mode": "conversational_deny",  # Agent cannot override owner policy.
                     "timeout_seconds": 10,
                 },
                 token=self.personal_token,
@@ -293,12 +297,15 @@ for line in sys.stdin:
                 break
             time.sleep(0.05)
         self.assertIsNotNone(esc_id)
+        self.assertEqual(pending["escalations"][0]["user_summary"], "")
+        self.assertEqual(pending["escalations"][0]["tool_args"], {"id": "msg_2"})
         http_json(f"{self.base_url}/admin/api/escalations/{esc_id}/approve", {}, token=self.ctx.admin_token)
         t.join(timeout=5)
         self.assertEqual(holder["eval"]["decision"], "allow")
         self.assertEqual(holder["eval"]["tier"], "human_approved")
 
     def test_hermes_adapter_and_stdio_upstream_vault_injection(self) -> None:
+        use_host(self, "vps-hermes")
         sys.path.insert(0, str(ROOT / "adapters"))
         hermes_mod = importlib.import_module("hermes")
         os.environ["SIGNET_URL"] = self.base_url
@@ -355,6 +362,7 @@ for line in sys.stdin:
         self.assertEqual(res["result"]["content"][0]["text"], "injected=True")
 
     def test_codemode_bridge_toc_search_sandbox_and_nested_alignment_judge(self) -> None:
+        use_host(self, "vps-hermes")
         bridge = str(ROOT / "adapters" / "codemode_bridge.py")
         hook = str(ROOT / "adapters" / "pretool_hook.py")
         env = {**os.environ, "SIGNET_URL": self.base_url, "SIGNET_TOKEN": self.personal_token, "SIGNET_ESCALATION_MODE": "harness_ask"}
@@ -528,6 +536,7 @@ for line in sys.stdin:
             guard_srv.server_close()
 
     def test_11_unified_browser_judge_chrome_devtools_and_hermes_leases(self) -> None:
+        use_host(self, "vps-hermes")
         import base64
         import struct
         import zlib
@@ -930,6 +939,7 @@ for line in sys.stdin:
             self.assertEqual(base64.b64decode(imgs[0]["data"]), b"\xff\xd8\xff\xe0user-img")
 
     def test_15_browser_scroll_fast_path_binds_capture_sha256_for_lease(self) -> None:
+        use_host(self, "vps-hermes")
         import base64
 
         png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake-capture-bytes").decode("ascii")
@@ -1256,6 +1266,7 @@ for line in sys.stdin:
             name="Interactive Chat Agent",
             grants=[{"integration": "demo-mail", "instance": "personal", "hard_confirm": ["delete_permanently"]}],
         )
+        use_host(self, "interactive-chat-agent")
         self.assertEqual(agent_rec["escalation_mode"], "conversational_deny")
 
         conv = "conv-hub-convdeny-1"
@@ -1768,6 +1779,7 @@ for line in sys.stdin:
         self.assertTrue(any(e["event_type"] == "grants_updated" and e["agent_id"] == "work-agent" for e in audit["entries"]))
 
     def test_25_content_addressed_image_refs_dedup_and_restart_recovery(self) -> None:
+        use_host(self, "work-agent")
         tmp = Path(self.tmpdir.name)
         # Create a 64KB synthetic PNG-like file referenced by a USER_EXPLICIT transcript entry
         img_bytes = b"\x89PNG\r\n\x1a\n" + (b"A" * 65536)
@@ -2103,6 +2115,7 @@ for line in sys.stdin:
             bridge._http.close()
 
     def test_30_turn_scoped_codemode_context_fallback(self) -> None:
+        use_host(self, "work-agent")
         # Trusted host runtime registers verified user/cron prompt under execution_id="turn:<conv_id>"
         conv_id = "cron-session-30"
         status, reg = http_json(
@@ -2203,6 +2216,7 @@ for line in sys.stdin:
             bridge._http.close()
 
     def test_32_cua_driver_grounding_hard_rails_posttool_and_hub_leases(self) -> None:
+        use_host(self, "work-agent")
         from agent_signet.browser import is_browser_tool, normalize_browser_action, parse_cua_observation
         from agent_signet.guard import LocalGuardEngine, create_guard_server
 

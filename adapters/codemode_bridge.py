@@ -12,8 +12,7 @@ Security properties:
   - The child Python runner has NO credentials in its env, NO filesystem/network/subprocess
     access (enforced via AST guard + restricted builtins).
   - Every nested write `signet.call(...)` inside the script calls Agent Signet's `/v1/evaluate`
-    with `execution_id = sha256(code)[:32]` (hydrated from the PreToolUse hook's verified
-    user messages) before `/mcp` will execute it.
+    with a host-signed execution context before `/mcp` will execute it.
 
 Env:
   SIGNET_URL         Base URL of Agent Signet (default: http://127.0.0.1:8787)
@@ -29,6 +28,7 @@ import hashlib
 import http.client
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -233,6 +233,10 @@ class _KeepAliveClient:
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
+            if path == "/v1/evaluate" and os.environ.get("SIGNET_HOST_KEY_FILE"):
+                from agent_signet.host_auth import host_headers
+
+                headers.update(host_headers(path, body))
 
         last_exc: Exception | None = None
         for attempt in range(2):
@@ -658,7 +662,16 @@ class CodeModeBridge:
         if ast_err:
             return {"isError": True, "content": [{"type": "text", "text": f"[Code Mode Sandbox Blocked] {ast_err}"}]}
 
-        exec_id = hashlib.sha256(code.encode("utf-8")).hexdigest()[:32]
+        ticket = args.get("_signet_ticket")
+        if ticket is not None:
+            from agent_signet.host_auth import execution_key
+            try:
+                exec_id = execution_key(code, str(ticket))
+            except ValueError as exc:
+                return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        else:
+            exec_id = hashlib.sha256(code.encode("utf-8")).hexdigest()[:32]
+        run_id = secrets.token_hex(16)
         # Minimal secretless environment for the child runner
         child_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -706,7 +719,7 @@ class CodeModeBridge:
                     tool_ref = str(msg.get("tool") or "")
                     call_args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
                     t_call = time.monotonic()
-                    reply = self._execute_nested_call(tool_ref, call_args, exec_id)
+                    reply = self._execute_nested_call(tool_ref, call_args, exec_id, run_id=run_id)
                     # Do not charge blocking upstream RPC wait time against the local sandbox CPU budget.
                     deadline += time.monotonic() - t_call
                     proc.stdin.write(json.dumps(reply, ensure_ascii=True) + "\n")
@@ -749,7 +762,7 @@ class CodeModeBridge:
                 except Exception:
                     pass
 
-    def _execute_nested_call(self, tool_ref: str, call_args: dict[str, Any], exec_id: str) -> dict[str, Any]:
+    def _execute_nested_call(self, tool_ref: str, call_args: dict[str, Any], exec_id: str, *, run_id: str = "") -> dict[str, Any]:
         wire, meta = self._resolve_tool(tool_ref)
         ann = meta.get("annotations") if isinstance(meta, dict) and isinstance(meta.get("annotations"), dict) else {}
         is_readonly = ann.get("readOnlyHint") is True
@@ -761,6 +774,7 @@ class CodeModeBridge:
                     "tool_name": wire,
                     "tool_args": call_args,
                     "execution_id": exec_id,
+                    "run_id": run_id or secrets.token_hex(16),
                 }
                 conv_id = (os.environ.get("SIGNET_CONVERSATION_ID") or "").strip()
                 if conv_id:

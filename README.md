@@ -42,7 +42,7 @@ Running multiple coding and autonomous agents across laptops, containers, and re
 
 ### 02 · Alignment judge, 30-second leases, and `conversational_deny`
 
-- **Grounded strictly in user intent.** The judge evaluates each mutating call against verified `USER_EXPLICIT` messages and drops `TOOL_RESULT` content, stripping prompt injection before evaluation.
+- **Authenticated user intent.** The Hub requires a [trusted host](#verifying-user-intent) to sign the conversation evidence before a write can go to the alignment judge. An agent token alone cannot vouch for a user request.
 - **Single-use 30-second leases.** Approvals mint a lease bound to the exact agent, tool URI, and arguments. Replays or modified arguments fail.
 - **`conversational_deny` by default.** Instead of a blind approval modal, the Hub blocks ambiguous writes and returns a structured reason instructing the agent to confirm the account, tool, and parameters in chat. When you reply *"yes"*, the judge matches that confirmation to its prior denial and lets the retry pass. `harness_ask` and `hub_hold` (Web Control Plane queue) remain configurable per agent.
 - **Subscription-native and hot-swappable.** Supports `agy-cli` (persistent warm `agy acp` worker with isolated `session/new` per judgment), `codex-cli`, `claude-cli`, `ollama`, and `openai` / `anthropic` / `gemini` API keys. Switch live without restarting.
@@ -145,6 +145,22 @@ agent-signet connect \
 ```
 
 On macOS this stores the agent token in Keychain (`security`), on Windows in user-bound DPAPI (`CryptProtectData`), on desktop Linux in `secret-tool`, and on headless Linux servers in `systemd-creds` (`LoadCredentialEncrypted=` / `$CREDENTIALS_DIRECTORY`, with a mode-`0600` `--token-file` fallback where systemd credentials aren't available). Rotate an agent token anytime with `agent-signet rotate-token --id dev-agent --store-keychain`.
+
+### Verifying user intent
+
+**Upgrade the Hub first, then the adapters.** Keep lease enforcement enabled. Existing agent tokens still allow permitted reads. Without authenticated intent, the Hub denies writes by default and records `unverified_intent` in the audit log.
+
+If the agent can run commands under the same account as the harness, **leave automatic approval off**. For MCP writes, an operator can set the agent's escalation mode to `hub_hold` and review the exact tool and arguments in the Hub. Keep the Hub data directory, admin token and approval session outside the agent's reach.
+
+To enable automatic evaluation, use a separate trusted host that controls the hook, bridge and original session transcript. Only the harness should be able to invoke the signer or change its inputs. Run this command on the Hub as its operator, using a new file in a private directory.
+
+```bash
+agent-signet export-host-key --id dev-agent --out /secure/handoff/dev-agent.key
+```
+
+Deliver the key through a secret store and set `SIGNET_HOST_KEY_FILE` to its protected path for the hook and Code Mode bridge or host plugin. Keep it out of agent shells, workspaces and tool arguments. Use a private connection or TLS and keep both clocks within 60 seconds. Rotating the agent token invalidates the host key. Export and provision a new one after rotation.
+
+For Codex, review the `PreToolUse` hook in `/hooks` and use the matcher `^mcp__agent[-_]signet__.*$`. The harness must supply the active session and turn, and forward `updatedInput` to the bridge. Each Code Mode handoff is bound to one run of the exact snippet. A missing handoff cannot authorize a write automatically.
 
 **4. Switch judges without a restart.**
 

@@ -20,8 +20,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers
-from .browser import HAS_PIL, BrowserJudgeEngine, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
-from .crypto import SecretBox, load_or_create_master_key
+from .browser import (
+    HAS_PIL, BrowserJudgeEngine, is_observation, normalize_browser_action,
+    parse_a11y_snapshot, parse_cua_observation, parse_pages_list,
+)
+from .crypto import SecretBox, hash_token, load_or_create_master_key
 from .drive_downloads import (
     DRIVE_DOWNLOAD_PATH_PREFIX,
     STREAM_CHUNK_SIZE,
@@ -33,6 +36,7 @@ from .drive_downloads import (
 )
 from .escalations import EscalationManager
 from .guard import PriorDenialMemory
+from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
 from .oauth_onboarding import (
     OAUTH_PROVIDER_PRESETS,
@@ -215,6 +219,31 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if length <= 0:
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def _read_evaluation(self, path: str, agent_id: str) -> tuple[dict[str, Any], str] | None:
+            """Authenticate the raw body before accepting any assistant-supplied context."""
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("Expected a JSON object")
+            except ValueError:
+                self._send_json(400, {"error": "Invalid evaluation request"})
+                return None
+            proofs = self.headers.get_all(HOST_PROOF_HEADER) or []
+            if not proofs:
+                return body, ""
+            key = ctx.secret_box.host_key(hash_token(self._bearer_token()))
+            proof = verify_proof(key, path, raw, proofs[0]) if len(proofs) == 1 else None
+            if proof and ctx.store.claim_host_nonce(*proof):
+                return body, proof[0]
+            self._reject_intent(agent_id, path, "Invalid, expired or reused host proof.")
+            return None
+
+        def _reject_intent(self, agent_id: str, target: str, reason: str) -> None:
+            ctx.store.record_audit(agent_id, "evaluate", target, "deny", reason, "unverified_intent", 0)
+            self._send_json(200, {"decision": "deny", "tier": "unverified_intent", "reason": reason})
 
         def _send_json(self, status: int, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
@@ -906,16 +935,20 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             agent = self._require_agent()
             if not agent:
                 return
-            try:
-                body = self._read_json()
-            except Exception as exc:
-                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+            request = self._read_evaluation("/v1/browser/evaluate", agent["id"])
+            if request is None:
                 return
-
+            body, proof_nonce = request
             tool_name = str(body.get("tool_name") or "").strip()
             raw_tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
             tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
-            user_messages = [str(m) for m in (body.get("user_messages") or []) if str(m).strip()]
+            if not proof_nonce:
+                body = {"scope_key": body.get("scope_key")}
+            messages = body.get("user_messages")
+            user_messages = [m for m in messages if isinstance(m, str) and m.strip()] if isinstance(messages, list) else []
+            if not user_messages and not is_observation(normalize_browser_action(tool_name, tool_args)):
+                self._reject_intent(agent["id"], "browser:" + tool_name, "An authenticated user request is required.")
+                return
             client_rules = normalize_trusted_rules(body.get("trusted_user_rules"))
             merged_rules = merge_trusted_rules(client_rules, load_server_trusted_rules(ctx.data_dir))
             scope_suffix = str(body.get("scope_key") or body.get("conversation_id") or "default").strip()
@@ -1128,16 +1161,20 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             agent = self._require_agent()
             if not agent:
                 return
-            try:
-                body = self._read_json()
-            except Exception as exc:
-                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+            request = self._read_evaluation("/v1/evaluate", agent["id"])
+            if request is None:
                 return
-
+            body, proof_nonce = request
             tool_name = str(body.get("tool_name") or "").strip()
             raw_tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
             tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
-            user_messages = body.get("user_messages") if isinstance(body.get("user_messages"), list) else []
+            if not proof_nonce:
+                # An agent bearer authorizes tool access, never intent. Do not let
+                # unsigned callers populate the image cache, select a conversation,
+                # supply rules or choose a different escalation policy.
+                body = {}
+            messages = body.get("user_messages")
+            user_messages = [m for m in messages if isinstance(m, str) and m.strip()] if isinstance(messages, list) else []
             raw_uimgs = body.get("user_images")
             inline_uimgs = [i for i in raw_uimgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_uimgs, list) else []
             raw_urefs = body.get("user_image_refs")
@@ -1176,15 +1213,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             # Code Mode meta-tools:
             # - signet_search is always read-only fast-pass
-            # - signet_execute registers ephemeral verified user_messages keyed by sha256(code)
+            # - signet_execute registers ephemeral intent from a separately authenticated host
             #   so every nested write tool call inside the script is alignment-judged with real args.
             base_tool = tool_name.split("__")[-1].split(":")[-1]
             if base_tool == "signet_search" or tool_name.endswith("_signet_search"):
                 self._send_json(200, {"decision": "allow", "tier": "codemode_search", "reason": "Code Mode tool search is read-only.", "tool_uri": "mcp:signet/codemode:signet_search"})
                 return
             if base_tool == "signet_execute" or tool_name.endswith("_signet_execute"):
-                import hashlib
-
+                if not proof_nonce:
+                    self._reject_intent(agent["id"], "mcp:signet/codemode:signet_execute",
+                                        "Only an authenticated host can register Code Mode intent.")
+                    return
                 code_str = str(tool_args.get("code") or "")
                 exec_id = execution_id or hashlib.sha256(code_str.encode("utf-8")).hexdigest()[:32]
                 raw_ttl = body.get("ttl_seconds")
@@ -1194,7 +1233,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx.exec_contexts.put(
                     agent["id"],
                     exec_id,
-                    [str(m) for m in user_messages],
+                    user_messages,
                     conversation_id=conversation_id,
                     user_images=user_images,
                     preceding_assistant_proposal=preceding_assistant_proposal,
@@ -1217,32 +1256,25 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 )
                 return
 
-            # If invoked from inside Code Mode, hydrate verified context from ephemeral ExecutionContextStore
-            # (prefer exact per-call execution_id from PreToolUse hook; fall back to trusted host turn:<conversation_id>)
-            if execution_id or conversation_id:
-                exec_ctx = (
-                    ctx.exec_contexts.get_context(agent["id"], execution_id)
-                    if execution_id
-                    else {
-                        "user_messages": [],
-                        "conversation_id": "",
-                        "user_images": [],
-                        "preceding_assistant_proposal": "",
-                        "trusted_user_rules": [],
-                    }
+            # A public code digest or conversation ID is a lookup key, never proof.
+            # Only a signed bridge can claim a registration. Never mix nested
+            # request fields with the user's original context.
+            if execution_id or (conversation_id and not user_messages):
+                run_id = str(body.get("run_id") or proof_nonce)
+                exec_ctx = ctx.exec_contexts.get_context(
+                    agent["id"], execution_id or f"turn:{conversation_id}",
+                    run_id=run_id, conversation_id=conversation_id,
                 )
-                if not exec_ctx["user_messages"] and conversation_id:
-                    exec_ctx = ctx.exec_contexts.get_context(agent["id"], f"turn:{conversation_id}")
-                if not user_messages:
-                    user_messages = exec_ctx["user_messages"]
-                if not conversation_id:
-                    conversation_id = exec_ctx["conversation_id"]
-                if not user_images and exec_ctx["user_images"]:
-                    user_images = exec_ctx["user_images"]
-                if not preceding_assistant_proposal:
-                    preceding_assistant_proposal = exec_ctx["preceding_assistant_proposal"]
-                if not trusted_user_rules and exec_ctx.get("trusted_user_rules"):
-                    trusted_user_rules = normalize_trusted_rules(exec_ctx["trusted_user_rules"])
+                # A Codex ticket must never fall back to a different turn's context.
+                if not exec_ctx["user_messages"] and conversation_id and execution_id and not execution_id.startswith("call:"):
+                    exec_ctx = ctx.exec_contexts.get_context(
+                        agent["id"], f"turn:{conversation_id}", run_id=run_id, conversation_id=conversation_id,
+                    )
+                user_messages = exec_ctx["user_messages"]
+                conversation_id = exec_ctx["conversation_id"]
+                user_images = exec_ctx["user_images"] or None
+                preceding_assistant_proposal = exec_ctx["preceding_assistant_proposal"]
+                trusted_user_rules = normalize_trusted_rules(exec_ctx["trusted_user_rules"])
 
             merged_trusted_rules = merge_trusted_rules(trusted_user_rules, load_server_trusted_rules(ctx.data_dir))
 
@@ -1268,15 +1300,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if policy.tier == "silent_allow":
-                ctx.leases.mint(agent["id"], uri, tool_args, "fast_pass", policy.reason)
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "allow", policy.reason, "silent_allow", latency, tool_args)
                 self._send_json(
                     200,
                     _with_img_meta(
-                        {"decision": "allow", "tier": "silent_allow", "reason": policy.reason, "lease_ttl_seconds": 30, "tool_uri": uri}
+                        {"decision": "allow", "tier": "silent_allow", "reason": policy.reason, "tool_uri": uri}
                     ),
                 )
+                return
+
+            if not proof_nonce or not user_messages:
+                reason = ("No authenticated user request. Check the isolated host hook and bridge, "
+                          "or use independent approval in the Hub.")
+                if agent["escalation_mode"] == "hub_hold":
+                    self._hold_for_owner(agent, uri, tool_args, "", reason, "unverified_intent", ctx.escalation_timeout, t0)
+                else:
+                    self._reject_intent(agent["id"], uri, reason)
                 return
 
             denial_key = f"{agent['id']}:{conversation_id or 'default'}"
@@ -1376,6 +1416,12 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             user_summary = " | ".join(str(m).strip()[:120] for m in user_messages[-3:] if str(m).strip())
+            self._hold_for_owner(agent, uri, tool_args, user_summary, verdict_reason, tier_label, timeout_s, t0)
+
+        def _hold_for_owner(
+            self, agent: dict[str, Any], uri: str, tool_args: dict[str, Any],
+            user_summary: str, verdict_reason: str, tier_label: str, timeout_s: float, t0: float,
+        ) -> None:
             resolved = ctx.escalations.create_and_wait(
                 agent_id=agent["id"],
                 tool_uri=uri,

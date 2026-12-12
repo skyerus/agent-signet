@@ -377,6 +377,22 @@ def _cmd_create_agent(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_host_key(args: argparse.Namespace) -> int:
+    ctx = SignetContext(Path(args.data_dir).expanduser())
+    try:
+        key = ctx.store.host_key_for_agent(args.id)
+        # Never print the key or replace a file (including symlinks).
+        fd = os.open(Path(args.out).expanduser(), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as out:
+            out.write(key.hex() + "\n")
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"Could not export the host key. {exc}", file=sys.stderr)
+        return 1
+    finally:
+        ctx.close()
+
+
 def _cmd_rotate_token(args: argparse.Namespace) -> int:
     ctx = SignetContext(Path(args.data_dir).expanduser())
     try:
@@ -591,6 +607,22 @@ def _build_posttool_hook_command(
     return _format_hook_command(argv, platform_name=platform_name)
 
 
+def _other_pretool_hooks(settings: dict) -> list:
+    """Replace only Signet's generated hook. Preserve other guards, even on the same matcher."""
+    others = []
+    for group in settings.get("PreToolUse") or []:
+        if group.get("matcher") not in ("mcp__agent-signet__.*", "^mcp__agent[-_]signet__.*$"):
+            others.append(group)
+            continue
+        keep = [
+            hook for hook in group.get("hooks", [])
+            if not ("pretool_hook.py" in hook.get("command", "") and "--server agent-signet" in hook["command"])
+        ]
+        if keep:
+            others.append({**group, "hooks": keep})
+    return others
+
+
 def _cmd_connect(args: argparse.Namespace) -> int:
     """Auto-discover and wire Agent Signet (Code Mode MCP + PreToolUse/plugin hooks) into installed harnesses."""
     import shutil
@@ -721,9 +753,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         hooks_path = home / ".codex" / "hooks.json"
         hooks_cfg = json.loads(hooks_path.read_text("utf-8")) if hooks_path.is_file() else {}
         hooks_section = dict(hooks_cfg.get("hooks") or {})
-        hooks_section["PreToolUse"] = [
+        hooks_section["PreToolUse"] = _other_pretool_hooks(hooks_section) + [
             {
-                "matcher": "mcp__agent-signet__.*",
+                "matcher": "^mcp__agent[-_]signet__.*$",
                 "hooks": [
                     {
                         "type": "command",
@@ -751,9 +783,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         settings_path = home / ".claude" / "settings.json"
         scfg = json.loads(settings_path.read_text("utf-8")) if settings_path.is_file() else {}
         h = dict(scfg.get("hooks") or {})
-        h["PreToolUse"] = [
+        h["PreToolUse"] = _other_pretool_hooks(h) + [
             {
-                "matcher": "mcp__agent-signet__.*",
+                "matcher": "^mcp__agent[-_]signet__.*$",
                 "hooks": [
                     {
                         "type": "command",
@@ -978,6 +1010,11 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--no-enforce-lease", action="store_true")
     p_ag.add_argument("--store-keychain", nargs="?", const="", default=None, metavar="ACCOUNT", help="Store token in OS Keychain/DPAPI (default account: agent id) instead of printing it")
     p_ag.set_defaults(func=_cmd_create_agent)
+
+    p_host = sub.add_parser("export-host-key", help="Export a signing key for an isolated trusted host only")
+    p_host.add_argument("--id", required=True)
+    p_host.add_argument("--out", required=True, help="New private file outside agent access")
+    p_host.set_defaults(func=_cmd_export_host_key)
 
     p_rot = sub.add_parser("rotate-token", help="Rotate an existing agent's bearer token (revoking the prior token immediately)")
     p_rot.add_argument("--id", required=True)

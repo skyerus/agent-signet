@@ -76,6 +76,10 @@ class SecretBox:
         except Exception:
             self._aesgcm = None
 
+    def host_key(self, token_hash: str) -> bytes:
+        """Domain-separated key for one bearer generation, never the vault key."""
+        return hmac.digest(self._master_key, b"signet-host-key-v1:" + token_hash.encode("ascii"), "sha256")
+
     def encrypt_json(self, data: dict[str, Any]) -> str:
         plaintext = canonical_json(data).encode("utf-8")
         if self._aesgcm is not None:
