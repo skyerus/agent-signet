@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -75,6 +76,14 @@ CREATE TABLE IF NOT EXISTS touchid_keys (
 CREATE TABLE IF NOT EXISTS host_nonces (
     nonce TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_key_claims (
+    code_hash TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    created_at REAL NOT NULL,
+    consumed_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS escalations (
@@ -550,6 +559,52 @@ class SignetStore:
             cur = self._conn.execute("UPDATE touchid_keys SET active = 0 WHERE id = ?", (key_id,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    def create_host_key_claim(self, agent_id: str, ttl_seconds: int = 900) -> dict[str, Any]:
+        """Mint a single-use, time-bounded pairing code allowing an authenticated agent to claim its host signing key."""
+        ttl = int(ttl_seconds)
+        if ttl < 60 or ttl > 604800:
+            raise ValueError("ttl_seconds must be between 60 (1 minute) and 604800 (7 days).")
+        now = time.time()
+        expires_at = now + ttl
+        code = "sgp_" + secrets.token_hex(16)
+        c_hash = hash_token(code)
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM agents WHERE id = ? AND active = 1", (agent_id,)).fetchone() is None:
+                raise ValueError("Unknown or inactive agent")
+            self._conn.execute("DELETE FROM host_key_claims WHERE expires_at < ?", (now - 3600,))
+            self._conn.execute(
+                "INSERT INTO host_key_claims (code_hash, agent_id, expires_at, created_at, consumed_at) VALUES (?, ?, ?, ?, NULL)",
+                (c_hash, agent_id, expires_at, now),
+            )
+            self._conn.commit()
+        return {
+            "agent_id": agent_id,
+            "code": code,
+            "expires_at": expires_at,
+            "ttl_seconds": ttl,
+        }
+
+    def consume_host_key_claim(self, agent_id: str, code: str) -> bytes | None:
+        """Atomically consume a valid single-use pairing code for `agent_id` and return its host signing key."""
+        clean = (code or "").strip()
+        if not clean:
+            return None
+        c_hash = hash_token(clean)
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE host_key_claims
+                SET consumed_at = ?
+                WHERE code_hash = ? AND agent_id = ? AND consumed_at IS NULL AND expires_at > ?
+                """,
+                (now, c_hash, agent_id, now),
+            )
+            self._conn.commit()
+            if cur.rowcount != 1:
+                return None
+        return self.host_key_for_agent(agent_id)
 
     def update_agent_grants(self, agent_id: str, grants: list[dict[str, Any]]) -> dict[str, Any] | None:
         with self._lock:

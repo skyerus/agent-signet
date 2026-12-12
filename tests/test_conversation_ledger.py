@@ -350,6 +350,92 @@ class TestConversationLedgerAndTiers(unittest.TestCase):
         self.assertEqual(json.loads(r_stop.stdout), {})
         self.assertIsNone(self.ctx.ledger.get_session_context("demo", "codex-s1", require_open_turn=True))
 
+    def test_host_key_pairing_claim_double_lock_single_use_and_cli_connect(self):
+        import io
+        from contextlib import redirect_stdout
+        from agent_signet.cli import main as cli_main
+
+        # Create a second agent ("other") to test cross-agent claim rejection
+        _, other_token = self.ctx.store.create_agent("other", "Other Agent", [], assurance_tier="standard")
+
+        # 1. Admin creates a 48h pairing code for "demo"
+        req_pair = urllib.request.Request(
+            self.url + "/admin/api/agents/demo/pair-host-key",
+            data=json.dumps({"ttl_seconds": 172800}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.ctx.admin_token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_pair, timeout=5) as resp:
+            pair_body = json.loads(resp.read().decode("utf-8"))
+        claim = pair_body["claim"]
+        code = claim["code"]
+        self.assertTrue(code.startswith("sgp_"))
+        self.assertEqual(claim["ttl_seconds"], 172800)
+
+        # 2. Wrong agent token cannot claim "demo"'s code (and does NOT consume it)
+        req_wrong = urllib.request.Request(
+            self.url + "/v1/host-key/claim",
+            data=json.dumps({"code": code}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {other_token}"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+            urllib.request.urlopen(req_wrong, timeout=5)
+        self.assertEqual(ctx_err.exception.code, 403)
+
+        # 3. Valid agent claims via CLI `claim-host-key --connect`, saving key (0600) & wiring hooks
+        fake_home = self.root / "claim_home"
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".codex" / "config.toml").write_text(
+            '[mcp_servers.agent-signet]\ncommand = "python3"\n\n[mcp_servers.agent-signet.env]\nSIGNET_URL = "http://127.0.0.1:8787"\n',
+            encoding="utf-8",
+        )
+        tok_file = self.root / "demo.token"
+        tok_file.write_text(self.token + "\n", encoding="utf-8")
+        expected_hex = self.ctx.store.host_key_for_agent("demo").hex()
+
+        buf = io.StringIO()
+        with patch.object(Path, "home", return_value=fake_home), redirect_stdout(buf):
+            rc = cli_main(
+                [
+                    "claim-host-key",
+                    "--code",
+                    code,
+                    "--hub-url",
+                    self.url,
+                    "--token-file",
+                    str(tok_file),
+                    "--connect",
+                    "--harness",
+                    "codex",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        stdout_text = buf.getvalue()
+        # Raw host key must NEVER be echoed to stdout
+        self.assertNotIn(expected_hex, stdout_text)
+
+        saved_key = fake_home / ".agent-signet" / "host-keys" / "demo.key"
+        self.assertTrue(saved_key.is_file())
+        self.assertEqual(saved_key.read_text("ascii").strip(), expected_hex)
+        if os.name != "nt":
+            self.assertEqual(saved_key.stat().st_mode & 0o777, 0o600)
+
+        codex_hooks = json.loads((fake_home / ".codex" / "hooks.json").read_text("utf-8"))["hooks"]
+        self.assertIn("UserPromptSubmit", codex_hooks)
+        self.assertIn(str(saved_key), codex_hooks["PreToolUse"][0]["hooks"][0]["command"])
+
+        # 4. Replay of the same code fails with 403
+        req_replay = urllib.request.Request(
+            self.url + "/v1/host-key/claim",
+            data=json.dumps({"code": code}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_rep:
+            urllib.request.urlopen(req_replay, timeout=5)
+        self.assertEqual(ctx_rep.exception.code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

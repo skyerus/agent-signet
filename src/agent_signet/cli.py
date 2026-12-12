@@ -410,6 +410,163 @@ def _cmd_export_host_key(args: argparse.Namespace) -> int:
         ctx.close()
 
 
+def _cmd_pair(args: argparse.Namespace) -> int:
+    """Create a single-use, time-bounded pairing code for an agent to claim its host signing key."""
+    ttl_seconds = int(round(float(args.ttl_hours) * 3600))
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = (args.hub_url or "http://127.0.0.1:8787").rstrip("/")
+    claim: dict | None = None
+    try:
+        res = _admin_http(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{urllib.parse.quote(args.id, safe='')}/pair-host-key",
+            {"ttl_seconds": ttl_seconds},
+        )
+        claim = res.get("claim")
+    except Exception:
+        ctx = SignetContext(data_dir)
+        try:
+            claim = ctx.store.create_host_key_claim(args.id, ttl_seconds=ttl_seconds)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+            return 1
+        finally:
+            ctx.close()
+    if not isinstance(claim, dict):
+        print(json.dumps({"error": "Failed to create pairing claim."}, indent=2), file=sys.stderr)
+        return 1
+    code = str(claim["code"])
+    agent_id = str(claim["agent_id"])
+    out = {
+        **claim,
+        "command_posix": (
+            f"python3 -m agent_signet claim-host-key --code {code} --keychain {agent_id} --hub-url {hub_url} --connect"
+        ),
+        "command_windows": (
+            f"python -m agent_signet claim-host-key --code {code} --keychain {agent_id} --hub-url {hub_url} --connect"
+        ),
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _write_private_key_file(path: Path, key_hex: str) -> None:
+    import subprocess
+
+    target = path.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
+    if target.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink at {target}")
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(key_hex.strip() + "\n")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if os.name != "nt":
+        os.chmod(target, 0o600)
+    else:
+        user = os.environ.get("USERNAME") or ""
+        if user:
+            subprocess.run(
+                ["icacls", str(target), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                capture_output=True,
+                check=False,
+            )
+
+
+def _cmd_claim_host_key(args: argparse.Namespace) -> int:
+    """Claim this agent's host signing key using a single-use pairing code and existing agent token."""
+    hub_url = (args.hub_url or os.environ.get("SIGNET_URL") or "http://127.0.0.1:8787").rstrip("/")
+    kc_account = (args.keychain or "").strip()
+    tok_file = ""
+    token = ""
+    if kc_account:
+        token = resolve_agent_token({**os.environ, "SIGNET_TOKEN_KEYCHAIN": kc_account})
+    elif args.token_file:
+        uri_acct = parse_keychain_uri(args.token_file)
+        if uri_acct is not None:
+            kc_account = uri_acct
+            token = resolve_agent_token({**os.environ, "SIGNET_TOKEN_KEYCHAIN": kc_account})
+        else:
+            tok_file = str(Path(args.token_file).expanduser())
+            token = Path(tok_file).read_text("utf-8").strip()
+    else:
+        token = resolve_agent_token()
+    if not token:
+        print("claim-host-key requires an existing agent bearer token (--keychain, --token-file, or SIGNET_TOKEN).", file=sys.stderr)
+        return 1
+
+    payload = json.dumps({"code": args.code.strip()}).encode("utf-8")
+    req = urllib.request.Request(
+        hub_url + "/v1/host-key/claim",
+        data=payload,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        print(f"Host key claim failed ({exc.code}): {detail}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Could not reach Agent Signet Hub at {hub_url}: {exc}", file=sys.stderr)
+        return 1
+
+    agent_id = str(body.get("agent_id") or kc_account or "agent").strip()
+    key_hex = str(body.get("host_key_hex") or "").strip()
+    if not key_hex:
+        print("Hub returned an empty host key.", file=sys.stderr)
+        return 1
+
+    out_path = Path(args.out).expanduser() if args.out else (Path.home() / ".agent-signet" / "host-keys" / f"{agent_id}.key")
+    _write_private_key_file(out_path, key_hex)
+
+    result: dict = {
+        "claimed": True,
+        "agent_id": agent_id,
+        "assurance_tier": body.get("assurance_tier") or "",
+        "host_key_file": str(out_path),
+    }
+    if args.connect:
+        conn_ns = argparse.Namespace(
+            harness=args.harness,
+            token_file=tok_file,
+            keychain=kc_account,
+            hub_url=hub_url,
+            guard_url=args.guard_url,
+            host_key_file=str(out_path),
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+            gemini_dir=[],
+            escalation_mode=args.escalation_mode,
+            direct=False,
+        )
+        rc = _cmd_connect(conn_ns)
+        if rc != 0:
+            return rc
+        result["connected"] = True
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def _cmd_rotate_token(args: argparse.Namespace) -> int:
     ctx = SignetContext(Path(args.data_dir).expanduser())
     try:
@@ -1263,6 +1420,26 @@ def main(argv: list[str] | None = None) -> int:
     p_host.add_argument("--id", required=True)
     p_host.add_argument("--out", required=True, help="New private file outside agent access")
     p_host.set_defaults(func=_cmd_export_host_key)
+
+    p_pair = sub.add_parser("pair", help="Generate a single-use pairing code so an existing agent can claim its host signing key")
+    p_pair.add_argument("--id", required=True, help="Agent ID (e.g. eric-win)")
+    p_pair.add_argument("--ttl-hours", type=float, default=0.25, help="Expiry in hours (default 0.25 = 15 min; max 168 = 7 days)")
+    p_pair.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_pair.set_defaults(func=_cmd_pair)
+
+    p_claim = sub.add_parser("claim-host-key", help="Claim this workstation's host signing key using a single-use pairing code")
+    p_claim.add_argument("--code", required=True, help="Single-use pairing code from `agent-signet pair`")
+    p_claim.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_claim.add_argument("--keychain", default="", metavar="ACCOUNT", help="Existing OS Keychain/DPAPI account holding this agent's bearer token")
+    p_claim.add_argument("--token-file", default="", help="Path to existing agent bearer token file (or keychain:<account>)")
+    p_claim.add_argument("--out", default="", help="Destination path for host key file (default: ~/.agent-signet/host-keys/<agent-id>.key)")
+    p_claim.add_argument("--connect", action="store_true", help="Automatically wire local harness hooks + MCP config after saving the key")
+    p_claim.add_argument("--harness", default="auto", choices=["auto", "antigravity", "codex", "claude", "hermes"])
+    p_claim.add_argument("--guard-url", default="")
+    p_claim.add_argument("--touchid-bin", default="")
+    p_claim.add_argument("--touchid-tag", default="")
+    p_claim.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
+    p_claim.set_defaults(func=_cmd_claim_host_key)
 
     p_rot = sub.add_parser("rotate-token", help="Rotate an existing agent's bearer token (revoking the prior token immediately)")
     p_rot.add_argument("--id", required=True)
