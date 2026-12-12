@@ -187,6 +187,56 @@ class TestTouchIdApproval(unittest.TestCase):
         self.assertTrue(mcp_res2["result"].get("isError"))
         self.assertIn("Lease Required", mcp_res2["result"]["content"][0]["text"])
 
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc") is not None, "requires macOS + swiftc")
+    def test_macos_secure_enclave_binary_init_and_biometry_enforcement(self):
+        build_sh = ROOT / "tools" / "touchid-signer" / "build.sh"
+        binary = self.root / "signet-touchid"
+        key_dir = self.root / "se-keys"
+        subprocess.run(["bash", str(build_sh), str(binary)], check=True, capture_output=True)
+
+        st = json.loads(subprocess.check_output([str(binary), "status", "--key-dir", str(key_dir)], text=True))
+        self.assertIn("secure_enclave_available", st)
+        if not st["secure_enclave_available"]:
+            self.skipTest("Secure Enclave not available on this runner")
+
+        res1 = json.loads(
+            subprocess.check_output(
+                [str(binary), "init", "--tag", "io.agent-signet.touchid.test", "--key-dir", str(key_dir)],
+                text=True,
+            )
+        )
+        self.assertTrue(res1["created"])
+        self.assertEqual(len(res1["pubkey_hex"]), 130)
+        self.assertTrue(res1["pubkey_hex"].startswith("04"))
+        key_path = Path(res1["key_path"])
+        self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+
+        # Idempotent second init returns the exact same public key
+        res2 = json.loads(
+            subprocess.check_output(
+                [str(binary), "init", "--tag", "io.agent-signet.touchid.test", "--key-dir", str(key_dir)],
+                text=True,
+            )
+        )
+        self.assertFalse(res2["created"])
+        self.assertEqual(res2["pubkey_hex"], res1["pubkey_hex"])
+
+        # Registering the real SE public key on the Hub succeeds
+        st_reg, reg = self._post(
+            "/admin/api/agents/mac-agent/touchid-keys",
+            {"pubkey_hex": res1["pubkey_hex"], "label": "SE Hardware Test"},
+            admin=True,
+        )
+        self.assertEqual(st_reg, 200, reg)
+
+        # Signing with --no-ui MUST be rejected by Secure Enclave hardware (no silent bypass)
+        sign_proc = subprocess.run(
+            [str(binary), "sign", "--tag", "io.agent-signet.touchid.test", "--key-dir", str(key_dir), "--no-ui"],
+            input=b"signet-touchid-v1\nchallenge-1\nmac-agent\ntool",
+            capture_output=True,
+        )
+        self.assertEqual(sign_proc.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
