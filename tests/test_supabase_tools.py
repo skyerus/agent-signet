@@ -28,6 +28,7 @@ from agent_signet.supabase_tools import (
     _validate_object_path,
     enrich_supabase_mcp_url,
 )
+from host_fixture import evaluation_headers, use_host
 
 
 def _make_fake_jwt(payload: dict[str, Any]) -> str:
@@ -51,6 +52,7 @@ def _http_json(
     if payload is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode("utf-8")
+    headers.update(evaluation_headers(url, data))
     req = urllib.request.Request(url, data=data, headers=headers, method=method or ("POST" if payload is not None else "GET"))
     with urllib.request.urlopen(req, timeout=15) as resp:
         raw = resp.read().decode("utf-8")
@@ -427,6 +429,7 @@ class TestSupabaseStorageEndToEnd(unittest.TestCase):
             grants=[{"integration": "supabase", "instance": "*"}],
             enforce_lease=True,
         )
+        use_host(self, "codex-agent")
 
     def tearDown(self) -> None:
         self.server.shutdown()

@@ -57,6 +57,18 @@ class TestCrossPlatformHookWiring(unittest.TestCase):
         self.assertNotIn("SIGNET_GUARD_URL=", post_cmd)
         self.assertIn("--guard-url http://127.0.0.1:8788", post_cmd)
 
+    def test_hook_upgrade_preserves_independent_guards(self) -> None:
+        other = {"matcher": "Bash", "hooks": [{"command": "check-commands"}]}
+        observer = {"command": "log-mcp"}
+        old = {"command": "python /opt/signet/pretool_hook.py --server agent-signet --harness codex"}
+        original = {"command": "SIGNET_SERVER=agent-signet SIGNET_HARNESS=codex python3 /opt/signet/pretool_hook.py"}
+        shared = {"matcher": "mcp__agent-signet__.*", "hooks": [observer, old, original]}
+        current = {"matcher": "^mcp__agent[-_]signet__.*$", "hooks": [old]}
+        self.assertEqual(
+            cli._other_pretool_hooks({"PreToolUse": [other, shared, current]}),
+            [other, {**shared, "hooks": [observer]}],
+        )
+
     def test_connect_wires_all_harnesses_without_posix_env_prefixes(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="signet-connect-test-"))
         try:
@@ -84,6 +96,10 @@ class TestCrossPlatformHookWiring(unittest.TestCase):
             agy_pre = agy_hooks["agent-signet-guard"]["PreToolUse"][0]["hooks"][0]["command"]
             agy_post = agy_hooks["agent-signet-guard"]["PostToolUse"][0]["hooks"][0]["command"]
             codex_hooks = json.loads((tmp / ".codex" / "hooks.json").read_text("utf-8"))
+            matcher = codex_hooks["hooks"]["PreToolUse"][0]["matcher"]
+            self.assertRegex("mcp__agent-signet__signet_execute", matcher)
+            self.assertRegex("mcp__agent_signet__signet_execute", matcher)
+            self.assertNotRegex("mcp__other__signet_execute", matcher)
             codex_pre = codex_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             claude_settings = json.loads((tmp / ".claude" / "settings.json").read_text("utf-8"))
             claude_pre = claude_settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -139,8 +155,11 @@ class TestCrossPlatformHookWiring(unittest.TestCase):
                 harness="antigravity",
                 escalation_mode="conversational_deny",
             )
-            # Clean env with ZERO SIGNET_* variables
+            # Only the host credential is injected separately from agent CLI flags.
             clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("SIGNET_", "AGENT_HUB_"))}
+            key = tmp / "host.key"
+            key.write_text(os.urandom(32).hex(), encoding="ascii")
+            clean_env["SIGNET_HOST_KEY_FILE"] = str(key)
             payload = {
                 "toolCall": {
                     "name": "call_mcp_tool",

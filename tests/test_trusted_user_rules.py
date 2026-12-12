@@ -30,6 +30,7 @@ from agent_signet.trusted_rules import (
     merge_trusted_rules,
     normalize_trusted_rules,
 )
+from host_fixture import evaluation_headers, use_host
 
 
 def _http_json(url: str, payload: dict | None = None, token: str = "") -> tuple[int, dict]:
@@ -37,6 +38,7 @@ def _http_json(url: str, payload: dict | None = None, token: str = "") -> tuple[
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    headers.update(evaluation_headers(url, data))
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -473,6 +475,7 @@ for line in sys.stdin:
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        use_host(self, "dev-mac")
 
     def tearDown(self) -> None:
         self.server.shutdown()

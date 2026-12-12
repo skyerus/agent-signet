@@ -2,6 +2,8 @@
  * OpenClaw plugin for Agent Signet alignment-checked auto-approval.
  * Requires `hooks.allowConversationAccess: true` in openclaw.json.
  */
+import { createHmac, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 
 const MAX_TURNS = 10;
@@ -30,21 +32,34 @@ export default definePluginEntry({
 
     api.on("before_tool_call", async (event: any, ctx: any) => {
       const toolName = String(event?.toolName || "");
-      if (serverFilter && !toolName.startsWith(`mcp__${serverFilter}__`)) return;
+      if (serverFilter && ![serverFilter, serverFilter.replaceAll("-", "_")].some(name => toolName.startsWith(`mcp__${name}__`))) return;
       if (!hubToken) return { block: true, blockReason: "SIGNET_TOKEN is not set; failing closed." };
 
       const userMessages = userHistory.get(String(ctx?.sessionKey || "default")) ?? [];
       try {
-        const res = await fetch(`${hubUrl}/v1/evaluate`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${hubToken}` },
-          body: JSON.stringify({
-            tool_name: toolName,
-            tool_args: event?.params ?? {},
-            user_messages: userMessages,
-            escalation_mode: process.env.SIGNET_ESCALATION_MODE || "conversational_deny",
-          }),
+        const keyFile = process.env.SIGNET_HOST_KEY_FILE;
+        if (!keyFile && toolName.endsWith("__signet_execute")) return;
+        const body = JSON.stringify({
+          tool_name: toolName,
+          tool_args: event?.params ?? {},
+          user_messages: keyFile ? userMessages : [],
+          conversation_id: String(ctx?.sessionKey || "default"),
+          escalation_mode: process.env.SIGNET_ESCALATION_MODE || "conversational_deny",
         });
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json", Authorization: `Bearer ${hubToken}`,
+        };
+        if (keyFile) {
+          const key = readFileSync(keyFile, "ascii").trim();
+          if (!/^[a-f0-9]{64}$/i.test(key)) throw new Error("Invalid Signet host key");
+          const stamp = Math.floor(Date.now() / 1000);
+          const nonce = randomBytes(16).toString("hex");
+          const mac = createHmac("sha256", Buffer.from(key, "hex"))
+            .update(`signet-host-v1\nPOST\n/v1/evaluate\n${stamp}\n${nonce}\n`)
+            .update(body).digest("hex");
+          headers["X-Signet-Host"] = `v1:${stamp}:${nonce}:${mac}`;
+        }
+        const res = await fetch(`${hubUrl}/v1/evaluate`, { method: "POST", headers, body, redirect: "error" });
         const verdict: any = await res.json();
         if (verdict.decision === "allow") return;
         if (verdict.decision === "ask") {

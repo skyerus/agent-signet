@@ -211,10 +211,13 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "message": "Agent Signet token not configured (SIGNET_TOKEN / $HERMES_HOME/signet.token); failing closed.",
         }
 
-    with _LOCK:
-        user_messages = list(_USER_HISTORY.get(session_id) or [])
+    if not os.environ.get("SIGNET_HOST_KEY_FILE") and tool_name.endswith("signet_execute"):
+        return None  # No registration. The Hub gates every nested write.
 
-    trusted_user_rules = _load_trusted_user_rules()
+    with _LOCK:
+        user_messages = list(_USER_HISTORY.get(session_id) or []) if os.environ.get("SIGNET_HOST_KEY_FILE") else []
+
+    trusted_user_rules = _load_trusted_user_rules() if os.environ.get("SIGNET_HOST_KEY_FILE") else []
 
     if is_browser:
         payload: dict[str, Any] = {
@@ -238,13 +241,15 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             payload["trusted_user_rules"] = trusted_user_rules
         endpoint = f"{hub_url}/v1/evaluate"
 
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
-    )
     try:
+        from agent_signet.host_auth import host_headers
+
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint, data=data, method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
+                     **host_headers(endpoint[len(hub_url):], data)},
+        )
         with urllib.request.urlopen(req, timeout=30) as resp:
             verdict = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:

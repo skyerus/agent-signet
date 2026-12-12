@@ -92,11 +92,11 @@ class ExecutionContextStore:
     def __init__(self, default_ttl_seconds: float = 90.0) -> None:
         self._ttl = default_ttl_seconds
         self._lock = threading.Lock()
-        self._contexts: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._contexts: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
     @staticmethod
-    def _key(agent_id: str, execution_id: str) -> str:
-        return f"{agent_id}:{execution_id}"
+    def _key(agent_id: str, execution_id: str) -> tuple[str, str]:
+        return agent_id, execution_id
 
     def put(
         self,
@@ -109,7 +109,7 @@ class ExecutionContextStore:
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
         ttl_seconds: float | None = None,
-    ) -> None:
+    ) -> bool:
         now = time.monotonic()
         clean = [str(m).strip() for m in user_messages if str(m).strip()][-20:]
         payload: dict[str, Any] = {
@@ -121,13 +121,27 @@ class ExecutionContextStore:
         }
         with self._lock:
             self._prune_locked(now)
-            self._contexts[self._key(agent_id, execution_id)] = (now + (ttl_seconds or self._ttl), payload)
+            key = self._key(agent_id, execution_id)
+            if execution_id.startswith("call:") and key in self._contexts:
+                return False
+            self._contexts[key] = (now + (ttl_seconds or self._ttl), payload)
+            return True
 
-    def get_context(self, agent_id: str, execution_id: str) -> dict[str, Any]:
+    def get_context(
+        self, agent_id: str, execution_id: str, *, run_id: str = "", conversation_id: str = ""
+    ) -> dict[str, Any]:
+        """A signed registration for a snippet belongs to one bridge run, even for identical code."""
+
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
             entry = self._contexts.get(self._key(agent_id, execution_id))
+            if entry and run_id:
+                saved = entry[1]
+                if conversation_id and saved["conversation_id"] and conversation_id != saved["conversation_id"]:
+                    entry = None
+                elif not execution_id.startswith("turn:") and saved.setdefault("run_id", run_id) != run_id:
+                    entry = None
             if not entry:
                 return {
                     "user_messages": [],

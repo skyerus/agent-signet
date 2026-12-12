@@ -24,6 +24,7 @@ from agent_signet.alignment import JudgeConfig
 from agent_signet.cli import main as cli_main
 from agent_signet.server import SignetContext, create_server
 from codemode_bridge import CodeModeBridge
+from host_fixture import evaluation_headers, use_host
 
 
 def http_json(
@@ -39,6 +40,7 @@ def http_json(
         headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    headers.update(evaluation_headers(url, data))
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -178,6 +180,7 @@ class TestAgentNetworkPeers(unittest.TestCase):
         )
 
         # Register macbook peer with encrypted bearer token + directory-only gpu-box peer
+        use_host(self, "vps")
         st, reg = http_json(
             f"{self.base_url}/admin/api/peers",
             method="POST",

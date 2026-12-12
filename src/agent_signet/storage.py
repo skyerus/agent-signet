@@ -62,6 +62,11 @@ CREATE TABLE IF NOT EXISTS agents (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS host_nonces (
+    nonce TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS escalations (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -484,6 +489,26 @@ class SignetStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
         return self._row_to_agent(row) if row else None
+
+    def host_key_for_agent(self, agent_id: str) -> bytes:
+        """Local operator provisioning only. Never expose this through agent APIs."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_hash FROM agents WHERE id = ? AND active = 1", (agent_id,)
+            ).fetchone()
+        if row is None:
+            raise ValueError("Unknown or inactive agent")
+        return self._box.host_key(row["token_hash"])
+
+    def claim_host_nonce(self, nonce: str, expires_at: int) -> bool:
+        # Persist the short replay window across restarts and concurrent handlers.
+        with self._lock, self._conn:
+            now = int(time.time())
+            if expires_at < now:
+                return False
+            self._conn.execute("DELETE FROM host_nonces WHERE expires_at < ?", (now,))
+            cur = self._conn.execute("INSERT OR IGNORE INTO host_nonces VALUES (?, ?)", (nonce, expires_at))
+            return cur.rowcount == 1
 
     def authenticate_agent(self, raw_token: str) -> dict[str, Any] | None:
         if not raw_token:

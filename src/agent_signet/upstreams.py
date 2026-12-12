@@ -783,6 +783,7 @@ class UpstreamManager:
                     if str(src_key) in vault_env:
                         env[str(dst_key)] = vault_env[str(src_key)]
                 env.update(self._materialize_secret_files(uid, cfg, vault_env))
+                env.pop("SIGNET_HOST_KEY_FILE", None)
                 proc = subprocess.Popen(
                     [cfg["command"], *list(cfg.get("args") or [])],
                     stdin=subprocess.PIPE,

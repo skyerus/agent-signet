@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import urllib.error
 import urllib.request
@@ -344,6 +345,9 @@ def extract_trusted_context_bundle(
     anchor_first: int = 4,
     max_images: int = 3,
     max_proposal_chars: int = 1600,
+    *,
+    codex_session: str = "",
+    codex_turn: str = "",
 ) -> tuple[list[str], list[dict[str, Any]], str]:
     """
     Single-pass transcript scanner returning `(verified_user_messages, raw_media_items, preceding_assistant_proposal)`.
@@ -369,6 +373,17 @@ def extract_trusted_context_bundle(
     except OSError:
         return [], [], ""
 
+    # These checks catch stale transcripts inside a trusted host. Session
+    # metadata alone is not authentication. The Hub also requires a signature.
+    if codex_session:
+        try:
+            meta = json.loads(lines[0])
+            if meta["type"] != "session_meta" or meta["payload"]["id"] != codex_session:
+                return [], [], ""
+        except (IndexError, KeyError, TypeError, ValueError):
+            return [], [], ""
+    active_turn = ""
+    user_turn = ""
     for line in lines:
         line = line.strip()
         if not line:
@@ -381,12 +396,31 @@ def extract_trusted_context_bundle(
             and '"user"' not in line
             and '"human"' not in line
             and '"user_message"' not in line
+            and not (codex_session and any(k in line for k in ('"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"')))
         ):
             continue
         try:
             rec = json.loads(line)
         except Exception:
             continue
+
+        if not isinstance(rec, dict):
+            continue
+        if codex_session:
+            item = rec.get("payload")
+            if not isinstance(item, dict):
+                continue
+            if rec.get("type") == "turn_context" or (rec.get("type") == "event_msg" and item.get("type") == "task_started"):
+                active_turn = item.get("turn_id")
+            if rec.get("type") == "event_msg" and item.get("type") in ("task_complete", "turn_aborted"):
+                active_turn = ""
+            if rec.get("type") != "response_item" or item.get("type") != "message":
+                continue
+            if item.get("role") == "user":
+                txt = _extract_user_envelope(_extract_human_text(item.get("content")))
+                if not txt or txt.startswith(("# AGENTS.md instructions", "<environment_context>")):
+                    continue
+                user_turn = active_turn
 
         rec_type = str(rec.get("type") or "").upper()
         rec_source = str(rec.get("source") or "").upper()
@@ -433,6 +467,9 @@ def extract_trusted_context_bundle(
             txt = _extract_human_text(content)
             if txt:
                 current_assistant = txt
+
+    if codex_session and (active_turn != codex_turn or user_turn != codex_turn):
+        return [], [], ""
 
     if len(user_texts) > max_messages:
         tail_count = max(1, max_messages - anchor_first)
@@ -614,8 +651,9 @@ def emit_decision(harness: str, decision: str, reason: str, *, auto_approve_for_
         return 0
 
     if harness == "codex":
-        mapped = "allow" if decision in ("allow", "auto_approve") else ("deny" if decision == "deny" else "ask")
-        print(json.dumps({"permissionDecision": mapped, "hookSpecificOutput": {"permissionDecision": mapped, "permissionDecisionReason": reason}}))
+        # Codex ignores unsupported "ask" decisions. A failed check must block.
+        mapped = "allow" if decision in ("allow", "auto_approve") else "deny"
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": mapped, "permissionDecisionReason": reason}}))
         return 0
 
     mapped = "allow" if decision in ("allow", "auto_approve") else ("deny" if decision == "deny" else "ask")
@@ -767,6 +805,16 @@ def _load_trusted_user_rules(harness: str, transcript_path: str) -> list[str]:
         return []
 
 
+def _host_request(hub_url: str, path: str, token: str, payload: dict[str, Any]) -> urllib.request.Request:
+    from agent_signet.host_auth import host_headers
+
+    data = json.dumps(payload).encode("utf-8")
+    return urllib.request.Request(
+        hub_url + path, data=data, method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}", **host_headers(path, data)},
+    )
+
+
 def _eval_hub_browser(
     hub_url: str,
     token: str,
@@ -785,13 +833,8 @@ def _eval_hub_browser(
     }
     if trusted_user_rules:
         req_body["trusted_user_rules"] = trusted_user_rules
-    req = urllib.request.Request(
-        f"{hub_url}/v1/browser/evaluate",
-        data=json.dumps(req_body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        method="POST",
-    )
     try:
+        req = _host_request(hub_url, "/v1/browser/evaluate", token, req_body)
         with urllib.request.urlopen(req, timeout=55) as resp:
             verdict = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -869,9 +912,29 @@ def main(argv: list[str] | None = None) -> int:
     guard_url = _env("SIGNET_GUARD_URL", "")
     hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
 
+    # Without an isolated host key, never send an agent-selected transcript
+    # to the Hub. The sandbox can still perform reads. The Hub checks each write.
+    hub_browser = _is_hub_browser_tool(tool_name) or (not guard_url and _is_cua_driver_mcp_tool(tool_name))
+    is_hub = _is_signet_hub_tool(tool_name, server_filter) and not hub_browser
+    has_signer = bool(os.environ.get("SIGNET_HOST_KEY_FILE"))
+    is_execute = is_hub and tool_name.split("__")[-1].endswith("signet_execute")
+    codex_session = ""
+    if is_execute and not has_signer:
+        return emit_decision(harness, "allow", "No host context registered. Writes require independent Hub approval.")
+    if (
+        (is_hub or hub_browser) and harness == "codex" and has_signer
+        and not _is_codemode_search_tool(tool_name) and not _is_readonly_chrome_tool(tool_name)
+    ):
+        if (payload.get("hook_event_name") != "PreToolUse" or not payload.get("tool_use_id")
+                or not payload.get("turn_id") or not payload.get("session_id") or not transcript_path):
+            return emit_decision(harness, "deny", "Missing Codex PreToolUse session or call identity.")
+        codex_session = conv_id = payload["session_id"]
+
     # Fast-path: tools whose Stage A decision never inspects transcript or user_images
-    skip_transcript = _is_readonly_chrome_tool(tool_name) or (
-        _is_signet_hub_tool(tool_name, server_filter) and _is_codemode_search_tool(tool_name)
+    skip_transcript = (
+        ((is_hub or hub_browser) and not has_signer)
+        or _is_readonly_chrome_tool(tool_name)
+        or (is_hub and _is_codemode_search_tool(tool_name))
     )
     if skip_transcript:
         user_messages: list[str] = []
@@ -879,16 +942,18 @@ def main(argv: list[str] | None = None) -> int:
         preceding_assistant_proposal = ""
         trusted_user_rules: list[str] = []
     else:
-        user_messages, media_items, preceding_assistant_proposal = extract_trusted_context_bundle(transcript_path)
-        if last_user_input and (not user_messages or user_messages[-1] != last_user_input):
+        user_messages, media_items, preceding_assistant_proposal = extract_trusted_context_bundle(
+            transcript_path, codex_session=codex_session, codex_turn=payload.get("turn_id", ""),
+        )
+        if codex_session and not user_messages:
+            return emit_decision(harness, "deny", "No active Codex user turn matched the hook session.")
+        if harness != "codex" and last_user_input and (not user_messages or user_messages[-1] != last_user_input):
             user_messages.append(last_user_input)
-        if not user_messages and _env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT"):
-            user_messages = [_env("SIGNET_USER_PROMPT", "AGENT_HUB_USER_PROMPT")]
         trusted_user_rules = _load_trusted_user_rules(harness, transcript_path)
 
     # Route 1: Hub-hosted browser / computer-use tool -> Hub /v1/browser/evaluate
     # (Also route standalone cua-driver MCP calls to Hub on headless hosts without a Local Guard.)
-    if _is_hub_browser_tool(tool_name) or (not guard_url and _is_cua_driver_mcp_tool(tool_name)):
+    if hub_browser:
         token = _resolve_hub_token()
         if token:
             return _eval_hub_browser(
@@ -951,6 +1016,10 @@ def main(argv: list[str] | None = None) -> int:
 
     esc_mode = _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE")
 
+    # Make two simultaneous Codex calls with identical source distinguishable.
+    # Codex passes updatedInput to the bridge, never to the sandboxed snippet.
+    ticket = secrets.token_hex(32) if codex_session and is_execute else ""
+
     def _send_hub_eval(imgs: list[dict[str, str]], refs: list[str]) -> dict[str, Any]:
         req_body: dict[str, Any] = {
             "tool_name": tool_name,
@@ -958,6 +1027,9 @@ def main(argv: list[str] | None = None) -> int:
             "user_messages": user_messages,
             "conversation_id": conv_id,
         }
+        if ticket:
+            from agent_signet.host_auth import execution_key
+            req_body["execution_id"] = execution_key(str(tool_args.get("code") or ""), ticket)
         if imgs:
             req_body["user_images"] = imgs
         if refs:
@@ -968,12 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
             req_body["trusted_user_rules"] = trusted_user_rules
         if esc_mode:
             req_body["escalation_mode"] = esc_mode
-        req = urllib.request.Request(
-            f"{hub_url}/v1/evaluate",
-            data=json.dumps(req_body).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-            method="POST",
-        )
+        req = _host_request(hub_url, "/v1/evaluate", token, req_body)
         with urllib.request.urlopen(req, timeout=200) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -1000,6 +1067,14 @@ def main(argv: list[str] | None = None) -> int:
         cache_dirty = True
     if cache_dirty:
         _save_hook_cache(cache)
+
+    if ticket and verdict.get("decision") == "allow":
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": {"code": tool_args["code"], "_signet_ticket": ticket},
+        }}))
+        return 0
 
     return emit_decision(
         harness,

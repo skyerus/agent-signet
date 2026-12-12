@@ -1185,6 +1185,12 @@ def _validate_browser_batch(args: dict[str, Any], obs: BrowserObservation | None
     return ""
 
 
+def is_observation(env: BrowserActionEnvelope) -> bool:
+    return env.action in READONLY_BROWSER_ACTIONS or (
+        env.action == "browser_prepare" and not env.url and not env.file_paths
+    )
+
+
 class BrowserJudgeEngine:
     """
     Single unified browser/computer-use judging engine shared by Hub and Local Guard.
@@ -1220,9 +1226,7 @@ class BrowserJudgeEngine:
         env = normalize_browser_action(tool_name, tool_args)
 
         # Stage A1: Pure observation / human handoff / non-mutating setup -> zero-LLM fast-pass
-        if env.action in READONLY_BROWSER_ACTIONS or (
-            env.action == "browser_prepare" and not env.url and not env.file_paths
-        ):
+        if is_observation(env):
             obs = self.observations.get(scope_key, env.page_id)
             return {
                 "decision": "auto_approve",
