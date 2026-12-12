@@ -595,6 +595,7 @@ def _build_pretool_hook_command(
     token_file: str = "",
     server: str = "",
     escalation_mode: str = "",
+    host_key_file: str = "",
     platform_name: str | None = None,
 ) -> str:
     argv = [py_bin, str(hook_script), "--hub-url", hub_url]
@@ -610,7 +611,93 @@ def _build_pretool_hook_command(
         argv.extend(["--harness", harness])
     if escalation_mode:
         argv.extend(["--escalation-mode", escalation_mode])
+    if host_key_file:
+        argv.extend(["--host-key-file", host_key_file])
     return _format_hook_command(argv, platform_name=platform_name)
+
+
+def _build_intent_hook_command(
+    py_bin: str,
+    intent_script: Path,
+    *,
+    hub_url: str,
+    keychain: str = "",
+    token_file: str = "",
+    host_key_file: str = "",
+    platform_name: str | None = None,
+) -> str:
+    argv = [py_bin, str(intent_script), "--hub-url", hub_url]
+    if keychain:
+        argv.extend(["--keychain", keychain])
+    elif token_file:
+        argv.extend(["--token-file", token_file])
+    if host_key_file:
+        argv.extend(["--host-key-file", host_key_file])
+    return _format_hook_command(argv, platform_name=platform_name)
+
+
+def _other_intent_hooks(hooks_section: dict, event_name: str) -> list:
+    """Replace only Signet's intent_hook.py entries for `event_name`, preserving all other hooks."""
+    others = []
+    for group in hooks_section.get(event_name) or []:
+        if not isinstance(group, dict):
+            others.append(group)
+            continue
+        keep = [
+            hook for hook in group.get("hooks", [])
+            if "intent_hook.py" not in str(hook.get("command", ""))
+        ]
+        if keep:
+            others.append({**group, "hooks": keep})
+    return others
+
+
+def _upsert_codex_signet_mcp_env(config_path: Path, updates: dict[str, str]) -> bool:
+    """Update key=value entries inside `[mcp_servers.agent-signet.env]` in Codex `config.toml`."""
+    clean_updates = {k: v for k, v in updates.items() if v}
+    if not clean_updates or not config_path.is_file():
+        return False
+    lines = config_path.read_text("utf-8").splitlines()
+    sec_header = "[mcp_servers.agent-signet.env]"
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == sec_header:
+            start = idx
+            break
+    if start is None:
+        return False
+    end = len(lines)
+    for idx in range(start + 1, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            end = idx
+            break
+
+    section = lines[start + 1 : end]
+    remaining = dict(clean_updates)
+    new_section: list[str] = []
+    for line in section:
+        stripped = line.strip()
+        matched_key = None
+        for key in list(remaining):
+            if stripped.startswith(f"{key} ") or stripped.startswith(f"{key}="):
+                matched_key = key
+                break
+        if matched_key is not None:
+            val = remaining.pop(matched_key)
+            new_section.append(f"{matched_key} = {json.dumps(val)}")
+        else:
+            new_section.append(line)
+
+    insert_at = len(new_section)
+    while insert_at > 0 and not new_section[insert_at - 1].strip():
+        insert_at -= 1
+    additions = [f"{key} = {json.dumps(val)}" for key, val in remaining.items()]
+    new_section = new_section[:insert_at] + additions + new_section[insert_at:]
+
+    out_lines = lines[: start + 1] + new_section + lines[end:]
+    config_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return True
 
 
 def _build_posttool_hook_command(
@@ -644,14 +731,22 @@ def _other_pretool_hooks(settings: dict) -> list:
 
 
 def _cmd_box(args: argparse.Namespace) -> int:
+    import subprocess
+
     from .box import (
         HostMcpBridgeServer,
         HostPromptProxy,
         HubIntentClient,
         build_docker_command,
+        is_version_probe,
         prepare_container_mcp_config,
         run_proxy_loop,
     )
+
+    if is_version_probe(args.harness_args):
+        inner_bin = "agy" if args.harness == "antigravity" else "codex"
+        proc = subprocess.run(["docker", "run", "--rm", args.image, inner_bin, "--version"])
+        return int(proc.returncode)
 
     hub_url = (args.hub_url or os.environ.get("SIGNET_URL") or "http://127.0.0.1:8787").rstrip("/")
     token = ""
@@ -710,11 +805,15 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     repo_root = Path(__file__).resolve().parents[2]
     bridge_script = repo_root / "adapters" / ("mcp_stdio_bridge.py" if args.direct else "codemode_bridge.py")
     hook_script = repo_root / "adapters" / "pretool_hook.py"
+    intent_hook_script = repo_root / "adapters" / "intent_hook.py"
     post_hook_script = repo_root / "adapters" / "posttool_hook.py"
     hermes_plugin = repo_root / "adapters" / "hermes"
     py_bin = sys.executable or ("python" if sys.platform == "win32" else "python3")
     hub_url = args.hub_url.rstrip("/")
     guard_url = (args.guard_url or "").rstrip("/")
+    host_key_file = str(Path(args.host_key_file).expanduser()) if getattr(args, "host_key_file", "") else ""
+    touchid_bin = str(Path(args.touchid_bin).expanduser()) if getattr(args, "touchid_bin", "") else ""
+    touchid_tag = (getattr(args, "touchid_tag", "") or "").strip()
     kc_account = (args.keychain or "").strip()
     tok_file = ""
     if not kc_account and args.token_file:
@@ -737,15 +836,24 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         mcp_path = cfg_dir / "mcp_config.json"
         mcp_cfg = json.loads(mcp_path.read_text("utf-8")) if (mcp_path.is_file() and mcp_path.stat().st_size > 0) else {}
         servers = dict(mcp_cfg.get("mcpServers") or {})
+        existing_env = dict((servers.get("agent-signet") or {}).get("env") or {})
+        mcp_env = {
+            **existing_env,
+            "SIGNET_URL": hub_url,
+            tok_env_key: tok_env_val,
+            "SIGNET_ESCALATION_MODE": args.escalation_mode,
+        }
+        if host_key_file:
+            mcp_env["SIGNET_HOST_KEY_FILE"] = host_key_file
+        if touchid_bin:
+            mcp_env["SIGNET_TOUCHID_BIN"] = touchid_bin
+        if touchid_tag:
+            mcp_env["SIGNET_TOUCHID_TAG"] = touchid_tag
         servers["agent-signet"] = {
             "command": py_bin,
             "args": [str(bridge_script)],
             "disabled": False,
-            "env": {
-                "SIGNET_URL": hub_url,
-                tok_env_key: tok_env_val,
-                "SIGNET_ESCALATION_MODE": args.escalation_mode,
-            },
+            "env": mcp_env,
         }
         mcp_cfg["mcpServers"] = servers
         mcp_path.write_text(json.dumps(mcp_cfg, indent=2) + "\n", encoding="utf-8")
@@ -779,6 +887,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                                 server="agent-signet",
                                 harness="antigravity",
                                 escalation_mode=args.escalation_mode,
+                                host_key_file=host_key_file,
                             ),
                             "timeout": 45,
                         }
@@ -786,6 +895,21 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 }
             ]
         }
+        if host_key_file:
+            intent_cmd = _build_intent_hook_command(
+                py_bin,
+                intent_hook_script,
+                hub_url=hub_url,
+                keychain=kc_account,
+                token_file=tok_file,
+                host_key_file=host_key_file,
+            )
+            hook_entry["PreInvocation"] = [
+                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+            ]
+            hook_entry["Stop"] = [
+                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+            ]
         if guard_url:
             hook_entry["PostToolUse"] = [
                 {
@@ -825,7 +949,12 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 for child in sorted(t3_agy_root.iterdir()):
                     if child.is_dir() and (child / "config").is_dir():
                         gdirs.append(child)
+        seen_hooks: set[Path] = set()
         for gd in gdirs:
+            resolved_hooks = (gd / "config" / "hooks.json").resolve()
+            if resolved_hooks in seen_hooks:
+                continue
+            seen_hooks.add(resolved_hooks)
             wire_antigravity(gd)
 
     if "codex" in targets and (home / ".codex").is_dir():
@@ -847,6 +976,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                             server="agent-signet",
                             harness="codex",
                             escalation_mode=args.escalation_mode,
+                            host_key_file=host_key_file,
                         ),
                         "onFailure": "block",
                         "timeout": 45,
@@ -854,8 +984,31 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 ],
             }
         ]
+        if host_key_file:
+            intent_cmd = _build_intent_hook_command(
+                py_bin,
+                intent_hook_script,
+                hub_url=hub_url,
+                keychain=kc_account,
+                token_file=tok_file,
+                host_key_file=host_key_file,
+            )
+            hooks_section["UserPromptSubmit"] = _other_intent_hooks(hooks_section, "UserPromptSubmit") + [
+                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+            ]
+            hooks_section["Stop"] = _other_intent_hooks(hooks_section, "Stop") + [
+                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+            ]
         hooks_cfg["hooks"] = hooks_section
         hooks_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
+        _upsert_codex_signet_mcp_env(
+            home / ".codex" / "config.toml",
+            {
+                "SIGNET_HOST_KEY_FILE": host_key_file,
+                "SIGNET_TOUCHID_BIN": touchid_bin,
+                "SIGNET_TOUCHID_TAG": touchid_tag,
+            },
+        )
         wired.append(f"codex:{home / '.codex'}")
 
     if "claude" in targets and (home / ".claude").is_dir():
@@ -1147,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
     p_box.add_argument("--keychain", default="")
     p_box.add_argument("--token-file", default="")
     p_box.add_argument("--host-key-file", default="")
-    p_box.add_argument("harness_args", nargs="*", help="Extra arguments forwarded to agy acp or codex app-server inside the container")
+    p_box.add_argument("harness_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to agy acp or codex app-server inside the container")
     p_box.set_defaults(func=_cmd_box)
 
     p_conn = sub.add_parser("connect", help="Auto-discover and wire Agent Signet MCP + hooks into local harnesses")
@@ -1156,6 +1309,9 @@ def main(argv: list[str] | None = None) -> int:
     p_conn.add_argument("--keychain", default="", metavar="ACCOUNT", help="Read agent token from OS Keychain/DPAPI under ACCOUNT (no plaintext file on disk)")
     p_conn.add_argument("--hub-url", default="http://127.0.0.1:8787")
     p_conn.add_argument("--guard-url", default="", help="Optional Local Guard URL (e.g. http://127.0.0.1:8788)")
+    p_conn.add_argument("--host-key-file", default="", help="Path to 0600 host HMAC signing key file (enables signed intent ledger hooks)")
+    p_conn.add_argument("--touchid-bin", default="", help="Path to native signet-touchid binary for out-of-band hard-confirm approval")
+    p_conn.add_argument("--touchid-tag", default="", help="Secure Enclave key tag passed to signet-touchid (e.g. io.agent-signet.touchid.laptop)")
     p_conn.add_argument("--gemini-dir", action="append", default=[], help="Extra Antigravity --gemini-dir path(s) to wire")
     p_conn.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
     p_conn.add_argument("--direct", action="store_true", help="Wire Direct MCP instead of Code Mode (default: Code Mode)")

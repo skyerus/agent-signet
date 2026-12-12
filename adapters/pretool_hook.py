@@ -860,6 +860,7 @@ def _apply_cli_overrides(argv: list[str] | None = None) -> None:
     parser.add_argument("--server", default="")
     parser.add_argument("--harness", default="")
     parser.add_argument("--escalation-mode", default="")
+    parser.add_argument("--host-key-file", default="")
     ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
     mapping = {
         "SIGNET_URL": ns.hub_url,
@@ -869,6 +870,7 @@ def _apply_cli_overrides(argv: list[str] | None = None) -> None:
         "SIGNET_SERVER": ns.server,
         "SIGNET_HARNESS": ns.harness,
         "SIGNET_ESCALATION_MODE": ns.escalation_mode,
+        "SIGNET_HOST_KEY_FILE": ns.host_key_file,
     }
     for env_key, val in mapping.items():
         if val:

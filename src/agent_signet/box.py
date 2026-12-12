@@ -475,6 +475,52 @@ class HostMcpBridgeServer:
                 pass
 
 
+def is_version_probe(raw_args: list[str] | None) -> bool:
+    """Return True when a caller (such as T3 Code) invokes the wrapper purely to probe harness version."""
+    args = [a for a in (raw_args or []) if a != "--"]
+    if not args:
+        return False
+    return len(args) == 1 and args[0] in ("--version", "-V", "-v", "version")
+
+
+def normalize_box_harness_args(harness: str, raw_args: list[str] | None) -> list[str]:
+    """
+    Normalize caller arguments so `signet-box` acts as a drop-in binary for `agy` or `codex`
+    (for example when configured as a T3 Code provider binary).
+
+    - Strips a leading `--` separator if present.
+    - Strips a leading `acp` (Antigravity) or `app-server` (Codex) subcommand because
+      `build_docker_command` supplies the container entrypoint subcommand.
+    - Filters host-specific `--gemini-dir` and `--log-file` paths on Antigravity so host paths
+      do not break inside the Linux container (container state always lives at `/root/.gemini`).
+    """
+    args = list(raw_args or [])
+    if args and args[0] == "--":
+        args = args[1:]
+    h = harness.strip().lower()
+    if h == "antigravity":
+        if args and args[0] == "acp":
+            args = args[1:]
+        cleaned: list[str] = []
+        skip_next = False
+        for arg in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg in ("--gemini-dir", "--log-file"):
+                skip_next = True
+                continue
+            if arg.startswith("--gemini-dir=") or arg.startswith("--log-file="):
+                continue
+            cleaned.append(arg)
+        return cleaned
+    if h == "codex":
+        if args and args[0] == "app-server":
+            args = args[1:]
+        return args
+    return args
+
+
 def build_docker_command(
     *,
     image: str,
@@ -490,8 +536,9 @@ def build_docker_command(
     ws = str(workspace.resolve())
     st = str(state_dir.resolve())
     h = harness.strip().lower()
+    norm_args = normalize_box_harness_args(h, extra_args)
     if h == "antigravity":
-        inner_cmd = ["agy", "acp", "--dangerously-skip-permissions", *(extra_args or [])]
+        inner_cmd = ["agy", "acp", "--dangerously-skip-permissions", *norm_args]
         state_mount = "/root/.gemini"
     elif h == "codex":
         inner_cmd = [
@@ -501,7 +548,7 @@ def build_docker_command(
             'sandbox_mode="danger-full-access"',
             "-c",
             'approval_policy="never"',
-            *(extra_args or []),
+            *norm_args,
         ]
         state_mount = "/root/.codex"
     else:
