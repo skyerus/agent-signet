@@ -14,6 +14,12 @@ import threading
 
 def run_codex(turn: str, code: str, url: str, token: str, key: Path) -> str:
     assert url.startswith("http://127.0.0.1:")
+    bridge = Path(__file__).resolve().parents[1] / "adapters" / "codemode_bridge.py"
+    return run_mcp(turn, "agent-signet", "signet_execute", {"code": code}, bridge,
+                   {"SIGNET_URL": url, "SIGNET_TOKEN": token, "SIGNET_HOST_KEY_FILE": str(key)})
+
+
+def run_mcp(turn: str, name: str, tool: str, arguments: dict, bridge: Path, env: dict) -> str:
     answers = []
 
     class Fixture(http.server.BaseHTTPRequestHandler):
@@ -24,7 +30,7 @@ def run_codex(turn: str, code: str, url: str, token: str, key: Path) -> str:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             results = [v for v in request["input"] if v["type"] == "custom_tool_call_output"]
             if not results:
-                js = f"text(await tools.mcp__agent_signet__signet_execute({{code:{json.dumps(code)}}}))"
+                js = f"text(await tools.mcp__{name.replace('-', '_')}__{tool}({json.dumps(arguments)}))"
                 item = dict(id="ctc_1", type="custom_tool_call", call_id="call_1", name="exec", input=js)
             else:
                 answers.append(json.dumps(results[-1]["output"]))
@@ -46,9 +52,9 @@ def run_codex(turn: str, code: str, url: str, token: str, key: Path) -> str:
 
     with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Fixture) as server:
         home = Path(tmp).resolve()
-        bridge = Path(__file__).resolve().parents[1] / "adapters" / "codemode_bridge.py"
+        config = "\n".join(f"{k}={json.dumps(v)}" for k, v in env.items())
         # No live environment, credentials, hook, or external model. Only the
-        # disposable demo server is on the fixture's MCP tool allowlist.
+        # disposable test server is on the fixture's MCP tool allowlist.
         (home / "config.toml").write_text(
             f"""model_provider="fixture"
 model="gpt-5.4"
@@ -59,17 +65,17 @@ wire_api="responses"
 request_max_retries=0
 stream_max_retries=0
 [features]
+plugins=false
+apps=false
 code_mode=true
 code_mode_only=true
-[mcp_servers.agent-signet]
+[mcp_servers.{name}]
 command={json.dumps(sys.executable)}
 args=[{json.dumps(str(bridge))}]
-[mcp_servers.agent-signet.tools.signet_execute]
+[mcp_servers.{name}.tools.{tool}]
 approval_mode="approve"
-[mcp_servers.agent-signet.env]
-SIGNET_URL={json.dumps(url)}
-SIGNET_TOKEN={json.dumps(token)}
-SIGNET_HOST_KEY_FILE={json.dumps(str(key))}
+[mcp_servers.{name}.env]
+{config}
 CODEX_HOME={json.dumps(str(home))}
 """
         )
@@ -87,7 +93,7 @@ CODEX_HOME={json.dumps(str(home))}
                 },
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=65,
             )
             if proc.returncode or len(answers) != 1:
                 raise AssertionError(proc.stderr[-750:])

@@ -37,10 +37,14 @@ def host_headers(path: str, body: bytes) -> dict[str, str]:
     if not filename:
         return {}
     key = bytes.fromhex(Path(filename).expanduser().read_text("ascii").strip())
+    return {HEADER: sign_proof(key, path, body)}
+
+
+def sign_proof(key: bytes, path: str, body: bytes) -> str:
     if len(key) != 32:
         raise ValueError("Invalid Signet host key")
     stamp, nonce = int(time.time()), secrets.token_hex(16)
-    return {HEADER: f"v1:{stamp}:{nonce}:{_mac(key, path, body, stamp, nonce)}"}
+    return f"v1:{stamp}:{nonce}:{_mac(key, path, body, stamp, nonce)}"
 
 
 def verify_proof(key: bytes, path: str, body: bytes, proof: str) -> tuple[str, int] | None:

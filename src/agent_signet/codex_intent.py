@@ -35,7 +35,10 @@ def _rollout(root: Path, session: str) -> Path | None:
     return path
 
 
-def _messages(path: Path, session: str, turn: str, item_id: str, call_id: str, code: str) -> list[str]:
+def _messages(
+    path: Path, session: str, turn: str, item_id: str, call_id: str,
+    names: tuple[str, ...], arguments: dict[str, str],
+) -> list[str]:
     history: deque[str] = deque(maxlen=12)
     active = ""
     have_prompt = False
@@ -86,11 +89,11 @@ def _messages(path: Path, session: str, turn: str, item_id: str, call_id: str, c
                     elif (
                         event == "function_call"
                         and data["call_id"] == call_id
-                        and data["name"]
-                        in ("mcp__agent-signet__signet_execute", "mcp__agent_signet__signet_execute")
-                        and json.loads(data["arguments"]).get("code") == code
+                        and data["name"] in names
                     ):
-                        pending = data["call_id"]
+                        actual = json.loads(data["arguments"])
+                        if all(actual.get(k) == v for k, v in arguments.items()):
+                            pending = data["call_id"]
                 if (
                     pending
                     and event in ("custom_tool_call_output", "function_call_output")
@@ -100,35 +103,43 @@ def _messages(path: Path, session: str, turn: str, item_id: str, call_id: str, c
     return list(history) if active == turn and have_prompt and pending else []
 
 
-def codex_registration(meta: dict[str, Any], code: str) -> dict[str, Any] | None:
-    """Called only by the protected bridge, with protocol metadata outside tool arguments."""
-    if not os.environ.get("SIGNET_HOST_KEY_FILE"):
-        return None
+def active_call(meta: dict[str, Any], names: tuple[str, ...], arguments: dict[str, str]) -> list[str]:
+    """Resolve a pending call from harness metadata, never from the tool's own arguments."""
     try:
         turn_meta = meta["x-codex-turn-metadata"]
         session, turn = meta["threadId"], turn_meta["turn_id"]
         item, call = meta["itemId"], meta["callId"]
         if not all(isinstance(v, str) and 0 < len(v) <= 160 for v in (session, turn, item, call)):
-            return None
+            return []
         if (
             meta["sessionId"] != session
             or turn_meta["session_id"] != session
             or turn_meta["thread_id"] != session
             or turn_meta["thread_source"] != "user"
         ):
-            return None
+            return []
         root = (
             Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve(strict=True)
             / "sessions"
         )
         path = _rollout(root, session)
         if path is None:
-            return None
-        messages = _messages(path, session, turn, item, call, code)
-        if not messages:
-            return None
+            return []
+        return _messages(path, session, turn, item, call, names, arguments)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return []
+
+
+def codex_registration(meta: dict[str, Any], code: str) -> dict[str, Any] | None:
+    """Called only by the protected bridge, with protocol metadata outside tool arguments."""
+    if not os.environ.get("SIGNET_HOST_KEY_FILE"):
         return None
+    names = ("mcp__agent-signet__signet_execute", "mcp__agent_signet__signet_execute")
+    messages = active_call(meta, names, {"code": code})
+    if not messages:
+        return None
+    session, turn = meta["threadId"], meta["x-codex-turn-metadata"]["turn_id"]
+    item, call = meta["itemId"], meta["callId"]
     identity = json.dumps([session, turn, item, call, code], separators=(",", ":")).encode()
     return {
         "tool_name": "signet_execute",
