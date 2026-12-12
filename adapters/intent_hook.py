@@ -17,6 +17,7 @@ Security properties:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -214,7 +215,26 @@ def process_event(payload: dict[str, Any], *, hub_url: str, token: str) -> dict[
     return {"skipped": f"unhandled_event:{event}"}
 
 
-def main() -> int:
+def _apply_cli_overrides(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--hub-url", default="")
+    parser.add_argument("--keychain", default="")
+    parser.add_argument("--token-file", default="")
+    parser.add_argument("--host-key-file", default="")
+    ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    mapping = {
+        "SIGNET_URL": ns.hub_url,
+        "SIGNET_TOKEN_KEYCHAIN": ns.keychain,
+        "SIGNET_TOKEN_FILE": ns.token_file,
+        "SIGNET_HOST_KEY_FILE": ns.host_key_file,
+    }
+    for env_key, val in mapping.items():
+        if val:
+            os.environ[env_key] = val
+
+
+def main(argv: list[str] | None = None) -> int:
+    _apply_cli_overrides(argv)
     if os.environ.get("SIGNET_DISABLED") == "1" or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1":
         print("{}")
         return 0

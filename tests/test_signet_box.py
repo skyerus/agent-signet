@@ -269,6 +269,115 @@ class TestSignetBox(unittest.TestCase):
         self.assertIn("danger-full-access", joined)
         self.assertIn("host.docker.internal", joined)
 
+    def test_t3_dropin_arg_normalization_and_version_probe(self):
+        from agent_signet.box import is_version_probe, normalize_box_harness_args
+
+        self.assertTrue(is_version_probe(["--version"]))
+        self.assertTrue(is_version_probe(["--", "-V"]))
+        self.assertFalse(is_version_probe(["acp", "--app-data-dir", "antigravity-acp"]))
+
+        agy_norm = normalize_box_harness_args(
+            "antigravity",
+            [
+                "acp",
+                "--gemini-dir",
+                "/Users/test/.t3/userdata/providers/antigravity/abc",
+                "--app-data-dir",
+                "antigravity-acp",
+                "--log-file=/tmp/host.log",
+            ],
+        )
+        self.assertEqual(agy_norm, ["--app-data-dir", "antigravity-acp"])
+
+        codex_norm = normalize_box_harness_args(
+            "codex",
+            ["app-server", "-c", "thread_unload_delay_secs=0"],
+        )
+        self.assertEqual(codex_norm, ["-c", "thread_unload_delay_secs=0"])
+
+    def test_connect_wires_host_key_intent_hooks_and_touchid(self):
+        from agent_signet.cli import main as cli_main
+
+        fake_home = self.root / "fake_home"
+        (fake_home / ".gemini" / "config").mkdir(parents=True)
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".codex" / "config.toml").write_text(
+            '[mcp_servers.agent-signet]\ncommand = "python3"\n\n[mcp_servers.agent-signet.env]\nSIGNET_URL = "http://127.0.0.1:8787"\n\n[features]\ngoals = true\n',
+            encoding="utf-8",
+        )
+        # Symlinked T3 Antigravity config should be deduplicated
+        t3_cfg = fake_home / ".t3" / "userdata" / "providers" / "antigravity" / "inst1" / "config"
+        t3_cfg.mkdir(parents=True)
+        (fake_home / ".gemini" / "config" / "hooks.json").write_text("{}", encoding="utf-8")
+        (t3_cfg / "hooks.json").symlink_to(fake_home / ".gemini" / "config" / "hooks.json")
+        key_file = self.root / "laptop.key"
+        key_file.write_text("ab" * 32, encoding="ascii")
+
+        with patch.object(Path, "home", return_value=fake_home):
+            rc = cli_main(
+                [
+                    "connect",
+                    "--harness",
+                    "antigravity",
+                    "--keychain",
+                    "laptop-antigravity",
+                    "--hub-url",
+                    "http://127.0.0.1:8787",
+                    "--guard-url",
+                    "http://127.0.0.1:8788",
+                    "--host-key-file",
+                    str(key_file),
+                    "--touchid-bin",
+                    "/usr/local/bin/signet-touchid",
+                    "--touchid-tag",
+                    "io.agent-signet.touchid.laptop",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rc2 = cli_main(
+                [
+                    "connect",
+                    "--harness",
+                    "codex",
+                    "--keychain",
+                    "laptop-codex",
+                    "--hub-url",
+                    "http://127.0.0.1:8787",
+                    "--host-key-file",
+                    str(key_file),
+                    "--touchid-bin",
+                    "/usr/local/bin/signet-touchid",
+                    "--touchid-tag",
+                    "io.agent-signet.touchid.laptop",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+
+        agy_hooks = json.loads((fake_home / ".gemini" / "config" / "hooks.json").read_text("utf-8"))
+        guard_entry = agy_hooks["agent-signet-guard"]
+        self.assertIn("PreInvocation", guard_entry)
+        self.assertIn("Stop", guard_entry)
+        self.assertIn("--host-key-file", guard_entry["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertIn("intent_hook.py", guard_entry["PreInvocation"][0]["hooks"][0]["command"])
+
+        agy_mcp = json.loads((fake_home / ".gemini" / "config" / "mcp_config.json").read_text("utf-8"))
+        env_agy = agy_mcp["mcpServers"]["agent-signet"]["env"]
+        self.assertEqual(env_agy["SIGNET_HOST_KEY_FILE"], str(key_file))
+        self.assertEqual(env_agy["SIGNET_TOUCHID_BIN"], "/usr/local/bin/signet-touchid")
+        self.assertEqual(env_agy["SIGNET_TOUCHID_TAG"], "io.agent-signet.touchid.laptop")
+
+        codex_hooks = json.loads((fake_home / ".codex" / "hooks.json").read_text("utf-8"))["hooks"]
+        self.assertIn("UserPromptSubmit", codex_hooks)
+        self.assertIn("Stop", codex_hooks)
+        self.assertIn("--host-key-file", codex_hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertIn("intent_hook.py", codex_hooks["UserPromptSubmit"][0]["hooks"][0]["command"])
+
+        codex_toml = (fake_home / ".codex" / "config.toml").read_text("utf-8")
+        self.assertIn(f'SIGNET_HOST_KEY_FILE = "{key_file}"', codex_toml)
+        self.assertIn('SIGNET_TOUCHID_BIN = "/usr/local/bin/signet-touchid"', codex_toml)
+        self.assertIn('SIGNET_TOUCHID_TAG = "io.agent-signet.touchid.laptop"', codex_toml)
+        self.assertIn("goals = true", codex_toml)
+
 
 if __name__ == "__main__":
     unittest.main()
