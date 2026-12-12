@@ -201,6 +201,7 @@ SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
 
 | File | Purpose |
 |---|---|
+| [Deploying Signet from chat](deploy/release.md) | An independent controller checks the requested production change against your conversation, verifies the exact commit and rolls back a failed startup. |
 | [`agent-signet.service`](deploy/agent-signet.service) | Generic `systemd` unit for self-hosting the Hub on `127.0.0.1:8787`. |
 | [`install-linux-systemd-creds.sh`](deploy/install-linux-systemd-creds.sh) | Migrates VPS Hermes profile tokens into `systemd-creds` (`LoadCredentialEncrypted=`) and removes plaintext `signet.token` files. |
 | [`install-mac-guard.sh`](deploy/install-mac-guard.sh) | Generic macOS LaunchAgent installer (`127.0.0.1:8788`), harness hooks, and baseline Layer 1 permission rails. |
