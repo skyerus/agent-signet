@@ -358,7 +358,10 @@ class TestSignetBox(unittest.TestCase):
         self.assertIn("PreInvocation", guard_entry)
         self.assertIn("Stop", guard_entry)
         self.assertIn("--host-key-file", guard_entry["PreToolUse"][0]["hooks"][0]["command"])
-        self.assertIn("intent_hook.py", guard_entry["PreInvocation"][0]["hooks"][0]["command"])
+        self.assertEqual(guard_entry["PreInvocation"][0]["type"], "command")
+        self.assertIn("intent_hook.py", guard_entry["PreInvocation"][0]["command"])
+        self.assertEqual(guard_entry["Stop"][0]["type"], "command")
+        self.assertIn("intent_hook.py", guard_entry["Stop"][0]["command"])
 
         agy_mcp = json.loads((fake_home / ".gemini" / "config" / "mcp_config.json").read_text("utf-8"))
         env_agy = agy_mcp["mcpServers"]["agent-signet"]["env"]
