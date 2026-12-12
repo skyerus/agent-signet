@@ -616,7 +616,10 @@ def _other_pretool_hooks(settings: dict) -> list:
             continue
         keep = [
             hook for hook in group.get("hooks", [])
-            if not ("pretool_hook.py" in hook.get("command", "") and "--server agent-signet" in hook["command"])
+            if not (
+                "pretool_hook.py" in hook.get("command", "")
+                and ("--server agent-signet" in hook["command"] or "SIGNET_SERVER=agent-signet " in hook["command"])
+            )
         ]
         if keep:
             others.append({**group, "hooks": keep})

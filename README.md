@@ -160,7 +160,15 @@ agent-signet export-host-key --id dev-agent --out /secure/handoff/dev-agent.key
 
 Deliver the key through a secret store and set `SIGNET_HOST_KEY_FILE` to its protected path for the hook and Code Mode bridge or host plugin. Keep it out of agent shells, workspaces and tool arguments. Use a private connection or TLS and keep both clocks within 60 seconds. Rotating the agent token invalidates the host key. Export and provision a new one after rotation.
 
-For Codex, review the `PreToolUse` hook in `/hooks` and use the matcher `^mcp__agent[-_]signet__.*$`. The harness must supply the active session and turn, and forward `updatedInput` to the bridge. Each Code Mode handoff is bound to one run of the exact snippet. A missing handoff cannot authorize a write automatically.
+#### Automatic judging in T3 Code and Codex
+
+With a protected host, the configured judge compares each proposed write with the user's request. A matching action can proceed without a click. Account grants, sensitive-action rules and one-use leases still apply.
+
+The Codex `PreToolUse` hook normally passes a single-use ticket through `updatedInput`. Review the hook in `/hooks` after installing or changing it. The matcher `^mcp__agent[-_]signet__.*$` covers both spellings of the server name.
+
+If a Code Mode call arrives without a ticket, the protected bridge can use the Codex MCP session, turn and tool identifiers to locate the matching user event. Point the bridge's `CODEX_HOME` at the host's protected Codex directory (default `~/.codex`). Keep the session files out of the agent's write access. The bridge checks for an active call before the first write and sends authenticated evidence to the Hub. A supplied but invalid ticket, a closed call or an ambiguous session fails verification. Read-only calls need no transcript lookup in the bridge.
+
+Run `SIGNET_TEST_CODEX=1 PYTHONPATH=src python3 -m unittest discover -s tests -p test_host_auth.py` to exercise the installed Codex client. The test uses an isolated Codex home, a scripted local model endpoint and a disposable mailbox.
 
 **4. Switch judges without a restart.**
 

@@ -109,7 +109,7 @@ class ExecutionContextStore:
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
         ttl_seconds: float | None = None,
-    ) -> None:
+    ) -> bool:
         now = time.monotonic()
         clean = [str(m).strip() for m in user_messages if str(m).strip()][-20:]
         payload: dict[str, Any] = {
@@ -121,7 +121,11 @@ class ExecutionContextStore:
         }
         with self._lock:
             self._prune_locked(now)
-            self._contexts[self._key(agent_id, execution_id)] = (now + (ttl_seconds or self._ttl), payload)
+            key = self._key(agent_id, execution_id)
+            if execution_id.startswith("call:") and key in self._contexts:
+                return False
+            self._contexts[key] = (now + (ttl_seconds or self._ttl), payload)
+            return True
 
     def get_context(
         self, agent_id: str, execution_id: str, *, run_id: str = "", conversation_id: str = ""

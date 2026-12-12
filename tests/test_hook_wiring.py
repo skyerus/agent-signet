@@ -61,7 +61,8 @@ class TestCrossPlatformHookWiring(unittest.TestCase):
         other = {"matcher": "Bash", "hooks": [{"command": "check-commands"}]}
         observer = {"command": "log-mcp"}
         old = {"command": "python /opt/signet/pretool_hook.py --server agent-signet --harness codex"}
-        shared = {"matcher": "mcp__agent-signet__.*", "hooks": [observer, old]}
+        original = {"command": "SIGNET_SERVER=agent-signet SIGNET_HARNESS=codex python3 /opt/signet/pretool_hook.py"}
+        shared = {"matcher": "mcp__agent-signet__.*", "hooks": [observer, old, original]}
         current = {"matcher": "^mcp__agent[-_]signet__.*$", "hooks": [old]}
         self.assertEqual(
             cli._other_pretool_hooks({"PreToolUse": [other, shared, current]}),

@@ -36,7 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 SAFE_IMPORTS = frozenset(
@@ -653,7 +653,7 @@ class CodeModeBridge:
             )
         return {"content": [{"type": "text", "text": text}]}
 
-    def handle_execute(self, args: dict[str, Any]) -> dict[str, Any]:
+    def handle_execute(self, args: dict[str, Any], *, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         code = str(args.get("code") or "")
         if not code.strip():
             return {"isError": True, "content": [{"type": "text", "text": "No code provided to signet_execute."}]}
@@ -672,6 +672,27 @@ class CodeModeBridge:
         else:
             exec_id = hashlib.sha256(code.encode("utf-8")).hexdigest()[:32]
         run_id = secrets.token_hex(16)
+        needs_context = ticket is None and isinstance(meta, dict) and (
+            "x-codex-turn-metadata" in meta or "threadId" in meta and "itemId" in meta
+        )
+
+        def context_for_write() -> str:
+            nonlocal needs_context, exec_id
+            if not needs_context:
+                return exec_id
+            # Never fall back to a code digest or another host's conversation
+            # when a Codex request is missing authenticated prompt evidence.
+            needs_context = False
+            exec_id = "call:" + secrets.token_hex(32)
+            from agent_signet.codex_intent import codex_registration
+
+            registration = codex_registration(meta, code)
+            if registration:
+                verdict = self._post("/v1/evaluate", registration)
+                if verdict.get("decision") != "allow" or verdict.get("execution_id") != registration["execution_id"]:
+                    raise ValueError(verdict.get("reason") or "Codex intent registration failed")
+                exec_id = registration["execution_id"]
+            return exec_id
         # Minimal secretless environment for the child runner
         child_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -719,7 +740,7 @@ class CodeModeBridge:
                     tool_ref = str(msg.get("tool") or "")
                     call_args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
                     t_call = time.monotonic()
-                    reply = self._execute_nested_call(tool_ref, call_args, exec_id, run_id=run_id)
+                    reply = self._execute_nested_call(tool_ref, call_args, context_for_write, run_id=run_id)
                     # Do not charge blocking upstream RPC wait time against the local sandbox CPU budget.
                     deadline += time.monotonic() - t_call
                     proc.stdin.write(json.dumps(reply, ensure_ascii=True) + "\n")
@@ -762,7 +783,9 @@ class CodeModeBridge:
                 except Exception:
                     pass
 
-    def _execute_nested_call(self, tool_ref: str, call_args: dict[str, Any], exec_id: str, *, run_id: str = "") -> dict[str, Any]:
+    def _execute_nested_call(
+        self, tool_ref: str, call_args: dict[str, Any], context_for_write: Callable[[], str] | str, *, run_id: str = ""
+    ) -> dict[str, Any]:
         wire, meta = self._resolve_tool(tool_ref)
         ann = meta.get("annotations") if isinstance(meta, dict) and isinstance(meta.get("annotations"), dict) else {}
         is_readonly = ann.get("readOnlyHint") is True
@@ -773,11 +796,11 @@ class CodeModeBridge:
                 eval_payload: dict[str, Any] = {
                     "tool_name": wire,
                     "tool_args": call_args,
-                    "execution_id": exec_id,
+                    "execution_id": context_for_write() if callable(context_for_write) else context_for_write,
                     "run_id": run_id or secrets.token_hex(16),
                 }
                 conv_id = (os.environ.get("SIGNET_CONVERSATION_ID") or "").strip()
-                if conv_id:
+                if conv_id and not eval_payload["execution_id"].startswith("call:"):
                     eval_payload["conversation_id"] = conv_id
                 esc_mode = (os.environ.get("SIGNET_ESCALATION_MODE") or "").strip()
                 if esc_mode:
@@ -866,7 +889,7 @@ class CodeModeBridge:
                 if name == "signet_search":
                     result = self.handle_search(cargs)
                 elif name == "signet_execute":
-                    result = self.handle_execute(cargs)
+                    result = self.handle_execute(cargs, meta=params.get("_meta"))
                 else:
                     result = {"isError": True, "content": [{"type": "text", "text": f"Unknown Code Mode tool: {name}"}]}
                 resp = {"jsonrpc": "2.0", "id": rpc_id, "result": result}

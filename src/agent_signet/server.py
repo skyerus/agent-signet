@@ -1230,7 +1230,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx_ttl: float | None = None
                 if isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
                     ctx_ttl = min(float(raw_ttl), 600.0)
-                ctx.exec_contexts.put(
+                registered = ctx.exec_contexts.put(
                     agent["id"],
                     exec_id,
                     user_messages,
@@ -1240,6 +1240,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     trusted_user_rules=trusted_user_rules,
                     ttl_seconds=ctx_ttl,
                 )
+                if not registered:
+                    self._reject_intent(agent["id"], "mcp:signet/codemode:signet_execute",
+                                        "This Codex call has already been registered.")
+                    return
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", "mcp:signet/codemode:signet_execute", "allow", "Registered ephemeral Code Mode execution context; nested writes will be judged per call.", "codemode_exec", latency)
                 self._send_json(
