@@ -150,20 +150,20 @@ On macOS this stores the agent token in Keychain (`security`), on Windows in use
 
 **Upgrade the Hub first, then the adapters.** Keep lease enforcement enabled. Existing agent tokens still allow permitted reads. Without authenticated intent, the Hub denies writes by default and records `unverified_intent` in the audit log.
 
-Agent Signet authenticates conversations via an **append-only, SHA-256-chained Conversation Ledger** (`/v1/intent/append`, `/v1/intent/close-turn`, `/v1/intent/link-subagent`) and per-agent **assurance tiers** (`isolated_host`, `sandboxed_workstation`, `unverified`):
+Agent Signet authenticates conversations via an **append-only, SHA-256-chained Conversation Ledger** (`/v1/intent/append`, `/v1/intent/close-turn`, `/v1/intent/link-subagent`) and per-agent **protection tiers** (`unverified` → `standard` → `isolated`):
 
-- **`isolated_host` (strongest — protects against mistakes, prompt injection, and compromised agents):**
+- **`unverified` (reads only):** No host signing key provisioned; permitted reads pass, and all automatic writes route to `hub_hold` or fail closed.
+- **`standard` (workstation — host-signed intent + hardware confirmation on high-impact actions):** Routine aligned writes run automatically against the signed ledger; `hard_confirm` and MCP `destructiveHint: true` actions require out-of-band confirmation — either via **macOS Touch ID / Secure Enclave** (`tools/touchid-signer/build.sh` + `/v1/touchid/verify` pure-Python P-256 verification) or `hub_hold` in the Web Control Plane.
+- **`isolated` (strongest — OS/container boundary between agent and host signing key):**
   - **Local Mac/Linux (`agent-signet box`):** Run unmodified `agy acp` or `codex app-server` in full dangerous mode inside an isolated Docker container (`deploy/box/Dockerfile`) behind the host-side **Prompt Proxy** and **Host MCP Bridge** (`src/agent_signet/box.py`, `adapters/box_mcp_shim.py`). Zero Signet tokens or host keys enter the container; every human prompt is signed on the host before crossing into the container, and turns close on completion.
   - **Linux VPS (`deploy/vps-isolate.sh`):** Split services across `signet-host` (holds `systemd-creds` tokens and host keys via `SIGNET_HOST_KEY_CREDENTIAL` in `$CREDENTIALS_DIRECTORY`, owns gateway ingress) and unprivileged `agent-exec` (workspace shell execution via `bwrap`).
   - **Native iOS builds (`integrations/xcode-local.json`):** Containerized agents call `agent_signet.servers.xcode_mcp` on the host, which runs bare-metal `xcodebuild` and `xcrun simctl` inside macOS Seatbelt with zero compile overhead while blocking `~/.ssh`, Keychain, harness configs, and `127.0.0.1`.
-- **`sandboxed_workstation` (shared-UID workstation):** Routine aligned writes run automatically against the signed ledger; `hard_confirm` and MCP `destructiveHint: true` writes require out-of-band confirmation — either via **macOS Touch ID / Secure Enclave** (`tools/touchid-signer/build.sh` + `/v1/touchid/verify` pure-Python P-256 verification) or `hub_hold` in the Web Control Plane.
-- **`unverified`:** Reads pass; all writes route to `hub_hold` or fail closed.
 
 Run these commands on the Hub as its operator to export a host signing key and configure an agent's tier:
 
 ```bash
 agent-signet export-host-key --id dev-agent --out /secure/handoff/dev-agent.key
-agent-signet set-assurance-tier --id dev-agent --tier isolated_host
+agent-signet set-assurance-tier --id dev-agent --tier isolated
 ```
 
 Deliver the key through a secret store (`SIGNET_HOST_KEY_FILE` or Linux `SIGNET_HOST_KEY_CREDENTIAL` in `$CREDENTIALS_DIRECTORY`). Keep it out of agent shells, workspaces, containers, and tool arguments. Rotating the agent token invalidates the host key.

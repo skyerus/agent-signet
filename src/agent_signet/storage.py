@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS agents (
     token_hash TEXT NOT NULL UNIQUE,
     grants_json TEXT NOT NULL DEFAULT '[]',
     escalation_mode TEXT NOT NULL DEFAULT 'conversational_deny', -- "conversational_deny" | "harness_ask" | "hub_hold"
-    assurance_tier TEXT NOT NULL DEFAULT 'isolated_host', -- "isolated_host" | "sandboxed_workstation" | "unverified"
+    assurance_tier TEXT NOT NULL DEFAULT 'isolated', -- "unverified" | "standard" | "isolated"
     enforce_lease INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
@@ -201,7 +201,10 @@ class SignetStore:
     def _migrate_agents_locked(self) -> None:
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(agents)").fetchall()}
         if "assurance_tier" not in cols:
-            self._conn.execute("ALTER TABLE agents ADD COLUMN assurance_tier TEXT NOT NULL DEFAULT 'isolated_host'")
+            self._conn.execute("ALTER TABLE agents ADD COLUMN assurance_tier TEXT NOT NULL DEFAULT 'isolated'")
+        # Migrate legacy tier names to the canonical unverified / standard / isolated ladder
+        self._conn.execute("UPDATE agents SET assurance_tier = 'standard' WHERE assurance_tier = 'sandboxed_workstation'")
+        self._conn.execute("UPDATE agents SET assurance_tier = 'isolated' WHERE assurance_tier = 'isolated_host'")
 
     def close(self) -> None:
         with self._lock:
@@ -431,7 +434,23 @@ class SignetStore:
 
     # --- Agents & Grants ---
 
-    VALID_ASSURANCE_TIERS = ("isolated_host", "sandboxed_workstation", "unverified")
+    VALID_ASSURANCE_TIERS = ("unverified", "standard", "isolated")
+    ASSURANCE_TIER_ALIASES = {
+        "sandboxed_workstation": "standard",
+        "isolated_host": "isolated",
+    }
+
+    @classmethod
+    def normalize_assurance_tier(cls, assurance_tier: str | None, *, default: str = "isolated") -> str:
+        raw = str(assurance_tier or "").strip().lower()
+        if not raw:
+            return default
+        tier = cls.ASSURANCE_TIER_ALIASES.get(raw, raw)
+        if tier not in cls.VALID_ASSURANCE_TIERS:
+            raise ValueError(
+                f"Invalid assurance_tier '{assurance_tier}'; expected one of {', '.join(cls.VALID_ASSURANCE_TIERS)}"
+            )
+        return tier
 
     def create_agent(
         self,
@@ -442,11 +461,9 @@ class SignetStore:
         escalation_mode: str = "conversational_deny",
         enforce_lease: bool = True,
         explicit_token: str | None = None,
-        assurance_tier: str = "isolated_host",
+        assurance_tier: str = "isolated",
     ) -> tuple[dict[str, Any], str]:
-        tier = str(assurance_tier or "isolated_host").strip().lower()
-        if tier not in self.VALID_ASSURANCE_TIERS:
-            raise ValueError(f"Invalid assurance_tier '{assurance_tier}'; expected one of {', '.join(self.VALID_ASSURANCE_TIERS)}")
+        tier = self.normalize_assurance_tier(assurance_tier, default="isolated")
         now = time.time()
         token = explicit_token or generate_agent_token()
         t_hash = hash_token(token)
@@ -473,9 +490,10 @@ class SignetStore:
         return self.get_agent(agent_id), token  # type: ignore
 
     def update_agent_assurance_tier(self, agent_id: str, assurance_tier: str) -> dict[str, Any] | None:
-        tier = str(assurance_tier or "").strip().lower()
-        if tier not in self.VALID_ASSURANCE_TIERS:
+        raw = str(assurance_tier or "").strip().lower()
+        if not raw:
             raise ValueError(f"Invalid assurance_tier '{assurance_tier}'; expected one of {', '.join(self.VALID_ASSURANCE_TIERS)}")
+        tier = self.normalize_assurance_tier(raw)
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE agents SET assurance_tier = ?, updated_at = ? WHERE id = ?",
@@ -624,7 +642,7 @@ class SignetStore:
             "description": row["description"],
             "grants": json.loads(row["grants_json"]),
             "escalation_mode": row["escalation_mode"],
-            "assurance_tier": row["assurance_tier"] if "assurance_tier" in keys and row["assurance_tier"] else "isolated_host",
+            "assurance_tier": SignetStore.normalize_assurance_tier(row["assurance_tier"] if "assurance_tier" in keys else None),
             "enforce_lease": bool(row["enforce_lease"]),
             "active": bool(row["active"]),
             "created_at": row["created_at"],

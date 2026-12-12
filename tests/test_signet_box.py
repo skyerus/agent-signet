@@ -41,7 +41,7 @@ class TestSignetBox(unittest.TestCase):
             "box-agent",
             "Box Agent",
             [{"integration": "demo-mail", "instance": "work"}],
-            assurance_tier="isolated_host",
+            assurance_tier="isolated",
         )
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.addCleanup(self.server.server_close)

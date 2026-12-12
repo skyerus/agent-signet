@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible Linux VPS two-user privilege separation for Agent Signet (`isolated_host`).
+# Reproducible Linux VPS two-user privilege separation for Agent Signet (`isolated`).
 #
 # Splits the VPS agent runtime across two dedicated unprivileged OS users:
 #   1. `signet-host` — runs the gateway/harness ingress (Hermes / Riptide ACP), holds
@@ -136,7 +136,7 @@ if [ -n "$AGENT_IDS" ]; then
     systemd-creds encrypt --name="signet-host-key-${safe_id}" "$tmp_key" "${CREDSTORE_DIR}/signet-host-key-${safe_id}.cred"
     rm -f "$tmp_key"
     chmod 0400 "${CREDSTORE_DIR}/signet-host-key-${safe_id}.cred"
-    python3 -m agent_signet --data-dir "$SIGNET_DATA_DIR" set-assurance-tier --id "$aid" --tier isolated_host
+    python3 -m agent_signet --data-dir "$SIGNET_DATA_DIR" set-assurance-tier --id "$aid" --tier isolated
   done
 fi
 
