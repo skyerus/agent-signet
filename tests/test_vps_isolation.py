@@ -92,6 +92,31 @@ class TestVpsIsolation(unittest.TestCase):
             self.assertIsNotNone(snap)
             self.assertEqual(snap["user_messages"], ["Deploy the latest verified release."])
 
+            # Multi-profile auto-resolution: HERMES_HOME=<root>/profiles/rack without explicit SIGNET_HOST_KEY_CREDENTIAL
+            _, rack_tok = ctx.store.create_agent("vps-rack", "VPS Rack", [])
+            (cred_dir / "signet-host-key-rack").write_text(
+                ctx.store.host_key_for_agent("vps-rack").hex() + "\n", encoding="ascii"
+            )
+            rack_home = root / "profiles" / "rack"
+            rack_home.mkdir(parents=True)
+            with patch.dict(
+                os.environ,
+                {
+                    "SIGNET_URL": url,
+                    "SIGNET_TOKEN": rack_tok,
+                    "SIGNET_HOST_KEY_FILE": "",
+                    "SIGNET_HOST_KEY_CREDENTIAL": "",
+                    "HERMES_HOME": str(rack_home),
+                    "CREDENTIALS_DIRECTORY": str(cred_dir),
+                    "SIGNET_QUIET": "1",
+                },
+                clear=False,
+            ):
+                hermes_adapter.pre_llm_call(session_id="rack-chat-1", user_message="Check Rack builds.")
+            rack_snap = ctx.ledger.get_session_context("vps-rack", "rack-chat-1", require_open_turn=True)
+            self.assertIsNotNone(rack_snap)
+            self.assertEqual(rack_snap["user_messages"], ["Check Rack builds."])
+
     def test_vps_isolate_script_syntax_and_dry_run(self):
         script = ROOT / "deploy" / "vps-isolate.sh"
         subprocess.run(["bash", "-n", str(script)], check=True)
