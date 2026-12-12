@@ -729,6 +729,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if path == "/v1/touchid/verify":
                 self._handle_touchid_verify()
                 return
+            if path == "/v1/host-key/claim":
+                self._handle_host_key_claim()
+                return
             if path == "/v1/browser/observe":
                 self._handle_browser_observe()
                 return
@@ -1285,6 +1288,54 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             self._send_json(200, {"ok": True, **res})
+
+        def _handle_host_key_claim(self) -> None:
+            """Allow an already-authenticated agent to claim its host signing key using a single-use pairing code."""
+            t0 = time.monotonic()
+            agent = self._require_agent()
+            if not agent:
+                return
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            code = str(body.get("code") or "").strip()
+            if not code:
+                self._send_json(400, {"ok": False, "error": "Pairing code is required."})
+                return
+            key = ctx.store.consume_host_key_claim(agent["id"], code)
+            latency = int((time.monotonic() - t0) * 1000)
+            if key is None:
+                ctx.store.record_audit(
+                    agent["id"],
+                    "host_key_claim",
+                    f"agent:{agent['id']}",
+                    "deny",
+                    "Invalid, expired, or already used pairing code.",
+                    "host_key_claim_rejected",
+                    latency,
+                )
+                self._send_json(403, {"ok": False, "error": "Invalid, expired, or already used pairing code."})
+                return
+            ctx.store.record_audit(
+                agent["id"],
+                "host_key_claim",
+                f"agent:{agent['id']}",
+                "allow",
+                "Claimed host signing key via single-use pairing code.",
+                "host_key_claimed",
+                latency,
+            )
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "agent_id": agent["id"],
+                    "host_key_hex": key.hex(),
+                    "assurance_tier": agent["assurance_tier"],
+                },
+            )
 
         def _handle_touchid_verify(self) -> None:
             """Verify a Secure Enclave ECDSA P-256 Touch ID approval signature and mint a single-use lease."""
@@ -2251,6 +2302,27 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 ctx.store.record_audit("admin", "touchid_key_registered", f"agent:{agent_id}", "allow", f"Registered Touch ID key {rec['id']}", "admin", 0)
                 self._send_json(200, {"key": rec})
+                return
+
+            if path.startswith("/admin/api/agents/") and path.endswith("/pair-host-key"):
+                agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/pair-host-key")]).strip("/")
+                raw_ttl = body.get("ttl_seconds", 900)
+                try:
+                    ttl_seconds = int(raw_ttl)
+                    claim = ctx.store.create_host_key_claim(agent_id, ttl_seconds=ttl_seconds)
+                except (ValueError, TypeError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                ctx.store.record_audit(
+                    "admin",
+                    "host_key_claim_created",
+                    f"agent:{agent_id}",
+                    "allow",
+                    f"Created single-use host-key pairing code (ttl={claim['ttl_seconds']}s)",
+                    "admin",
+                    0,
+                )
+                self._send_json(200, {"claim": claim})
                 return
 
             if path == "/admin/api/peers":
