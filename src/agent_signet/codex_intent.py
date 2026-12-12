@@ -35,7 +35,28 @@ def _rollout(root: Path, session: str) -> Path | None:
     return path
 
 
-def _messages(path: Path, session: str, turn: str, item_id: str, call_id: str, code: str) -> list[str]:
+def _is_interactive_codex_source(meta_payload: dict[str, Any], *, allow_exec: bool = False) -> bool:
+    """Reject non-interactive `codex exec` and `subAgent` sessions unless explicitly opted in."""
+    if meta_payload.get("thread_source") != "user":
+        return False
+    sess_source = meta_payload.get("source")
+    if sess_source is None:
+        return True  # Older synthetic fixtures without a `source` field
+    if isinstance(sess_source, dict):
+        if "subAgent" in sess_source or "subagent" in sess_source:
+            return False
+        return False
+    norm = str(sess_source).strip().lower()
+    if norm.startswith("subagent"):
+        return False
+    if norm == "exec":
+        return allow_exec
+    return norm in ("cli", "vscode", "appserver")
+
+
+def _messages(
+    path: Path, session: str, turn: str, item_id: str, call_id: str, code: str, *, allow_exec: bool = False
+) -> list[str]:
     history: deque[str] = deque(maxlen=12)
     active = ""
     have_prompt = False
@@ -43,7 +64,7 @@ def _messages(path: Path, session: str, turn: str, item_id: str, call_id: str, c
     with path.open("rb") as stream:
         first = json.loads(stream.readline())
         source = first["payload"]
-        if first["type"] != "session_meta" or source["id"] != session or source.get("thread_source") != "user":
+        if first["type"] != "session_meta" or source["id"] != session or not _is_interactive_codex_source(source, allow_exec=allow_exec):
             return []
         for line in stream:
             # Long sessions contain large binary tool outputs. Never read these
@@ -124,7 +145,8 @@ def codex_registration(meta: dict[str, Any], code: str) -> dict[str, Any] | None
         path = _rollout(root, session)
         if path is None:
             return None
-        messages = _messages(path, session, turn, item, call, code)
+        allow_exec = os.environ.get("SIGNET_ALLOW_CODEX_EXEC", "").strip() == "1"
+        messages = _messages(path, session, turn, item, call, code, allow_exec=allow_exec)
         if not messages:
             return None
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError):

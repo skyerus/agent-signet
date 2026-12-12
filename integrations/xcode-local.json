@@ -1,0 +1,17 @@
+{
+  "id": "xcode-local",
+  "display_name": "Xcode & iOS Simulator (Seatbelt)",
+  "protocol": "mcp",
+  "category": "developer",
+  "description": "Zero-overhead macOS Seatbelt-wrapped Xcode build, test, and iOS Simulator screenshot MCP server for containerized agents.",
+  "auth": {
+    "type": "none",
+    "provider": "xcode-local"
+  },
+  "default_transport": {
+    "type": "stdio",
+    "command": "python3",
+    "args": ["-m", "agent_signet.servers.xcode_mcp"]
+  },
+  "plain_english_guidance": "Allow inspecting Xcode versions, listing simulators, taking simulator screenshots, and building or testing iOS projects requested in the user's conversation."
+}

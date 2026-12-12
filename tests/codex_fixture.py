@@ -70,6 +70,7 @@ approval_mode="approve"
 SIGNET_URL={json.dumps(url)}
 SIGNET_TOKEN={json.dumps(token)}
 SIGNET_HOST_KEY_FILE={json.dumps(str(key))}
+SIGNET_ALLOW_CODEX_EXEC="1"
 CODEX_HOME={json.dumps(str(home))}
 """
         )

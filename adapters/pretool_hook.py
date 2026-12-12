@@ -916,7 +916,10 @@ def main(argv: list[str] | None = None) -> int:
     # to the Hub. The sandbox can still perform reads. The Hub checks each write.
     hub_browser = _is_hub_browser_tool(tool_name) or (not guard_url and _is_cua_driver_mcp_tool(tool_name))
     is_hub = _is_signet_hub_tool(tool_name, server_filter) and not hub_browser
-    has_signer = bool(os.environ.get("SIGNET_HOST_KEY_FILE"))
+    has_signer = bool(
+        os.environ.get("SIGNET_HOST_KEY_FILE")
+        or (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") and os.environ.get("CREDENTIALS_DIRECTORY"))
+    )
     is_execute = is_hub and tool_name.split("__")[-1].endswith("signet_execute")
     codex_session = ""
     if is_execute and not has_signer:
@@ -1016,9 +1019,19 @@ def main(argv: list[str] | None = None) -> int:
 
     esc_mode = _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE")
 
-    # Make two simultaneous Codex calls with identical source distinguishable.
-    # Codex passes updatedInput to the bridge, never to the sandboxed snippet.
-    ticket = secrets.token_hex(32) if codex_session and is_execute else ""
+    # Make simultaneous signet_execute calls with identical source distinguishable across
+    # both Codex (`updatedInput`) and Antigravity 1.5+ (`overwrite`, identified by
+    # hookEventName=="PreToolUse" + toolCall.id). The random ticket is injected only into
+    # the tool arguments forwarded to the bridge, never into the snippet.
+    raw_tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    is_agy_execute = (
+        harness == "antigravity"
+        and has_signer
+        and is_execute
+        and payload.get("hookEventName") == "PreToolUse"
+        and bool(raw_tc.get("id"))
+    )
+    ticket = secrets.token_hex(32) if (codex_session and is_execute) or is_agy_execute else ""
 
     def _send_hub_eval(imgs: list[dict[str, str]], refs: list[str]) -> dict[str, Any]:
         req_body: dict[str, Any] = {
@@ -1069,6 +1082,15 @@ def main(argv: list[str] | None = None) -> int:
         _save_hook_cache(cache)
 
     if ticket and verdict.get("decision") == "allow":
+        if harness == "antigravity":
+            raw_tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            raw_tc_name = str(raw_tc.get("name") or "")
+            if raw_tc_name == "call_mcp_tool":
+                overwrite = {"Arguments": {**tool_args, "_signet_ticket": ticket}}
+            else:
+                overwrite = {"_signet_ticket": ticket}
+            print(json.dumps({"decision": "auto_approve", "reason": str(verdict.get("reason") or "Evaluated by Agent Signet."), "overwrite": overwrite}))
+            return 0
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "allow",

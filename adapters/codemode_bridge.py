@@ -233,7 +233,7 @@ class _KeepAliveClient:
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
-            if path == "/v1/evaluate" and os.environ.get("SIGNET_HOST_KEY_FILE"):
+            if path == "/v1/evaluate" and (os.environ.get("SIGNET_HOST_KEY_FILE") or os.environ.get("SIGNET_HOST_KEY_CREDENTIAL")):
                 from agent_signet.host_auth import host_headers
 
                 headers.update(host_headers(path, body))
@@ -483,6 +483,7 @@ class CodeModeBridge:
                     "type": "object",
                     "properties": {
                         "code": {"type": "string", "description": "Python snippet using signet.call(...), signet.peers(...), and print(...)."},
+                        "_signet_ticket": {"type": "string", "description": "Internal single-use host execution ticket injected by Signet hooks."},
                     },
                     "required": ["code"],
                 },
@@ -662,8 +663,11 @@ class CodeModeBridge:
         if ast_err:
             return {"isError": True, "content": [{"type": "text", "text": f"[Code Mode Sandbox Blocked] {ast_err}"}]}
 
+        box_session = (os.environ.get("SIGNET_BOX_SESSION_ID") or "").strip()
         ticket = args.get("_signet_ticket")
-        if ticket is not None:
+        if box_session:
+            exec_id = f"box:{box_session}"
+        elif ticket is not None:
             from agent_signet.host_auth import execution_key
             try:
                 exec_id = execution_key(code, str(ticket))
@@ -672,7 +676,7 @@ class CodeModeBridge:
         else:
             exec_id = hashlib.sha256(code.encode("utf-8")).hexdigest()[:32]
         run_id = secrets.token_hex(16)
-        needs_context = ticket is None and isinstance(meta, dict) and (
+        needs_context = (not box_session) and ticket is None and isinstance(meta, dict) and (
             "x-codex-turn-metadata" in meta or "threadId" in meta and "itemId" in meta
         )
 
@@ -800,12 +804,37 @@ class CodeModeBridge:
                     "run_id": run_id or secrets.token_hex(16),
                 }
                 conv_id = (os.environ.get("SIGNET_CONVERSATION_ID") or "").strip()
-                if conv_id and not eval_payload["execution_id"].startswith("call:"):
+                if conv_id and not eval_payload["execution_id"].startswith(("call:", "box:")):
                     eval_payload["conversation_id"] = conv_id
                 esc_mode = (os.environ.get("SIGNET_ESCALATION_MODE") or "").strip()
                 if esc_mode:
                     eval_payload["escalation_mode"] = esc_mode
+                touchid_bin = (os.environ.get("SIGNET_TOUCHID_BIN") or "").strip()
+                touchid_tag = (os.environ.get("SIGNET_TOUCHID_TAG") or "").strip()
+                if touchid_bin and touchid_tag and Path(touchid_bin).is_file():
+                    eval_payload["touchid_capable"] = True
                 verdict = self._post("/v1/evaluate", eval_payload)
+                if verdict.get("decision") == "touchid_required" and touchid_bin and touchid_tag:
+                    ch = verdict.get("challenge") if isinstance(verdict.get("challenge"), dict) else {}
+                    payload_txt = str(ch.get("payload_to_sign") or "")
+                    cid = str(ch.get("challenge_id") or "")
+                    reason_txt = f"Agent Signet: approve {ch.get('tool_uri') or wire}"
+                    if payload_txt and cid:
+                        sign_proc = subprocess.run(
+                            [touchid_bin, "sign", "--tag", touchid_tag, "--reason", reason_txt],
+                            input=payload_txt,
+                            text=True,
+                            capture_output=True,
+                            timeout=60,
+                        )
+                        if sign_proc.returncode == 0:
+                            signed_out = json.loads(sign_proc.stdout)
+                            verdict = self._post(
+                                "/v1/touchid/verify",
+                                {"challenge_id": cid, "signature_hex": str(signed_out.get("signature_hex") or "")},
+                            )
+                        else:
+                            return {"ok": False, "error": f"[touchid_denied] Touch ID confirmation cancelled or failed."}
             except Exception as exc:
                 return {"ok": False, "error": f"Agent Signet evaluation failed: {exc}"}
             if verdict.get("decision") != "allow":
