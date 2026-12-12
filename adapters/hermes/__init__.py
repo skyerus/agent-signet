@@ -148,16 +148,65 @@ def _is_browser_tool(tool_name: str) -> bool:
     )
 
 
-def _has_host_signer() -> bool:
+def _discover_profile_slugs() -> list[str]:
+    home_candidates: list[Path] = []
     try:
-        src_dir = str(Path(__file__).resolve().parents[2] / "src")
-        if src_dir not in sys.path:
-            sys.path.insert(0, src_dir)
-        from agent_signet.host_auth import has_host_key
+        from hermes_cli.config import get_hermes_home  # type: ignore[import-not-found]
 
-        return has_host_key()
+        home_candidates.append(Path(get_hermes_home()))
     except Exception:
-        return bool(os.environ.get("SIGNET_HOST_KEY_FILE"))
+        pass
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        home_candidates.append(Path(env_home))
+    try:
+        home_candidates.append(Path(__file__).parent.parent.parent)
+    except Exception:
+        pass
+    slugs: list[str] = []
+    for hd in home_candidates:
+        s = _profile_slug_from_home(hd)
+        if s and s not in slugs:
+            slugs.append(s)
+    return slugs
+
+
+def _resolve_host_key_cred_name() -> str:
+    explicit = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+    if explicit:
+        return explicit
+    cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+    if not cred_dir:
+        return ""
+    cpath = Path(cred_dir)
+    for slug in _discover_profile_slugs():
+        cand = f"signet-host-key-{slug}"
+        if (cpath / cand).is_file():
+            return cand
+    return ""
+
+
+def _host_headers_for_profile(path: str, data: bytes) -> dict[str, str]:
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from agent_signet.host_auth import host_headers
+
+    cred_name = _resolve_host_key_cred_name()
+    prev = os.environ.get("SIGNET_HOST_KEY_CREDENTIAL")
+    try:
+        if cred_name and not prev:
+            os.environ["SIGNET_HOST_KEY_CREDENTIAL"] = cred_name
+        return host_headers(path, data)
+    finally:
+        if cred_name and not prev:
+            os.environ.pop("SIGNET_HOST_KEY_CREDENTIAL", None)
+
+
+def _has_host_signer() -> bool:
+    if (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip():
+        return True
+    return bool(_resolve_host_key_cred_name())
 
 
 def pre_llm_call(**kwargs: Any) -> None:
@@ -191,11 +240,6 @@ def pre_llm_call(**kwargs: Any) -> None:
             hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
             token = _resolve_token()
             if token:
-                src_dir = str(Path(__file__).resolve().parents[2] / "src")
-                if src_dir not in sys.path:
-                    sys.path.insert(0, src_dir)
-                from agent_signet.host_auth import host_headers
-
                 path = "/v1/intent/append"
                 data = json.dumps(
                     {
@@ -213,7 +257,7 @@ def pre_llm_call(**kwargs: Any) -> None:
                     headers={
                         "Content-Type": "application/json",
                         "Authorization": f"Bearer {token}",
-                        **host_headers(path, data),
+                        **_host_headers_for_profile(path, data),
                     },
                 )
                 with urllib.request.urlopen(req, timeout=5):
@@ -290,13 +334,11 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
         endpoint = f"{hub_url}/v1/evaluate"
 
     try:
-        from agent_signet.host_auth import host_headers
-
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             endpoint, data=data, method="POST",
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
-                     **host_headers(endpoint[len(hub_url):], data)},
+                     **_host_headers_for_profile(endpoint[len(hub_url):], data)},
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             verdict = json.loads(resp.read().decode("utf-8"))

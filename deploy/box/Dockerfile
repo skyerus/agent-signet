@@ -24,13 +24,11 @@ RUN mkdir -p /opt/agent-signet/adapters
 COPY adapters/box_mcp_shim.py /opt/agent-signet/adapters/box_mcp_shim.py
 RUN chmod +x /opt/agent-signet/adapters/box_mcp_shim.py
 
-# Optional build arg: pass AGY_LINUX_TAR_URL from https://antigravity.google/api/releases.json
-# to bake the official Linux ARM64/x64 `agy` binary into the image.
-ARG AGY_LINUX_TAR_URL=""
-RUN if [ -n "$AGY_LINUX_TAR_URL" ]; then \
-      curl -fsSL "$AGY_LINUX_TAR_URL" -o /tmp/agy.tar.gz \
-      && tar -xzf /tmp/agy.tar.gz -C /usr/local/bin \
-      && rm -f /tmp/agy.tar.gz; \
+# Install official Antigravity CLI (`agy`) for Linux ARM64/x64 unless disabled with --build-arg INSTALL_AGY=0.
+ARG INSTALL_AGY="1"
+RUN if [ "$INSTALL_AGY" = "1" ]; then \
+      curl -fsSL https://antigravity.google/cli/install.sh | bash \
+      && ln -sf /root/.local/bin/agy /usr/local/bin/agy; \
     fi
 
 WORKDIR /workspace
