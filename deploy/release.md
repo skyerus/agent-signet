@@ -1,14 +1,16 @@
 # Deploying a Signet update from chat
 
-| What you say about the same dashboard fix | What happens |
+| What you ask for | What happens |
 | --- | --- |
-| “Review the change. Leave production alone.” | The current Hub keeps running. |
-| “Deploy that fix to production now.” | The configured judge checks the change. If it matches, the controller switches versions and checks the Hub. |
-| “Deploy the new judge rules.” | The controller stops before calling the judge. An operator must review changes to the approval mechanism separately. |
+| “Review the new rule about instructions in emails.” | The current Hub keeps running. |
+| “Deploy that rule to production now.” | The installed judge reviews the change to the Hub’s own judge. If approved, the controller starts the updated Hub and checks its health. |
+| “Replace the controller that approves deployments.” | The Hub deployment stops. This requires a separate update to the controller. |
 
 The Codex deployment tool takes only the full current and proposed commit IDs. The protected harness supplies the last 12 human messages from the active conversation. The controller accepts one signed request per turn. A decision expires with its request after 60 seconds. A rejected request needs a new user turn.
 
-Automatic updates cover edits to existing dashboard, Drive download, Supabase tool and MCP server modules. The controller ignores changes to tests, assets and the two top-level guides when building the Hub. New files, deletions, larger diffs and changes outside the allowed modules need separate review. The controller installs only the Hub source and integration manifests.
+The judge reviews additions, edits and removals across the Hub’s Python code and JSON integration manifests, including access policy, authentication and alignment rules. The controller checks the whole deployable diff. If it cannot fit the change into one review, it stops.
+
+The release judge runs from a separate installation. Updating the Hub’s `alignment.py` leaves the copy that reviews deployments untouched. The Hub never receives `release.py` or `release_intent.py`. Keep controller, signing bridge and CI changes in separate releases. Tests, assets and the two top-level guides stay out of the deployed files.
 
 ## First installation
 
