@@ -357,6 +357,7 @@ def _cmd_create_agent(args: argparse.Namespace) -> int:
             description=args.description or "",
             escalation_mode=args.escalation_mode,
             enforce_lease=not args.no_enforce_lease,
+            assurance_tier=args.assurance_tier,
         )
         if args.store_keychain is not None:
             kc_account = args.store_keychain or args.id
@@ -375,6 +376,22 @@ def _cmd_create_agent(args: argparse.Namespace) -> int:
     finally:
         ctx.close()
     return 0
+
+
+def _cmd_set_assurance_tier(args: argparse.Namespace) -> int:
+    ctx = SignetContext(Path(args.data_dir).expanduser())
+    try:
+        updated = ctx.store.update_agent_assurance_tier(args.id, args.tier)
+        if not updated:
+            print(json.dumps({"error": f"Agent not found: {args.id}"}, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps({"agent": updated}, indent=2))
+        return 0
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    finally:
+        ctx.close()
 
 
 def _cmd_export_host_key(args: argparse.Namespace) -> int:
@@ -624,6 +641,65 @@ def _other_pretool_hooks(settings: dict) -> list:
         if keep:
             others.append({**group, "hooks": keep})
     return others
+
+
+def _cmd_box(args: argparse.Namespace) -> int:
+    from .box import (
+        HostMcpBridgeServer,
+        HostPromptProxy,
+        HubIntentClient,
+        build_docker_command,
+        prepare_container_mcp_config,
+        run_proxy_loop,
+    )
+
+    hub_url = (args.hub_url or os.environ.get("SIGNET_URL") or "http://127.0.0.1:8787").rstrip("/")
+    token = ""
+    if args.keychain:
+        token = resolve_agent_token({**os.environ, "SIGNET_TOKEN_KEYCHAIN": args.keychain})
+    elif args.token_file:
+        token = Path(args.token_file).expanduser().read_text("utf-8").strip()
+    else:
+        token = resolve_agent_token()
+    if not token:
+        print("agent-signet box requires SIGNET_TOKEN, --keychain, or --token-file", file=sys.stderr)
+        return 1
+
+    host_key_file = (args.host_key_file or os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
+    if not host_key_file or not Path(host_key_file).expanduser().is_file():
+        print("agent-signet box requires --host-key-file or SIGNET_HOST_KEY_FILE on the host", file=sys.stderr)
+        return 1
+
+    workspace = Path(args.workspace or os.getcwd()).expanduser().resolve()
+    state_dir = Path(args.state_dir or (Path(args.data_dir).expanduser() / "box-state" / args.harness)).expanduser().resolve()
+    prepare_container_mcp_config(state_dir, args.harness)
+
+    intent_client = HubIntentClient(hub_url=hub_url, token=token, host_key_file=str(Path(host_key_file).expanduser()))
+    proxy = HostPromptProxy(args.harness, intent_client)
+    bridge_srv = HostMcpBridgeServer(
+        hub_url=hub_url,
+        token=token,
+        host_key_file=str(Path(host_key_file).expanduser()),
+        session_id_fn=lambda: proxy.active_session_id,
+        transport="tcp",
+        tcp_bind_host="127.0.0.1",
+        tcp_port=0,
+    )
+    info = bridge_srv.start()
+    try:
+        docker_cmd = build_docker_command(
+            image=args.image,
+            harness=args.harness,
+            workspace=workspace,
+            state_dir=state_dir,
+            mcp_host="host.docker.internal",
+            mcp_port=int(info["port"]),
+            pipe_secret=str(info["pipe_secret"]),
+            extra_args=args.harness_args or [],
+        )
+        return run_proxy_loop(docker_cmd, proxy=proxy, cwd=str(workspace))
+    finally:
+        bridge_srv.stop()
 
 
 def _cmd_connect(args: argparse.Namespace) -> int:
@@ -1010,9 +1086,15 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--description", default="")
     p_ag.add_argument("--grants-json", required=True)
     p_ag.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
+    p_ag.add_argument("--assurance-tier", default="isolated_host", choices=["isolated_host", "sandboxed_workstation", "unverified"])
     p_ag.add_argument("--no-enforce-lease", action="store_true")
     p_ag.add_argument("--store-keychain", nargs="?", const="", default=None, metavar="ACCOUNT", help="Store token in OS Keychain/DPAPI (default account: agent id) instead of printing it")
     p_ag.set_defaults(func=_cmd_create_agent)
+
+    p_tier = sub.add_parser("set-assurance-tier", help="Set an agent's Hub assurance tier (isolated_host | sandboxed_workstation | unverified)")
+    p_tier.add_argument("--id", required=True)
+    p_tier.add_argument("--tier", required=True, choices=["isolated_host", "sandboxed_workstation", "unverified"])
+    p_tier.set_defaults(func=_cmd_set_assurance_tier)
 
     p_host = sub.add_parser("export-host-key", help="Export a signing key for an isolated trusted host only")
     p_host.add_argument("--id", required=True)
@@ -1055,6 +1137,18 @@ def main(argv: list[str] | None = None) -> int:
     p_gmdis = g_sub.add_parser("disallow-mcp", help="Remove an MCP server from guard.json allowlist")
     p_gmdis.add_argument("server", help="MCP server name to remove")
     p_guard.set_defaults(func=_cmd_guard)
+
+    p_box = sub.add_parser("box", help="Run an isolated dangerous-mode harness container behind the Host Prompt Proxy & MCP Bridge")
+    p_box.add_argument("--harness", required=True, choices=["antigravity", "codex"])
+    p_box.add_argument("--image", default="agent-signet-box:latest")
+    p_box.add_argument("--workspace", default="")
+    p_box.add_argument("--state-dir", default="")
+    p_box.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_box.add_argument("--keychain", default="")
+    p_box.add_argument("--token-file", default="")
+    p_box.add_argument("--host-key-file", default="")
+    p_box.add_argument("harness_args", nargs="*", help="Extra arguments forwarded to agy acp or codex app-server inside the container")
+    p_box.set_defaults(func=_cmd_box)
 
     p_conn = sub.add_parser("connect", help="Auto-discover and wire Agent Signet MCP + hooks into local harnesses")
     p_conn.add_argument("--harness", default="auto", choices=["auto", "antigravity", "codex", "claude", "hermes"])

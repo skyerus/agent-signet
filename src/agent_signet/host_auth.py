@@ -31,14 +31,42 @@ def execution_key(code: str, ticket: str) -> str:
     return "call:" + hashlib.sha256(bytes.fromhex(ticket) + code.encode("utf-8")).hexdigest()
 
 
-def host_headers(path: str, body: bytes) -> dict[str, str]:
-    """Sign the exact bytes being sent. No fallback to the agent token."""
-    filename = os.environ.get("SIGNET_HOST_KEY_FILE")
-    if not filename:
-        return {}
-    key = bytes.fromhex(Path(filename).expanduser().read_text("ascii").strip())
+def _load_host_key() -> bytes | None:
+    """Load the 32-byte host signing key from SIGNET_HOST_KEY_FILE or systemd CREDENTIALS_DIRECTORY."""
+    filename = (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
+    if filename:
+        raw = Path(filename).expanduser().read_text("ascii").strip()
+    else:
+        cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+        cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+        if not cred_name or not cred_dir:
+            return None
+        if "/" in cred_name or "\\" in cred_name or ".." in cred_name:
+            raise ValueError("Invalid Signet host key credential name")
+        cred_path = Path(cred_dir) / cred_name
+        if not cred_path.is_file():
+            return None
+        raw = cred_path.read_text("ascii").strip()
+    key = bytes.fromhex(raw)
     if len(key) != 32:
         raise ValueError("Invalid Signet host key")
+    return key
+
+
+def has_host_key() -> bool:
+    """Return True if a host signing key path or systemd credential is configured."""
+    if (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip():
+        return True
+    cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+    cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+    return bool(cred_name and cred_dir and (Path(cred_dir) / cred_name).is_file())
+
+
+def host_headers(path: str, body: bytes) -> dict[str, str]:
+    """Sign the exact bytes being sent. No fallback to the agent token."""
+    key = _load_host_key()
+    if key is None:
+        return {}
     stamp, nonce = int(time.time()), secrets.token_hex(16)
     return {HEADER: f"v1:{stamp}:{nonce}:{_mac(key, path, body, stamp, nonce)}"}
 

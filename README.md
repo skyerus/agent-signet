@@ -150,25 +150,32 @@ On macOS this stores the agent token in Keychain (`security`), on Windows in use
 
 **Upgrade the Hub first, then the adapters.** Keep lease enforcement enabled. Existing agent tokens still allow permitted reads. Without authenticated intent, the Hub denies writes by default and records `unverified_intent` in the audit log.
 
-If the agent can run commands under the same account as the harness, **leave automatic approval off**. For MCP writes, an operator can set the agent's escalation mode to `hub_hold` and review the exact tool and arguments in the Hub. Keep the Hub data directory, admin token and approval session outside the agent's reach.
+Agent Signet authenticates conversations via an **append-only, SHA-256-chained Conversation Ledger** (`/v1/intent/append`, `/v1/intent/close-turn`, `/v1/intent/link-subagent`) and per-agent **assurance tiers** (`isolated_host`, `sandboxed_workstation`, `unverified`):
 
-To enable automatic evaluation, use a separate trusted host that controls the hook, bridge and original session transcript. Only the harness should be able to invoke the signer or change its inputs. Run this command on the Hub as its operator, using a new file in a private directory.
+- **`isolated_host` (strongest — protects against mistakes, prompt injection, and compromised agents):**
+  - **Local Mac/Linux (`agent-signet box`):** Run unmodified `agy acp` or `codex app-server` in full dangerous mode inside an isolated Docker container (`deploy/box/Dockerfile`) behind the host-side **Prompt Proxy** and **Host MCP Bridge** (`src/agent_signet/box.py`, `adapters/box_mcp_shim.py`). Zero Signet tokens or host keys enter the container; every human prompt is signed on the host before crossing into the container, and turns close on completion.
+  - **Linux VPS (`deploy/vps-isolate.sh`):** Split services across `signet-host` (holds `systemd-creds` tokens and host keys via `SIGNET_HOST_KEY_CREDENTIAL` in `$CREDENTIALS_DIRECTORY`, owns gateway ingress) and unprivileged `agent-exec` (workspace shell execution via `bwrap`).
+  - **Native iOS builds (`integrations/xcode-local.json`):** Containerized agents call `agent_signet.servers.xcode_mcp` on the host, which runs bare-metal `xcodebuild` and `xcrun simctl` inside macOS Seatbelt with zero compile overhead while blocking `~/.ssh`, Keychain, harness configs, and `127.0.0.1`.
+- **`sandboxed_workstation` (shared-UID workstation):** Routine aligned writes run automatically against the signed ledger; `hard_confirm` and MCP `destructiveHint: true` writes require out-of-band confirmation — either via **macOS Touch ID / Secure Enclave** (`tools/touchid-signer/build.sh` + `/v1/touchid/verify` pure-Python P-256 verification) or `hub_hold` in the Web Control Plane.
+- **`unverified`:** Reads pass; all writes route to `hub_hold` or fail closed.
+
+Run these commands on the Hub as its operator to export a host signing key and configure an agent's tier:
 
 ```bash
 agent-signet export-host-key --id dev-agent --out /secure/handoff/dev-agent.key
+agent-signet set-assurance-tier --id dev-agent --tier isolated_host
 ```
 
-Deliver the key through a secret store and set `SIGNET_HOST_KEY_FILE` to its protected path for the hook and Code Mode bridge or host plugin. Keep it out of agent shells, workspaces and tool arguments. Use a private connection or TLS and keep both clocks within 60 seconds. Rotating the agent token invalidates the host key. Export and provision a new one after rotation.
+Deliver the key through a secret store (`SIGNET_HOST_KEY_FILE` or Linux `SIGNET_HOST_KEY_CREDENTIAL` in `$CREDENTIALS_DIRECTORY`). Keep it out of agent shells, workspaces, containers, and tool arguments. Rotating the agent token invalidates the host key.
 
-#### Automatic judging in T3 Code and Codex
+#### Automatic judging in T3 Code, Antigravity, and Codex
 
-With a protected host, the configured judge compares each proposed write with the user's request. A matching action can proceed without a click. Account grants, sensitive-action rules and one-use leases still apply.
+With a protected host or `agent-signet box`, the configured judge compares each proposed write against the complete append-only conversation ledger (including mid-turn steering and corrections; subagent sessions inherit their root human conversation and can never forge new human prompts).
 
-The Codex `PreToolUse` hook normally passes a single-use ticket through `updatedInput`. Review the hook in `/hooks` after installing or changing it. The matcher `^mcp__agent[-_]signet__.*$` covers both spellings of the server name.
+- **Codex:** `UserPromptSubmit` (`adapters/intent_hook.py`) records initial and mid-turn prompts; `PreToolUse` injects a single-use `_signet_ticket` via `updatedInput`. If Code Mode bypasses `PreToolUse`, `codex_intent.py` verifies the active session and rejects non-interactive `exec` and `subAgent` sources.
+- **Antigravity:** `PreInvocation` (`adapters/intent_hook.py`) records `USER_EXPLICIT` prompts and links child subagents; `PreToolUse` injects a single-use `_signet_ticket` via `overwrite` (supporting both eager `mcp_agent-signet_signet_execute` and lazy `call_mcp_tool`).
 
-If a Code Mode call arrives without a ticket, the protected bridge can use the Codex MCP session, turn and tool identifiers to locate the matching user event. Point the bridge's `CODEX_HOME` at the host's protected Codex directory (default `~/.codex`). Keep the session files out of the agent's write access. The bridge checks for an active call before the first write and sends authenticated evidence to the Hub. A supplied but invalid ticket, a closed call or an ambiguous session fails verification. Read-only calls need no transcript lookup in the bridge.
-
-Run `SIGNET_TEST_CODEX=1 PYTHONPATH=src python3 -m unittest discover -s tests -p test_host_auth.py` to exercise the installed Codex client. The test uses an isolated Codex home, a scripted local model endpoint and a disposable mailbox.
+Run `SIGNET_TEST_CODEX=1 PYTHONPATH=src python3 -m unittest discover -s tests -p test_host_auth.py` to exercise the installed Codex client.
 
 **4. Switch judges without a restart.**
 

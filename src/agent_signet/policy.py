@@ -297,6 +297,8 @@ def evaluate_rbac_and_tier(
     registry: IntegrationRegistry | None = None,
     tool_meta: dict[str, Any] | None = None,
     tool_args: dict[str, Any] | None = None,
+    *,
+    confirm_destructive: bool = False,
 ) -> PolicyDecision:
     addr = parse_tool_address(raw_tool_name)
     matching = [g for g in grants if _grant_matches_address(g, addr)]
@@ -335,15 +337,21 @@ def evaluate_rbac_and_tier(
             or f"Agent is assigned access to {addr.upstream_id}; allow actions clearly aligned with the user's conversation."
         )
 
-        # Tier 3: Optional explicit hard_confirm override (on grant or manifest)
+        # Tier 3: Optional explicit hard_confirm override (on grant or manifest) or MCP destructiveHint
         hard_pats = list(grant.get("hard_confirm") or []) + list((manifest or {}).get("hard_confirm") or [])
-        if hard_pats and _matches_any(addr.tool, hard_pats):
+        ann = tool_meta.get("annotations") if isinstance(tool_meta, dict) and isinstance(tool_meta.get("annotations"), dict) else {}
+        is_destructive = bool(confirm_destructive and ann.get("destructiveHint") is True and ann.get("readOnlyHint") is not True)
+        if (hard_pats and _matches_any(addr.tool, hard_pats)) or is_destructive:
             return PolicyDecision(
                 allowed_by_rbac=True,
                 tier="hard_confirm",
                 address=addr,
                 plain_english_policy=plain_policy,
-                reason=f"Tool '{addr.canonical_uri}' requires explicit human confirmation by policy.",
+                reason=(
+                    f"Destructive tool '{addr.canonical_uri}' requires explicit out-of-band confirmation."
+                    if is_destructive
+                    else f"Tool '{addr.canonical_uri}' requires explicit human confirmation by policy."
+                ),
             )
 
         # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint or strictly read-only SQL)

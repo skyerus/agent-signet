@@ -148,8 +148,20 @@ def _is_browser_tool(tool_name: str) -> bool:
     )
 
 
+def _has_host_signer() -> bool:
+    try:
+        src_dir = str(Path(__file__).resolve().parents[2] / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from agent_signet.host_auth import has_host_key
+
+        return has_host_key()
+    except Exception:
+        return bool(os.environ.get("SIGNET_HOST_KEY_FILE"))
+
+
 def pre_llm_call(**kwargs: Any) -> None:
-    """Capture verified user prompts before each LLM turn (observer only; returns None)."""
+    """Capture verified user prompts before each LLM turn and push monotonically to the Hub ledger."""
     session_id = str(kwargs.get("session_id") or kwargs.get("conversation_id") or "default")
     collected: list[str] = []
 
@@ -173,6 +185,41 @@ def pre_llm_call(**kwargs: Any) -> None:
         buf.clear()
         for item in collected[-12:]:
             buf.append(item)
+
+    if _has_host_signer():
+        try:
+            hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
+            token = _resolve_token()
+            if token:
+                src_dir = str(Path(__file__).resolve().parents[2] / "src")
+                if src_dir not in sys.path:
+                    sys.path.insert(0, src_dir)
+                from agent_signet.host_auth import host_headers
+
+                path = "/v1/intent/append"
+                data = json.dumps(
+                    {
+                        "session_id": session_id,
+                        "prompts": collected[-12:],
+                        "source": "gateway",
+                        "harness": "hermes",
+                    },
+                    ensure_ascii=True,
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    hub_url + path,
+                    data=data,
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                        **host_headers(path, data),
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=5):
+                    pass
+        except Exception:
+            pass
 
 
 def _load_trusted_user_rules() -> list[str]:
@@ -211,13 +258,14 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "message": "Agent Signet token not configured (SIGNET_TOKEN / $HERMES_HOME/signet.token); failing closed.",
         }
 
-    if not os.environ.get("SIGNET_HOST_KEY_FILE") and tool_name.endswith("signet_execute"):
+    has_signer = _has_host_signer()
+    if not has_signer and tool_name.endswith("signet_execute"):
         return None  # No registration. The Hub gates every nested write.
 
     with _LOCK:
-        user_messages = list(_USER_HISTORY.get(session_id) or []) if os.environ.get("SIGNET_HOST_KEY_FILE") else []
+        user_messages = list(_USER_HISTORY.get(session_id) or []) if has_signer else []
 
-    trusted_user_rules = _load_trusted_user_rules() if os.environ.get("SIGNET_HOST_KEY_FILE") else []
+    trusted_user_rules = _load_trusted_user_rules() if has_signer else []
 
     if is_browser:
         payload: dict[str, Any] = {

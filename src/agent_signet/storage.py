@@ -56,10 +56,20 @@ CREATE TABLE IF NOT EXISTS agents (
     token_hash TEXT NOT NULL UNIQUE,
     grants_json TEXT NOT NULL DEFAULT '[]',
     escalation_mode TEXT NOT NULL DEFAULT 'conversational_deny', -- "conversational_deny" | "harness_ask" | "hub_hold"
+    assurance_tier TEXT NOT NULL DEFAULT 'isolated_host', -- "isolated_host" | "sandboxed_workstation" | "unverified"
     enforce_lease INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS touchid_keys (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    pubkey_hex TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS host_nonces (
@@ -172,6 +182,7 @@ class SignetStore:
             self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.executescript(SCHEMA)
             self._migrate_purchase_mandates_locked()
+            self._migrate_agents_locked()
             self._conn.commit()
             ver_row = self._conn.execute("PRAGMA data_version").fetchone()
             self._db_data_version = int(ver_row[0]) if ver_row else None
@@ -186,6 +197,11 @@ class SignetStore:
             self._conn.execute("ALTER TABLE purchase_mandates ADD COLUMN viewed_at REAL")
         if "review_ttl_seconds" not in cols:
             self._conn.execute("ALTER TABLE purchase_mandates ADD COLUMN review_ttl_seconds INTEGER NOT NULL DEFAULT 90")
+
+    def _migrate_agents_locked(self) -> None:
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(agents)").fetchall()}
+        if "assurance_tier" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN assurance_tier TEXT NOT NULL DEFAULT 'isolated_host'")
 
     def close(self) -> None:
         with self._lock:
@@ -415,6 +431,8 @@ class SignetStore:
 
     # --- Agents & Grants ---
 
+    VALID_ASSURANCE_TIERS = ("isolated_host", "sandboxed_workstation", "unverified")
+
     def create_agent(
         self,
         agent_id: str,
@@ -424,30 +442,96 @@ class SignetStore:
         escalation_mode: str = "conversational_deny",
         enforce_lease: bool = True,
         explicit_token: str | None = None,
+        assurance_tier: str = "isolated_host",
     ) -> tuple[dict[str, Any], str]:
+        tier = str(assurance_tier or "isolated_host").strip().lower()
+        if tier not in self.VALID_ASSURANCE_TIERS:
+            raise ValueError(f"Invalid assurance_tier '{assurance_tier}'; expected one of {', '.join(self.VALID_ASSURANCE_TIERS)}")
         now = time.time()
         token = explicit_token or generate_agent_token()
         t_hash = hash_token(token)
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO agents (id, name, description, token_hash, grants_json, escalation_mode, enforce_lease, active, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO agents (id, name, description, token_hash, grants_json, escalation_mode, assurance_tier, enforce_lease, active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     description=excluded.description,
                     token_hash=excluded.token_hash,
                     grants_json=excluded.grants_json,
                     escalation_mode=excluded.escalation_mode,
+                    assurance_tier=excluded.assurance_tier,
                     enforce_lease=excluded.enforce_lease,
                     active=1,
                     updated_at=excluded.updated_at
                 """,
-                (agent_id, name, description, t_hash, json.dumps(grants), escalation_mode, int(enforce_lease), now, now),
+                (agent_id, name, description, t_hash, json.dumps(grants), escalation_mode, tier, int(enforce_lease), now, now),
             )
             self._conn.commit()
             self._agent_auth_cache.clear()
         return self.get_agent(agent_id), token  # type: ignore
+
+    def update_agent_assurance_tier(self, agent_id: str, assurance_tier: str) -> dict[str, Any] | None:
+        tier = str(assurance_tier or "").strip().lower()
+        if tier not in self.VALID_ASSURANCE_TIERS:
+            raise ValueError(f"Invalid assurance_tier '{assurance_tier}'; expected one of {', '.join(self.VALID_ASSURANCE_TIERS)}")
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE agents SET assurance_tier = ?, updated_at = ? WHERE id = ?",
+                (tier, time.time(), agent_id),
+            )
+            self._conn.commit()
+            self._agent_auth_cache.clear()
+            if cur.rowcount == 0:
+                return None
+        return self.get_agent(agent_id)
+
+    def register_touchid_key(self, agent_id: str, pubkey_hex: str, label: str = "") -> dict[str, Any]:
+        clean_hex = pubkey_hex.strip().lower()
+        if len(clean_hex) != 130 or not clean_hex.startswith("04"):
+            raise ValueError("pubkey_hex must be an uncompressed 65-byte P-256 public key (130 hex chars starting with 04).")
+        bytes.fromhex(clean_hex)
+        key_id = "tid_" + uuid.uuid4().hex[:12]
+        now = time.time()
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM agents WHERE id = ? AND active = 1", (agent_id,)).fetchone() is None:
+                raise ValueError("Unknown or inactive agent")
+            self._conn.execute(
+                "INSERT INTO touchid_keys (id, agent_id, label, pubkey_hex, active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+                (key_id, agent_id, label.strip(), clean_hex, now),
+            )
+            self._conn.commit()
+        return {"id": key_id, "agent_id": agent_id, "label": label.strip(), "pubkey_hex": clean_hex, "active": True, "created_at": now}
+
+    def list_touchid_keys(self, agent_id: str = "", *, active_only: bool = True) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if agent_id:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        if active_only:
+            clauses.append("active = 1")
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(f"SELECT * FROM touchid_keys {where} ORDER BY created_at DESC", params).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "agent_id": r["agent_id"],
+                "label": r["label"],
+                "pubkey_hex": r["pubkey_hex"],
+                "active": bool(r["active"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def revoke_touchid_key(self, key_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("UPDATE touchid_keys SET active = 0 WHERE id = ?", (key_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def update_agent_grants(self, agent_id: str, grants: list[dict[str, Any]]) -> dict[str, Any] | None:
         with self._lock:
@@ -533,12 +617,14 @@ class SignetStore:
 
     @staticmethod
     def _row_to_agent(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "id": row["id"],
             "name": row["name"],
             "description": row["description"],
             "grants": json.loads(row["grants_json"]),
             "escalation_mode": row["escalation_mode"],
+            "assurance_tier": row["assurance_tier"] if "assurance_tier" in keys and row["assurance_tier"] else "isolated_host",
             "enforce_lease": bool(row["enforce_lease"]),
             "active": bool(row["active"]),
             "created_at": row["created_at"],

@@ -1,0 +1,192 @@
+"""Tests for Milestone 4: Pure-Python NIST P-256 ECDSA Touch ID verification and Hub challenge flow."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_signet.alignment import JudgeConfig
+from agent_signet.host_auth import host_headers
+from agent_signet.server import SignetContext, create_server
+from agent_signet.touchid import verify_p256_ecdsa_sha256
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _openssl_generate_p256_keypair(tmpdir: Path) -> tuple[Path, str]:
+    """Generate a real NIST P-256 keypair with OpenSSL and return `(priv_pem_path, uncompressed_pubkey_hex)`."""
+    priv = tmpdir / "priv.pem"
+    pub_der = tmpdir / "pub.der"
+    subprocess.run(
+        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["openssl", "pkey", "-in", str(priv), "-pubout", "-outform", "DER", "-out", str(pub_der)],
+        check=True,
+        capture_output=True,
+    )
+    raw_der = pub_der.read_bytes()
+    # SubjectPublicKeyInfo for P-256 ends with the 65-byte uncompressed point (04 || X || Y)
+    idx = raw_der.rfind(b"\x03\x42\x00\x04")
+    assert idx != -1
+    uncompressed = raw_der[idx + 3 : idx + 3 + 65]
+    assert len(uncompressed) == 65 and uncompressed[0] == 0x04
+    return priv, uncompressed.hex()
+
+
+def _openssl_sign_sha256(priv_pem: Path, payload: bytes) -> str:
+    res = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", str(priv_pem)],
+        input=payload,
+        check=True,
+        capture_output=True,
+    )
+    return res.stdout.hex()
+
+
+@unittest.skipUnless(shutil.which("openssl") is not None, "requires openssl binary")
+class TestTouchIdApproval(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ctx = SignetContext(self.root, judge_config=JudgeConfig(provider="heuristic"))
+        self.addCleanup(self.ctx.close)
+        self.ctx.store.upsert_upstream("demo-mail", "work", "builtin_demo", {})
+        _, self.token = self.ctx.store.create_agent(
+            "mac-agent",
+            "Mac Agent",
+            [{"integration": "demo-mail", "instance": "work", "hard_confirm": ["delete_permanently"]}],
+            assurance_tier="sandboxed_workstation",
+        )
+        self.server = create_server("127.0.0.1", 0, self.ctx)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.key = self.root / "host.key"
+        self.key.write_text(self.ctx.store.host_key_for_agent("mac-agent").hex(), encoding="ascii")
+        env = patch.dict(os.environ, SIGNET_QUIET="1", SIGNET_HOST_KEY_FILE=str(self.key))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _post(self, path: str, payload: dict, *, sign: bool = True, admin: bool = False) -> tuple[int, dict]:
+        data = json.dumps(payload).encode("utf-8")
+        tok = self.ctx.admin_token if admin else self.token
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {tok}"}
+        if sign and not admin:
+            headers.update(host_headers(path, data))
+        req = urllib.request.Request(self.url + path, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_pure_python_p256_matches_openssl_and_rejects_tampering(self):
+        priv, pub_hex = _openssl_generate_p256_keypair(self.root)
+        _, other_pub_hex = _openssl_generate_p256_keypair(self.root / "other" if (self.root / "other").mkdir() is None else self.root)
+        msg = b"signet-touchid-v1\nchallenge-123\nmac-agent\nmcp:demo-mail/work:delete_permanently"
+        sig_hex = _openssl_sign_sha256(priv, msg)
+
+        self.assertTrue(verify_p256_ecdsa_sha256(pub_hex, msg, sig_hex))
+        self.assertFalse(verify_p256_ecdsa_sha256(pub_hex, msg + b"!", sig_hex))
+        self.assertFalse(verify_p256_ecdsa_sha256(other_pub_hex, msg, sig_hex))
+        # Flip last byte of DER signature
+        tampered = sig_hex[:-2] + f"{(int(sig_hex[-2:], 16) ^ 0x01):02x}"
+        self.assertFalse(verify_p256_ecdsa_sha256(pub_hex, msg, tampered))
+
+    def test_hub_touchid_challenge_mints_single_use_lease_and_blocks_replay(self):
+        priv, pub_hex = _openssl_generate_p256_keypair(self.root)
+        st_reg, reg = self._post(
+            "/admin/api/agents/mac-agent/touchid-keys",
+            {"pubkey_hex": pub_hex, "label": "MacBook Pro Touch ID"},
+            admin=True,
+        )
+        self.assertEqual(st_reg, 200, reg)
+
+        # 1. Trigger hard_confirm delete from sandboxed_workstation with touchid_capable=True
+        st_ev, ev = self._post(
+            "/v1/evaluate",
+            {
+                "tool_name": "demo-mail__work__delete_permanently",
+                "tool_args": {"id": "msg_1"},
+                "conversation_id": "conv-tid-1",
+                "user_messages": ["Delete msg_1 permanently"],
+                "touchid_capable": True,
+            },
+        )
+        self.assertEqual(st_ev, 200)
+        self.assertEqual(ev["decision"], "touchid_required")
+        challenge = ev["challenge"]
+        payload = challenge["payload_to_sign"].encode("utf-8")
+
+        # 2. Invalid signature rejected (does not mint lease)
+        st_bad, _ = self._post(
+            "/v1/touchid/verify",
+            {"challenge_id": challenge["challenge_id"], "signature_hex": "3006020101020101"},
+            sign=False,
+        )
+        self.assertEqual(st_bad, 403)
+
+        # 3. Real P-256 signature verified -> mints 30s single-use lease!
+        sig_hex = _openssl_sign_sha256(priv, payload)
+        st_ok, ok = self._post(
+            "/v1/touchid/verify",
+            {"challenge_id": challenge["challenge_id"], "signature_hex": sig_hex},
+            sign=False,
+        )
+        self.assertEqual(st_ok, 200, ok)
+        self.assertEqual(ok["decision"], "allow")
+        self.assertEqual(ok["tier"], "touchid_approved")
+
+        # 4. Replay of the same challenge is rejected
+        st_rep, _ = self._post(
+            "/v1/touchid/verify",
+            {"challenge_id": challenge["challenge_id"], "signature_hex": sig_hex},
+            sign=False,
+        )
+        self.assertEqual(st_rep, 403)
+
+        # 5. Minted lease allows exact MCP call once, then fails closed
+        st_mcp, mcp_res = self._post(
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "demo-mail__work__delete_permanently", "arguments": {"id": "msg_1"}},
+            },
+            sign=False,
+        )
+        self.assertEqual(st_mcp, 200)
+        self.assertFalse(mcp_res["result"].get("isError"), mcp_res)
+
+        st_mcp2, mcp_res2 = self._post(
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "demo-mail__work__delete_permanently", "arguments": {"id": "msg_1"}},
+            },
+            sign=False,
+        )
+        self.assertTrue(mcp_res2["result"].get("isError"))
+        self.assertIn("Lease Required", mcp_res2["result"]["content"][0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

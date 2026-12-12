@@ -38,6 +38,7 @@ from .escalations import EscalationManager
 from .guard import PriorDenialMemory
 from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
+from .ledger import ConversationLedger
 from .oauth_onboarding import (
     OAUTH_PROVIDER_PRESETS,
     build_mobile_overview,
@@ -53,6 +54,7 @@ from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_a
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .storage import SignetStore
+from .touchid import TouchIdChallengeManager
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 from .upstreams import UpstreamManager
 from .web_ui import DASHBOARD_HTML
@@ -178,6 +180,8 @@ class SignetContext:
         self.escalations = EscalationManager(self.store)
         self.purchases = PurchaseMandateManager(self.store, self.leases)
         self.denials = PriorDenialMemory(persist_path=data_dir / "hub_denials.json")
+        self.ledger = ConversationLedger()
+        self.touchid = TouchIdChallengeManager()
         self.oauth_flows = OAuthFlowStore()
         self.escalation_timeout = escalation_timeout_seconds
 
@@ -649,6 +653,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if path == "/admin/api/agents":
                     self._send_json(200, {"agents": ctx.store.list_agents()})
                     return
+                if path.startswith("/admin/api/agents/") and path.endswith("/touchid-keys"):
+                    agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/touchid-keys")]).strip("/")
+                    self._send_json(200, {"keys": ctx.store.list_touchid_keys(agent_id, active_only=False)})
+                    return
                 if path == "/admin/api/peers":
                     agents_list = ctx.store.list_agents()
                     peers_list = [self._format_peer_for_admin(p, agents_list) for p in ctx.store.list_peers()]
@@ -708,6 +716,18 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             if path == "/v1/evaluate":
                 self._handle_evaluate()
+                return
+            if path == "/v1/intent/append":
+                self._handle_intent_append()
+                return
+            if path == "/v1/intent/close-turn":
+                self._handle_intent_close_turn()
+                return
+            if path == "/v1/intent/link-subagent":
+                self._handle_intent_link_subagent()
+                return
+            if path == "/v1/touchid/verify":
+                self._handle_touchid_verify()
                 return
             if path == "/v1/browser/observe":
                 self._handle_browser_observe()
@@ -1156,6 +1176,162 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 },
             )
 
+        def _handle_intent_append(self) -> None:
+            """Record verified human prompts into the Hub's append-only SHA-256-chained ledger."""
+            agent = self._require_agent()
+            if not agent:
+                return
+            request = self._read_evaluation("/v1/intent/append", agent["id"])
+            if request is None:
+                return
+            body, proof_nonce = request
+            if not proof_nonce:
+                self._reject_intent(agent["id"], "/v1/intent/append", "Host proof is required to append conversation intent.")
+                return
+            session_id = str(body.get("session_id") or body.get("conversation_id") or "").strip()
+            turn_id = str(body.get("turn_id") or "").strip()
+            source = body.get("source") if body.get("source") is not None else "user_explicit"
+            harness = str(body.get("harness") or "").strip()
+            raw_client_seq = body.get("client_seq")
+            client_seq = int(raw_client_seq) if isinstance(raw_client_seq, int) and not isinstance(raw_client_seq, bool) else None
+            raw_media = body.get("media_refs") if isinstance(body.get("media_refs"), list) else []
+
+            raw_prompts = body.get("prompts")
+            texts: list[str] = []
+            if isinstance(raw_prompts, list):
+                texts = [str(p).strip() for p in raw_prompts if str(p or "").strip()]
+            else:
+                single = str(body.get("text") or body.get("prompt") or "").strip()
+                if single:
+                    texts = [single]
+
+            if not session_id or not texts:
+                self._send_json(400, {"error": "session_id and non-empty text/prompts are required."})
+                return
+
+            appended = 0
+            last_entry = None
+            try:
+                for idx, txt in enumerate(texts):
+                    seq_arg = (client_seq + idx) if client_seq is not None else None
+                    entry, is_new = ctx.ledger.append(
+                        agent["id"],
+                        session_id,
+                        txt,
+                        turn_id=turn_id,
+                        source=source,
+                        harness=harness,
+                        media_refs=raw_media if idx == len(texts) - 1 else (),
+                        client_seq=seq_arg,
+                    )
+                    last_entry = entry
+                    if is_new:
+                        appended += 1
+            except PermissionError as exc:
+                ctx.store.record_audit(agent["id"], "intent_append", session_id, "deny", str(exc), "nonhuman_source", 0)
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            assert last_entry is not None
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "session_id": session_id,
+                    "appended": appended,
+                    "seq": last_entry.seq,
+                    "chain_head": last_entry.entry_hash,
+                },
+            )
+
+        def _handle_intent_close_turn(self) -> None:
+            """Close an active turn window in the Hub ledger once the turn completes."""
+            agent = self._require_agent()
+            if not agent:
+                return
+            request = self._read_evaluation("/v1/intent/close-turn", agent["id"])
+            if request is None:
+                return
+            body, proof_nonce = request
+            if not proof_nonce:
+                self._reject_intent(agent["id"], "/v1/intent/close-turn", "Host proof is required to close a turn.")
+                return
+            session_id = str(body.get("session_id") or body.get("conversation_id") or "").strip()
+            turn_id = str(body.get("turn_id") or "").strip()
+            closed = ctx.ledger.close_turn(agent["id"], session_id, turn_id=turn_id)
+            self._send_json(200, {"ok": True, "session_id": session_id, "closed": closed})
+
+        def _handle_intent_link_subagent(self) -> None:
+            """Link a subagent session to its root human session so subagents inherit root intent only."""
+            agent = self._require_agent()
+            if not agent:
+                return
+            request = self._read_evaluation("/v1/intent/link-subagent", agent["id"])
+            if request is None:
+                return
+            body, proof_nonce = request
+            if not proof_nonce:
+                self._reject_intent(agent["id"], "/v1/intent/link-subagent", "Host proof is required to link subagent sessions.")
+                return
+            session_id = str(body.get("session_id") or "").strip()
+            root_session_id = str(body.get("root_session_id") or "").strip()
+            harness = str(body.get("harness") or "").strip()
+            try:
+                res = ctx.ledger.link_subagent_session(agent["id"], session_id, root_session_id, harness=harness)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, **res})
+
+        def _handle_touchid_verify(self) -> None:
+            """Verify a Secure Enclave ECDSA P-256 Touch ID approval signature and mint a single-use lease."""
+            t0 = time.monotonic()
+            agent = self._require_agent()
+            if not agent:
+                return
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            challenge_id = str(body.get("challenge_id") or "").strip()
+            signature_hex = str(body.get("signature_hex") or "").strip()
+            if not challenge_id or not signature_hex:
+                self._send_json(400, {"ok": False, "error": "challenge_id and signature_hex are required."})
+                return
+            keys = ctx.store.list_touchid_keys(agent["id"], active_only=True)
+            pubkeys = [k["pubkey_hex"] for k in keys]
+            if not pubkeys:
+                self._send_json(403, {"ok": False, "error": "No active Touch ID keys registered for this agent."})
+                return
+            ok, reason, ch = ctx.touchid.verify_and_consume(
+                challenge_id,
+                agent["id"],
+                signature_hex,
+                candidate_pubkeys=pubkeys,
+            )
+            latency = int((time.monotonic() - t0) * 1000)
+            if not ok or ch is None:
+                ctx.store.record_audit(agent["id"], "touchid_verify", challenge_id, "deny", reason, "touchid_rejected", latency)
+                self._send_json(403, {"ok": False, "decision": "deny", "reason": reason})
+                return
+            ctx.leases.mint(agent["id"], ch.tool_uri, ch.tool_args, "touchid_approved", reason)
+            ctx.store.record_audit(agent["id"], "touchid_verify", ch.tool_uri, "allow", reason, "touchid_approved", latency, ch.tool_args)
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "decision": "allow",
+                    "tier": "touchid_approved",
+                    "reason": reason,
+                    "lease_ttl_seconds": 30,
+                    "tool_uri": ch.tool_uri,
+                },
+            )
+
         def _handle_evaluate(self) -> None:
             t0 = time.monotonic()
             agent = self._require_agent()
@@ -1263,13 +1439,26 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             # A public code digest or conversation ID is a lookup key, never proof.
             # Only a signed bridge can claim a registration. Never mix nested
             # request fields with the user's original context.
-            if execution_id or (conversation_id and not user_messages):
+            ledger_closed_turn = False
+            if execution_id.startswith("box:"):
+                box_session_id = execution_id[4:].strip()
+                ledger_open = ctx.ledger.get_session_context(agent["id"], box_session_id, require_open_turn=True)
+                if ledger_open:
+                    user_messages = list(ledger_open["user_messages"])
+                    conversation_id = ledger_open["session_id"]
+                else:
+                    # Distinguish closed turn from unknown session for clear diagnostics
+                    if ctx.ledger.get_session_context(agent["id"], box_session_id, require_open_turn=False):
+                        ledger_closed_turn = True
+                    user_messages = []
+                    conversation_id = box_session_id
+            elif execution_id or (conversation_id and not user_messages):
                 run_id = str(body.get("run_id") or proof_nonce)
                 exec_ctx = ctx.exec_contexts.get_context(
                     agent["id"], execution_id or f"turn:{conversation_id}",
                     run_id=run_id, conversation_id=conversation_id,
                 )
-                # A Codex ticket must never fall back to a different turn's context.
+                # A Codex/Antigravity ticket must never fall back to a different turn's context.
                 if not exec_ctx["user_messages"] and conversation_id and execution_id and not execution_id.startswith("call:"):
                     exec_ctx = ctx.exec_contexts.get_context(
                         agent["id"], f"turn:{conversation_id}", run_id=run_id, conversation_id=conversation_id,
@@ -1279,6 +1468,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 user_images = exec_ctx["user_images"] or None
                 preceding_assistant_proposal = exec_ctx["preceding_assistant_proposal"]
                 trusted_user_rules = normalize_trusted_rules(exec_ctx["trusted_user_rules"])
+
+            # Append-only Hub ledger override: whenever a session has recorded human prompts
+            # in the Hub ledger, always evaluate against the ledger's complete history so no
+            # caller can omit an earlier prompt or mid-turn correction.
+            if proof_nonce and conversation_id and not execution_id.startswith("box:"):
+                ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
+                if ledger_ctx and ledger_ctx["user_messages"]:
+                    user_messages = list(ledger_ctx["user_messages"])
+                    conversation_id = ledger_ctx["session_id"]
 
             merged_trusted_rules = merge_trusted_rules(trusted_user_rules, load_server_trusted_rules(ctx.data_dir))
 
@@ -1292,8 +1490,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     self._send_json(200, _with_img_meta({"decision": "deny", "tier": "peer_disabled", "reason": msg, "tool_uri": parsed_addr.canonical_uri}))
                     return
             tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
+            assurance_tier = str(agent.get("assurance_tier") or "isolated_host").strip().lower()
             policy = evaluate_rbac_and_tier(
-                agent["grants"], tool_name, registry=ctx.registry, tool_meta=tool_meta, tool_args=tool_args
+                agent["grants"],
+                tool_name,
+                registry=ctx.registry,
+                tool_meta=tool_meta,
+                tool_args=tool_args,
+                confirm_destructive=(assurance_tier == "sandboxed_workstation"),
             )
             uri = policy.address.canonical_uri
 
@@ -1314,9 +1518,21 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 )
                 return
 
+            if assurance_tier == "unverified":
+                reason = "Agent assurance_tier is 'unverified'; writes require explicit Hub approval."
+                if agent["escalation_mode"] == "hub_hold":
+                    self._hold_for_owner(agent, uri, tool_args, "", reason, "unverified_intent", ctx.escalation_timeout, t0)
+                else:
+                    self._reject_intent(agent["id"], uri, reason)
+                return
+
             if not proof_nonce or not user_messages:
-                reason = ("No authenticated user request. Check the isolated host hook and bridge, "
-                          "or use independent approval in the Hub.")
+                reason = (
+                    "The active conversation turn is already closed; send a new user prompt before performing writes."
+                    if ledger_closed_turn
+                    else "No authenticated user request. Check the isolated host hook and bridge, "
+                         "or use independent approval in the Hub."
+                )
                 if agent["escalation_mode"] == "hub_hold":
                     self._hold_for_owner(agent, uri, tool_args, "", reason, "unverified_intent", ctx.escalation_timeout, t0)
                 else:
@@ -1326,6 +1542,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             denial_key = f"{agent['id']}:{conversation_id or 'default'}"
             prior_denials = ctx.denials.recent(denial_key)
             has_prior_for_uri = any(d.get("tool_name") == uri for d in prior_denials)
+
+            # On sandboxed_workstation (shared-UID Mac), hard_confirm / destructive tools MUST NOT
+            # be bypassed by a verbal chat reply; they require out-of-band Touch ID or hub_hold.
+            require_oob_confirm = policy.tier == "hard_confirm" and assurance_tier == "sandboxed_workstation"
 
             def _build_judge_policy(base_policy: str, *, hard_confirm_retry: bool = False) -> str:
                 parts = [base_policy]
@@ -1351,7 +1571,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     )
                 return "\n".join(parts)
 
-            if policy.tier == "hard_confirm" and (esc_mode != "conversational_deny" or not has_prior_for_uri):
+            if require_oob_confirm:
+                verdict_decision = "escalate"
+                verdict_reason = (
+                    f"{policy.reason} Out-of-band confirmation (Touch ID or Hub approval) is required "
+                    f"for agent assurance_tier='{assurance_tier}'."
+                )
+                tier_label = "hard_confirm_oob"
+            elif policy.tier == "hard_confirm" and (esc_mode != "conversational_deny" or not has_prior_for_uri):
                 verdict_decision = "escalate"
                 verdict_reason = policy.reason
                 tier_label = "hard_confirm"
@@ -1399,6 +1626,28 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "deny", verdict_reason, tier_label, latency, tool_args)
                 self._send_json(200, _with_img_meta({"decision": "deny", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri}))
+                return
+
+            if require_oob_confirm:
+                if body.get("touchid_capable") and ctx.store.list_touchid_keys(agent["id"], active_only=True):
+                    ch = ctx.touchid.create(agent["id"], uri, tool_args, verdict_reason)
+                    latency = int((time.monotonic() - t0) * 1000)
+                    ctx.store.record_audit(agent["id"], "evaluate", uri, "ask", verdict_reason, "touchid_required", latency, tool_args)
+                    self._send_json(
+                        200,
+                        _with_img_meta(
+                            {
+                                "decision": "touchid_required",
+                                "tier": "touchid_required",
+                                "reason": verdict_reason,
+                                "tool_uri": uri,
+                                "challenge": ch.to_public_dict(),
+                            }
+                        ),
+                    )
+                    return
+                user_summary = " | ".join(str(m).strip()[:120] for m in user_messages[-3:] if str(m).strip())
+                self._hold_for_owner(agent, uri, tool_args, user_summary, verdict_reason, tier_label, timeout_s, t0)
                 return
 
             if esc_mode == "conversational_deny":
@@ -1951,15 +2200,57 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if path == "/admin/api/agents":
-                agent, token = ctx.store.create_agent(
-                    agent_id=str(body["id"]),
-                    name=str(body.get("name") or body["id"]),
-                    grants=list(body.get("grants") or []),
-                    description=str(body.get("description") or ""),
-                    escalation_mode=str(body.get("escalation_mode") or "conversational_deny"),
-                    enforce_lease=bool(body.get("enforce_lease", True)),
-                )
+                try:
+                    agent, token = ctx.store.create_agent(
+                        agent_id=str(body["id"]),
+                        name=str(body.get("name") or body["id"]),
+                        grants=list(body.get("grants") or []),
+                        description=str(body.get("description") or ""),
+                        escalation_mode=str(body.get("escalation_mode") or "conversational_deny"),
+                        enforce_lease=bool(body.get("enforce_lease", True)),
+                        assurance_tier=str(body.get("assurance_tier") or "isolated_host"),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
                 self._send_json(200, {"agent": agent, "token": token})
+                return
+
+            if path.startswith("/admin/api/agents/") and path.endswith("/assurance-tier"):
+                agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/assurance-tier")]).strip("/")
+                try:
+                    updated = ctx.store.update_agent_assurance_tier(agent_id, str(body.get("assurance_tier") or ""))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if updated is None:
+                    self._send_json(404, {"error": "Agent not found"})
+                    return
+                ctx.store.record_audit(
+                    "admin",
+                    "assurance_tier_updated",
+                    f"agent:{agent_id}",
+                    "allow",
+                    f"Set assurance_tier={updated['assurance_tier']}",
+                    "admin",
+                    0,
+                )
+                self._send_json(200, {"agent": updated})
+                return
+
+            if path.startswith("/admin/api/agents/") and path.endswith("/touchid-keys"):
+                agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/touchid-keys")]).strip("/")
+                try:
+                    rec = ctx.store.register_touchid_key(
+                        agent_id,
+                        str(body.get("pubkey_hex") or ""),
+                        label=str(body.get("label") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                ctx.store.record_audit("admin", "touchid_key_registered", f"agent:{agent_id}", "allow", f"Registered Touch ID key {rec['id']}", "admin", 0)
+                self._send_json(200, {"key": rec})
                 return
 
             if path == "/admin/api/peers":
