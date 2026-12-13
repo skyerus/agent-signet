@@ -237,6 +237,100 @@ class TestTouchIdApproval(unittest.TestCase):
         )
         self.assertEqual(sign_proc.returncode, 2)
 
+    def test_owner_touchid_gates_policy_mutations_and_detects_direct_db_tampering(self):
+        owner_priv, owner_pub = _openssl_generate_p256_keypair(self.root / "owner" if (self.root / "owner").mkdir() is None else self.root)
+        attacker_priv, attacker_pub = _openssl_generate_p256_keypair(self.root / "attacker" if (self.root / "attacker").mkdir() is None else self.root)
+
+        # 1. Enroll Owner Touch ID key (first key succeeds via admin.token)
+        st_enr, enr = self._post(
+            "/admin/api/owner-keys",
+            {"pubkey_hex": owner_pub, "label": "Owner MacBook Touch ID"},
+            admin=True,
+        )
+        self.assertEqual(st_enr, 200, enr)
+        self.assertTrue(enr["owner_policy_lock_active"])
+
+        # 2. Rogue admin caller cannot enroll a second owner key without Owner Touch ID (428)
+        st_rogue_key, rogue_key = self._post(
+            "/admin/api/owner-keys",
+            {"pubkey_hex": attacker_pub, "label": "Attacker Key"},
+            admin=True,
+        )
+        self.assertEqual(st_rogue_key, 428)
+        self.assertEqual(rogue_key["decision"], "owner_touchid_required")
+
+        # 3. Rogue admin caller cannot strip hard_confirm from mac-agent without Owner Touch ID (428)
+        stripped_grants = [{"integration": "demo-mail", "instance": "work"}]
+        st_428, body_428 = self._post(
+            "/admin/api/agents/mac-agent/grants",
+            {"grants": stripped_grants},
+            admin=True,
+        )
+        self.assertEqual(st_428, 428, body_428)
+        ch = body_428["challenge"]
+
+        # 4. Attacker signature on that challenge is rejected (403)
+        bad_sig = _openssl_sign_sha256(attacker_priv, ch["payload_to_sign"].encode("utf-8"))
+        st_403, _ = self._post(
+            "/admin/api/agents/mac-agent/grants",
+            {"grants": stripped_grants, "owner_challenge_id": ch["challenge_id"], "owner_signature_hex": bad_sig},
+            admin=True,
+        )
+        self.assertEqual(st_403, 403)
+
+        # 5. Legitimate Owner Touch ID signature updates grants AND cryptographically seals the policy row
+        new_grants = [{"integration": "demo-mail", "instance": "work", "hard_confirm": ["delete_permanently"]}]
+        st_ch2, body_ch2 = self._post(
+            "/admin/api/agents/mac-agent/grants",
+            {"grants": new_grants},
+            admin=True,
+        )
+        self.assertEqual(st_ch2, 428)
+        ch2 = body_ch2["challenge"]
+        good_sig = _openssl_sign_sha256(owner_priv, ch2["payload_to_sign"].encode("utf-8"))
+        st_ok, ok_body = self._post(
+            "/admin/api/agents/mac-agent/grants",
+            {"grants": new_grants, "owner_challenge_id": ch2["challenge_id"], "owner_signature_hex": good_sig},
+            admin=True,
+        )
+        self.assertEqual(st_ok, 200, ok_body)
+        self.assertTrue(ok_body["agent"]["policy_sig_hex"])
+
+        # 6. Normal read works while policy seal is intact
+        st_read, read_ev = self._post(
+            "/v1/evaluate",
+            {
+                "tool_name": "demo-mail__work__list_messages",
+                "tool_args": {},
+                "conversation_id": "conv-sealed",
+                "user_messages": ["List messages"],
+            },
+        )
+        self.assertEqual(st_read, 200)
+        self.assertEqual(read_ev["decision"], "allow")
+
+        # 7. Direct SQLite DB tampering (stripping hard_confirm behind the Hub's back) -> FAILS CLOSED!
+        with self.ctx.store._lock:
+            self.ctx.store._conn.execute(
+                "UPDATE agents SET grants_json = ? WHERE id = ?",
+                (json.dumps([{"integration": "demo-mail", "instance": "work"}]), "mac-agent"),
+            )
+            self.ctx.store._conn.commit()
+            self.ctx.store._agent_auth_cache.clear()
+
+        st_tamp, tamp_ev = self._post(
+            "/v1/evaluate",
+            {
+                "tool_name": "demo-mail__work__delete_permanently",
+                "tool_args": {"id": "msg_1"},
+                "conversation_id": "conv-sealed",
+                "user_messages": ["Delete msg_1"],
+            },
+        )
+        self.assertEqual(st_tamp, 200)
+        self.assertEqual(tamp_ev["decision"], "deny")
+        self.assertEqual(tamp_ev["tier"], "policy_tamper_detected")
+
 
 if __name__ == "__main__":
     unittest.main()

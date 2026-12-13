@@ -73,6 +73,14 @@ CREATE TABLE IF NOT EXISTS touchid_keys (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS owner_touchid_keys (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    pubkey_hex TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS host_nonces (
     nonce TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
@@ -211,6 +219,12 @@ class SignetStore:
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(agents)").fetchall()}
         if "assurance_tier" not in cols:
             self._conn.execute("ALTER TABLE agents ADD COLUMN assurance_tier TEXT NOT NULL DEFAULT 'isolated'")
+        if "policy_sig_hex" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN policy_sig_hex TEXT NOT NULL DEFAULT ''")
+        if "policy_sig_nonce" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN policy_sig_nonce TEXT NOT NULL DEFAULT ''")
+        if "policy_sig_key_id" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN policy_sig_key_id TEXT NOT NULL DEFAULT ''")
         # Migrate legacy tier names to the canonical unverified / standard / isolated ladder
         self._conn.execute("UPDATE agents SET assurance_tier = 'standard' WHERE assurance_tier = 'sandboxed_workstation'")
         self._conn.execute("UPDATE agents SET assurance_tier = 'isolated' WHERE assurance_tier = 'isolated_host'")
@@ -560,6 +574,54 @@ class SignetStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def register_owner_touchid_key(self, pubkey_hex: str, label: str = "") -> dict[str, Any]:
+        clean_hex = pubkey_hex.strip().lower()
+        if len(clean_hex) != 130 or not clean_hex.startswith("04"):
+            raise ValueError("pubkey_hex must be an uncompressed 65-byte P-256 public key (130 hex chars starting with 04).")
+        bytes.fromhex(clean_hex)
+        key_id = "own_" + uuid.uuid4().hex[:12]
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO owner_touchid_keys (id, label, pubkey_hex, active, created_at) VALUES (?, ?, ?, 1, ?)",
+                (key_id, label.strip(), clean_hex, now),
+            )
+            self._conn.commit()
+        return {"id": key_id, "label": label.strip(), "pubkey_hex": clean_hex, "active": True, "created_at": now}
+
+    def list_owner_touchid_keys(self, *, active_only: bool = True) -> list[dict[str, Any]]:
+        where = "WHERE active = 1" if active_only else ""
+        with self._lock:
+            rows = self._conn.execute(f"SELECT * FROM owner_touchid_keys {where} ORDER BY created_at DESC").fetchall()
+        return [
+            {
+                "id": r["id"],
+                "label": r["label"],
+                "pubkey_hex": r["pubkey_hex"],
+                "active": bool(r["active"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def revoke_owner_touchid_key(self, key_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("UPDATE owner_touchid_keys SET active = 0 WHERE id = ?", (key_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def seal_agent_policy(self, agent_id: str, sig_hex: str, nonce: str, key_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE agents SET policy_sig_hex = ?, policy_sig_nonce = ?, policy_sig_key_id = ?, updated_at = ? WHERE id = ?",
+                (sig_hex.strip().lower(), nonce.strip(), key_id.strip(), time.time(), agent_id),
+            )
+            self._conn.commit()
+            self._agent_auth_cache.clear()
+            if cur.rowcount == 0:
+                return None
+        return self.get_agent(agent_id)
+
     def create_host_key_claim(self, agent_id: str, ttl_seconds: int = 900) -> dict[str, Any]:
         """Mint a single-use, time-bounded pairing code allowing an authenticated agent to claim its host signing key."""
         ttl = int(ttl_seconds)
@@ -698,6 +760,9 @@ class SignetStore:
             "grants": json.loads(row["grants_json"]),
             "escalation_mode": row["escalation_mode"],
             "assurance_tier": SignetStore.normalize_assurance_tier(row["assurance_tier"] if "assurance_tier" in keys else None),
+            "policy_sig_hex": row["policy_sig_hex"] if "policy_sig_hex" in keys and row["policy_sig_hex"] else "",
+            "policy_sig_nonce": row["policy_sig_nonce"] if "policy_sig_nonce" in keys and row["policy_sig_nonce"] else "",
+            "policy_sig_key_id": row["policy_sig_key_id"] if "policy_sig_key_id" in keys and row["policy_sig_key_id"] else "",
             "enforce_lease": bool(row["enforce_lease"]),
             "active": bool(row["active"]),
             "created_at": row["created_at"],

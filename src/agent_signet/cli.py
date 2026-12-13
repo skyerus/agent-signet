@@ -567,6 +567,150 @@ def _cmd_claim_host_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def _admin_http_with_owner_touchid(
+    hub_url: str,
+    data_dir: Path,
+    path: str,
+    payload: dict,
+    *,
+    touchid_bin: str = "",
+    touchid_tag: str = "",
+) -> dict:
+    """POST to an admin endpoint; on HTTP 428 `owner_touchid_required`, sign via native Touch ID and retry once."""
+    import subprocess
+
+    token = os.environ.get("SIGNET_ADMIN_TOKEN", "").strip()
+    if not token:
+        token = (data_dir / "admin.token").read_text("utf-8").strip()
+
+    def _do(body_dict: dict) -> tuple[int, dict]:
+        data = json.dumps(body_dict).encode("utf-8")
+        req = urllib.request.Request(
+            hub_url.rstrip("/") + path,
+            data=data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                return exc.code, json.loads(raw)
+            except Exception:
+                return exc.code, {"error": raw}
+
+    status, body = _do(payload)
+    if status == 428 and body.get("decision") == "owner_touchid_required":
+        tbin = (touchid_bin or os.environ.get("SIGNET_TOUCHID_BIN") or str(Path.home() / ".local" / "bin" / "signet-touchid")).strip()
+        ttag = (touchid_tag or os.environ.get("SIGNET_TOUCHID_TAG") or "io.agent-signet.touchid.laptop").strip()
+        if not tbin or not Path(tbin).is_file():
+            raise RuntimeError(f"Owner Touch ID approval required, but signet-touchid binary not found at '{tbin}'.")
+        ch = body.get("challenge") or {}
+        cid = str(ch.get("challenge_id") or "")
+        to_sign = str(ch.get("payload_to_sign") or "")
+        reason = str(ch.get("reason") or body.get("reason") or "Approve Agent Signet admin policy change")
+        proc = subprocess.run(
+            [tbin, "sign", "--tag", ttag, "--reason", reason],
+            input=to_sign,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Owner Touch ID approval cancelled or failed: {proc.stderr.strip()}")
+        signed = json.loads(proc.stdout)
+        retry_payload = {
+            **payload,
+            "owner_challenge_id": cid,
+            "owner_signature_hex": str(signed.get("signature_hex") or ""),
+        }
+        status, body = _do(retry_payload)
+    if status >= 400:
+        raise RuntimeError(f"Hub admin error ({status}): {json.dumps(body)}")
+    return body
+
+
+def _cmd_owner_key(args: argparse.Namespace) -> int:
+    import subprocess
+
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = (args.hub_url or "http://127.0.0.1:8787").rstrip("/")
+    if args.owner_cmd == "status":
+        try:
+            res = _admin_http(hub_url, data_dir, "/admin/api/owner-keys")
+            print(json.dumps(res, indent=2))
+            return 0
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                keys = ctx.store.list_owner_touchid_keys(active_only=False)
+                print(json.dumps({"owner_policy_lock_active": any(k["active"] for k in keys), "keys": keys}, indent=2))
+                return 0
+            finally:
+                ctx.close()
+
+    if args.owner_cmd == "enroll":
+        pubkey_hex = (args.pubkey_hex or "").strip()
+        if not pubkey_hex:
+            tbin = (args.touchid_bin or os.environ.get("SIGNET_TOUCHID_BIN") or str(Path.home() / ".local" / "bin" / "signet-touchid")).strip()
+            ttag = (args.touchid_tag or os.environ.get("SIGNET_TOUCHID_TAG") or "io.agent-signet.touchid.laptop").strip()
+            if not Path(tbin).is_file():
+                print(f"Pass --pubkey-hex or install signet-touchid at '{tbin}'.", file=sys.stderr)
+                return 1
+            out = subprocess.check_output([tbin, "init", "--tag", ttag], text=True)
+            pubkey_hex = str(json.loads(out)["pubkey_hex"])
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            "/admin/api/owner-keys",
+            {"pubkey_hex": pubkey_hex, "label": args.label or "Owner Touch ID"},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    return 1
+
+
+def _cmd_admin_policy(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = (args.hub_url or "http://127.0.0.1:8787").rstrip("/")
+    aid = urllib.parse.quote(args.id, safe="")
+    if args.policy_cmd == "seal":
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/seal-policy",
+            {},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+    elif args.policy_cmd == "set-tier":
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/assurance-tier",
+            {"assurance_tier": args.tier},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+    elif args.policy_cmd == "set-grants":
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/grants",
+            {"grants": json.loads(args.grants_json)},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+    else:
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _cmd_rotate_token(args: argparse.Namespace) -> int:
     ctx = SignetContext(Path(args.data_dir).expanduser())
     try:
@@ -1440,6 +1584,32 @@ def main(argv: list[str] | None = None) -> int:
     p_claim.add_argument("--touchid-tag", default="")
     p_claim.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
     p_claim.set_defaults(func=_cmd_claim_host_key)
+
+    p_own = sub.add_parser("owner-key", help="Manage Owner Touch ID keys that lock Hub policy & grants against tampering")
+    p_own.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_own.add_argument("--touchid-bin", default="")
+    p_own.add_argument("--touchid-tag", default="")
+    o_sub = p_own.add_subparsers(dest="owner_cmd", required=True)
+    o_sub.add_parser("status", help="Show enrolled Owner Touch ID keys and policy-lock status")
+    p_oenr = o_sub.add_parser("enroll", help="Enroll an Owner Secure Enclave P-256 public key on the Hub")
+    p_oenr.add_argument("--pubkey-hex", default="", help="Uncompressed P-256 pubkey hex (if omitted, reads from signet-touchid init)")
+    p_oenr.add_argument("--label", default="Owner Touch ID")
+    p_own.set_defaults(func=_cmd_owner_key)
+
+    p_apol = sub.add_parser("admin-policy", help="Perform Touch ID-signed Hub policy mutations (grants, tiers, policy sealing)")
+    p_apol.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_apol.add_argument("--touchid-bin", default="")
+    p_apol.add_argument("--touchid-tag", default="")
+    ap_sub = p_apol.add_subparsers(dest="policy_cmd", required=True)
+    p_aseal = ap_sub.add_parser("seal", help="Cryptographically seal an agent's current policy row with Owner Touch ID")
+    p_aseal.add_argument("--id", required=True)
+    p_atier = ap_sub.add_parser("set-tier", help="Set an agent's protection tier with Owner Touch ID approval + seal")
+    p_atier.add_argument("--id", required=True)
+    p_atier.add_argument("--tier", required=True, choices=["unverified", "standard", "isolated", "sandboxed_workstation", "isolated_host"], metavar="{unverified,standard,isolated}")
+    p_agr = ap_sub.add_parser("set-grants", help="Replace an agent's grants JSON with Owner Touch ID approval + seal")
+    p_agr.add_argument("--id", required=True)
+    p_agr.add_argument("--grants-json", required=True)
+    p_apol.set_defaults(func=_cmd_admin_policy)
 
     p_rot = sub.add_parser("rotate-token", help="Rotate an existing agent's bearer token (revoking the prior token immediately)")
     p_rot.add_argument("--id", required=True)

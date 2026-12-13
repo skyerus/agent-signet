@@ -54,7 +54,13 @@ from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_a
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .storage import SignetStore
-from .touchid import TouchIdChallengeManager
+from .touchid import (
+    OwnerPolicyChallengeManager,
+    TouchIdChallengeManager,
+    canonical_agent_policy_payload,
+    canonical_owner_admin_payload,
+    verify_sealed_agent_policy,
+)
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 from .upstreams import UpstreamManager
 from .web_ui import DASHBOARD_HTML
@@ -182,8 +188,40 @@ class SignetContext:
         self.denials = PriorDenialMemory(persist_path=data_dir / "hub_denials.json")
         self.ledger = ConversationLedger()
         self.touchid = TouchIdChallengeManager()
+        self.owner_challenges = OwnerPolicyChallengeManager()
+        self._policy_sig_cache: dict[tuple[Any, ...], bool] = {}
         self.oauth_flows = OAuthFlowStore()
         self.escalation_timeout = escalation_timeout_seconds
+
+    def verify_agent_policy_integrity(self, agent: dict[str, Any]) -> tuple[bool, str]:
+        """Verify persisted policy signature against enrolled Owner Touch ID keys (cached by exact content)."""
+        owner_keys = self.store.list_owner_touchid_keys(active_only=True)
+        if not owner_keys:
+            return True, ""
+        sig_hex = str(agent.get("policy_sig_hex") or "").strip()
+        require_all = bool(self.store.get_setting("require_signed_policies", False))
+        if not sig_hex and not require_all:
+            return True, ""
+        grants_canon = json.dumps(agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        cache_key = (
+            str(agent["id"]),
+            str(agent.get("assurance_tier") or ""),
+            bool(agent.get("enforce_lease", True)),
+            grants_canon,
+            sig_hex,
+            str(agent.get("policy_sig_nonce") or ""),
+            tuple(str(k.get("pubkey_hex") or "") for k in owner_keys),
+        )
+        cached = self._policy_sig_cache.get(cache_key)
+        if cached is True:
+            return True, ""
+        ok, reason = verify_sealed_agent_policy(agent, owner_keys)
+        if ok:
+            if len(self._policy_sig_cache) > 512:
+                self._policy_sig_cache.clear()
+            self._policy_sig_cache[cache_key] = True
+            return True, ""
+        return False, reason
 
     def set_judge_config(
         self,
@@ -656,6 +694,18 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if path.startswith("/admin/api/agents/") and path.endswith("/touchid-keys"):
                     agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/touchid-keys")]).strip("/")
                     self._send_json(200, {"keys": ctx.store.list_touchid_keys(agent_id, active_only=False)})
+                    return
+                if path == "/admin/api/owner-keys":
+                    keys = ctx.store.list_owner_touchid_keys(active_only=False)
+                    active_keys = [k for k in keys if k["active"]]
+                    self._send_json(
+                        200,
+                        {
+                            "owner_policy_lock_active": bool(active_keys),
+                            "require_signed_policies": bool(ctx.store.get_setting("require_signed_policies", False)),
+                            "keys": keys,
+                        },
+                    )
                     return
                 if path == "/admin/api/peers":
                     agents_list = ctx.store.list_agents()
@@ -1541,6 +1591,22 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     self._send_json(200, _with_img_meta({"decision": "deny", "tier": "peer_disabled", "reason": msg, "tool_uri": parsed_addr.canonical_uri}))
                     return
             tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
+            policy_ok, tamper_reason = ctx.verify_agent_policy_integrity(agent)
+            if not policy_ok:
+                latency = int((time.monotonic() - t0) * 1000)
+                ctx.store.record_audit(agent["id"], "policy_tamper_detected", parsed_addr.canonical_uri, "deny", tamper_reason, "policy_tamper_detected", latency, tool_args)
+                self._send_json(
+                    200,
+                    _with_img_meta(
+                        {
+                            "decision": "deny",
+                            "tier": "policy_tamper_detected",
+                            "reason": f"Agent Signet halted execution: {tamper_reason}",
+                            "tool_uri": parsed_addr.canonical_uri,
+                        }
+                    ),
+                )
+                return
             assurance_tier = ctx.store.normalize_assurance_tier(agent.get("assurance_tier"))
             policy = evaluate_rbac_and_tier(
                 agent["grants"],
@@ -1890,6 +1956,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         )
                         return
 
+                policy_ok, tamper_reason = ctx.verify_agent_policy_integrity(agent)
+                if not policy_ok:
+                    latency = int((time.monotonic() - t0) * 1000)
+                    ctx.store.record_audit(agent["id"], "policy_tamper_detected", uri, "deny", tamper_reason, "policy_tamper_detected", latency, args)
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "isError": True,
+                                "content": [{"type": "text", "text": f"[Agent Signet Policy Tamper Detected] {tamper_reason}"}],
+                            },
+                        },
+                    )
+                    return
+
                 if policy.tier != "silent_allow" and agent["enforce_lease"]:
                     lease_args = {k: v for k, v in args.items() if k != "toolSummary"}
                     lease = ctx.leases.consume(agent["id"], uri, lease_args)
@@ -2198,9 +2281,105 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(200, result)
                 return
 
-            if path == "/admin/api/integrations":
+            def _require_owner_auth(
+                *,
+                action: str,
+                target_id: str,
+                payload_fn: Any,
+                reason: str,
+            ) -> tuple[bool, str, str, str]:
+                """
+                Gate sensitive Hub admin mutations with Owner Touch ID when ≥1 owner key is enrolled.
+                Returns `(authorized, matched_key_id, verified_sig_hex, verified_nonce)`.
+                """
+                owner_keys = ctx.store.list_owner_touchid_keys(active_only=True)
+                if not owner_keys:
+                    return True, "", "", ""
+                cid = str(body.get("owner_challenge_id") or "").strip()
+                sig = str(body.get("owner_signature_hex") or "").strip()
+                if not cid or not sig:
+                    ch = ctx.owner_challenges.create(
+                        action=action,
+                        target_id=target_id,
+                        payload_fn=payload_fn,
+                        reason=reason,
+                    )
+                    self._send_json(
+                        428,
+                        {
+                            "ok": False,
+                            "decision": "owner_touchid_required",
+                            "reason": reason,
+                            "challenge": ch.to_public_dict(),
+                        },
+                    )
+                    return False, "", "", ""
+                ok, msg, ch, key_id = ctx.owner_challenges.verify_and_consume(
+                    challenge_id=cid,
+                    action=action,
+                    target_id=target_id,
+                    expected_payload_fn=payload_fn,
+                    signature_der_hex=sig,
+                    owner_keys=owner_keys,
+                )
+                if not ok or ch is None:
+                    ctx.store.record_audit("admin", "owner_policy_auth_denied", f"{action}:{target_id}", "deny", msg, "owner_touchid_rejected", 0)
+                    self._send_json(403, {"ok": False, "error": msg})
+                    return False, "", "", ""
+                return True, key_id, sig, ch.nonce
+
+            if path == "/admin/api/owner-keys":
+                # First owner key enrolls via admin.token; subsequent owner keys require an existing Owner Touch ID signature.
+                pubkey_hex = str(body.get("pubkey_hex") or "").strip().lower()
+                label = str(body.get("label") or "").strip()
+                body_sha = hashlib.sha256(json.dumps({"pubkey_hex": pubkey_hex, "label": label}, sort_keys=True).encode("utf-8")).hexdigest()
+                ok_auth, _, _, _ = _require_owner_auth(
+                    action="enroll_owner_key",
+                    target_id="hub",
+                    payload_fn=lambda n: canonical_owner_admin_payload(action="enroll_owner_key", target_id="hub", body_sha256=body_sha, nonce=n),
+                    reason=f"Signet Admin: enroll new Owner Touch ID key ({label or 'unnamed'})",
+                )
+                if not ok_auth:
+                    return
                 try:
-                    saved = ctx.registry.save_user_manifest(body)
+                    rec = ctx.store.register_owner_touchid_key(pubkey_hex, label=label)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                ctx.store.record_audit("admin", "owner_key_enrolled", rec["id"], "allow", f"Enrolled Owner Touch ID key {rec['id']} ({label})", "admin", 0)
+                self._send_json(200, {"key": rec, "owner_policy_lock_active": True})
+                return
+
+            if path.startswith("/admin/api/owner-keys/") and path.endswith("/revoke"):
+                key_id = urllib.parse.unquote(path[len("/admin/api/owner-keys/") : -len("/revoke")]).strip("/")
+                body_sha = hashlib.sha256(key_id.encode("utf-8")).hexdigest()
+                ok_auth, _, _, _ = _require_owner_auth(
+                    action="revoke_owner_key",
+                    target_id=key_id,
+                    payload_fn=lambda n: canonical_owner_admin_payload(action="revoke_owner_key", target_id=key_id, body_sha256=body_sha, nonce=n),
+                    reason=f"Signet Admin: revoke Owner Touch ID key {key_id}",
+                )
+                if not ok_auth:
+                    return
+                revoked = ctx.store.revoke_owner_touchid_key(key_id)
+                ctx._policy_sig_cache.clear()
+                self._send_json(200 if revoked else 404, {"revoked": revoked})
+                return
+
+            if path == "/admin/api/integrations":
+                clean_manifest = {k: v for k, v in body.items() if k not in ("owner_challenge_id", "owner_signature_hex")}
+                body_sha = hashlib.sha256(json.dumps(clean_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+                target_integ = str(clean_manifest.get("id") or "manifest")
+                ok_auth, _, _, _ = _require_owner_auth(
+                    action="save_integration",
+                    target_id=target_integ,
+                    payload_fn=lambda n: canonical_owner_admin_payload(action="save_integration", target_id=target_integ, body_sha256=body_sha, nonce=n),
+                    reason=f"Signet Admin: update integration manifest '{target_integ}'",
+                )
+                if not ok_auth:
+                    return
+                try:
+                    saved = ctx.registry.save_user_manifest(clean_manifest)
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
@@ -2251,32 +2430,81 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if path == "/admin/api/agents":
+                new_id = str(body["id"])
+                new_grants = list(body.get("grants") or [])
+                new_enforce = bool(body.get("enforce_lease", True))
+                try:
+                    new_tier = ctx.store.normalize_assurance_tier(str(body.get("assurance_tier") or "isolated"))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                ok_auth, key_id, sig_hex, nonce = _require_owner_auth(
+                    action="upsert_agent",
+                    target_id=new_id,
+                    payload_fn=lambda n: canonical_agent_policy_payload(
+                        agent_id=new_id,
+                        assurance_tier=new_tier,
+                        enforce_lease=new_enforce,
+                        grants=new_grants,
+                        nonce=n,
+                    ),
+                    reason=f"Signet Admin: create/update agent '{new_id}' (tier={new_tier}, grants={len(new_grants)})",
+                )
+                if not ok_auth:
+                    return
                 try:
                     agent, token = ctx.store.create_agent(
-                        agent_id=str(body["id"]),
-                        name=str(body.get("name") or body["id"]),
-                        grants=list(body.get("grants") or []),
+                        agent_id=new_id,
+                        name=str(body.get("name") or new_id),
+                        grants=new_grants,
                         description=str(body.get("description") or ""),
                         escalation_mode=str(body.get("escalation_mode") or "conversational_deny"),
-                        enforce_lease=bool(body.get("enforce_lease", True)),
-                        assurance_tier=str(body.get("assurance_tier") or "isolated"),
+                        enforce_lease=new_enforce,
+                        assurance_tier=new_tier,
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
+                if sig_hex and nonce and key_id:
+                    agent = ctx.store.seal_agent_policy(new_id, sig_hex, nonce, key_id) or agent
                 self._send_json(200, {"agent": agent, "token": token})
                 return
 
             if path.startswith("/admin/api/agents/") and path.endswith("/assurance-tier"):
                 agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/assurance-tier")]).strip("/")
+                existing = ctx.store.get_agent(agent_id)
+                if existing is None:
+                    self._send_json(404, {"error": "Agent not found"})
+                    return
                 try:
-                    updated = ctx.store.update_agent_assurance_tier(agent_id, str(body.get("assurance_tier") or ""))
+                    new_tier = ctx.store.normalize_assurance_tier(str(body.get("assurance_tier") or ""))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                ok_auth, key_id, sig_hex, nonce = _require_owner_auth(
+                    action="set_assurance_tier",
+                    target_id=agent_id,
+                    payload_fn=lambda n: canonical_agent_policy_payload(
+                        agent_id=agent_id,
+                        assurance_tier=new_tier,
+                        enforce_lease=bool(existing["enforce_lease"]),
+                        grants=list(existing["grants"]),
+                        nonce=n,
+                    ),
+                    reason=f"Signet Admin: set protection tier for '{agent_id}' to '{new_tier}'",
+                )
+                if not ok_auth:
+                    return
+                try:
+                    updated = ctx.store.update_agent_assurance_tier(agent_id, new_tier)
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
                 if updated is None:
                     self._send_json(404, {"error": "Agent not found"})
                     return
+                if sig_hex and nonce and key_id:
+                    updated = ctx.store.seal_agent_policy(agent_id, sig_hex, nonce, key_id) or updated
                 ctx.store.record_audit(
                     "admin",
                     "assurance_tier_updated",
@@ -2289,14 +2517,49 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(200, {"agent": updated})
                 return
 
+            if path.startswith("/admin/api/agents/") and path.endswith("/seal-policy"):
+                agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/seal-policy")]).strip("/")
+                existing = ctx.store.get_agent(agent_id)
+                if existing is None:
+                    self._send_json(404, {"error": "Agent not found"})
+                    return
+                if not ctx.store.list_owner_touchid_keys(active_only=True):
+                    self._send_json(400, {"error": "Enroll an Owner Touch ID key first via /admin/api/owner-keys."})
+                    return
+                ok_auth, key_id, sig_hex, nonce = _require_owner_auth(
+                    action="seal_policy",
+                    target_id=agent_id,
+                    payload_fn=lambda n: canonical_agent_policy_payload(
+                        agent_id=agent_id,
+                        assurance_tier=str(existing["assurance_tier"]),
+                        enforce_lease=bool(existing["enforce_lease"]),
+                        grants=list(existing["grants"]),
+                        nonce=n,
+                    ),
+                    reason=f"Signet Admin: cryptographically seal policy for '{agent_id}' (tier={existing['assurance_tier']})",
+                )
+                if not ok_auth:
+                    return
+                updated = ctx.store.seal_agent_policy(agent_id, sig_hex, nonce, key_id)
+                ctx.store.record_audit("admin", "policy_sealed", f"agent:{agent_id}", "allow", f"Sealed agent policy with owner key {key_id}", "admin", 0)
+                self._send_json(200, {"agent": updated, "sealed": True})
+                return
+
             if path.startswith("/admin/api/agents/") and path.endswith("/touchid-keys"):
                 agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/touchid-keys")]).strip("/")
+                pk_hex = str(body.get("pubkey_hex") or "").strip().lower()
+                lbl = str(body.get("label") or "").strip()
+                body_sha = hashlib.sha256(json.dumps({"agent_id": agent_id, "pubkey_hex": pk_hex, "label": lbl}, sort_keys=True).encode("utf-8")).hexdigest()
+                ok_auth, _, _, _ = _require_owner_auth(
+                    action="register_agent_touchid_key",
+                    target_id=agent_id,
+                    payload_fn=lambda n: canonical_owner_admin_payload(action="register_agent_touchid_key", target_id=agent_id, body_sha256=body_sha, nonce=n),
+                    reason=f"Signet Admin: register Touch ID key for agent '{agent_id}'",
+                )
+                if not ok_auth:
+                    return
                 try:
-                    rec = ctx.store.register_touchid_key(
-                        agent_id,
-                        str(body.get("pubkey_hex") or ""),
-                        label=str(body.get("label") or ""),
-                    )
+                    rec = ctx.store.register_touchid_key(agent_id, pk_hex, label=lbl)
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
@@ -2382,7 +2645,27 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if not isinstance(raw_grants, list) or not all(isinstance(g, dict) for g in raw_grants):
                     self._send_json(400, {"error": "'grants' must be a list of grant objects"})
                     return
+                existing = ctx.store.get_agent(agent_id)
+                if existing is None:
+                    self._send_json(404, {"error": "Agent not found"})
+                    return
+                ok_auth, key_id, sig_hex, nonce = _require_owner_auth(
+                    action="update_grants",
+                    target_id=agent_id,
+                    payload_fn=lambda n: canonical_agent_policy_payload(
+                        agent_id=agent_id,
+                        assurance_tier=str(existing["assurance_tier"]),
+                        enforce_lease=bool(existing["enforce_lease"]),
+                        grants=raw_grants,
+                        nonce=n,
+                    ),
+                    reason=f"Signet Admin: update grants for '{agent_id}' ({len(raw_grants)} grants)",
+                )
+                if not ok_auth:
+                    return
                 updated = ctx.store.update_agent_grants(agent_id, raw_grants)
+                if updated and sig_hex and nonce and key_id:
+                    updated = ctx.store.seal_agent_policy(agent_id, sig_hex, nonce, key_id) or updated
                 if updated:
                     targets = [
                         f"{g.get('integration')}/{g.get('instance') or '*'}"
