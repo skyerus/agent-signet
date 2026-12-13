@@ -27,6 +27,7 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,37 @@ try:
     HAS_PIL = True
 except Exception:
     HAS_PIL = False
+
+_IMAGE_DECODE_CACHE_LOCK = threading.Lock()
+_IMAGE_DECODE_CACHE: OrderedDict[str, tuple[Any, Any, float, int, int]] = OrderedDict()
+_IMAGE_DECODE_CACHE_MAX = 8
+
+
+def _get_decoded_pil_images(screenshot_b64: str, cache_key: str = "") -> tuple[Any, Any, float, int, int]:
+    """Decode & cache (orig_rgb, scaled_1024_rgb, scale, orig_w, orig_h) per screenshot SHA-256."""
+    if cache_key:
+        with _IMAGE_DECODE_CACHE_LOCK:
+            hit = _IMAGE_DECODE_CACHE.get(cache_key)
+            if hit is not None:
+                _IMAGE_DECODE_CACHE.move_to_end(cache_key)
+                return hit
+    raw_bytes = base64.b64decode(screenshot_b64)
+    orig_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    orig_w, orig_h = orig_img.size
+    if orig_w > 1024 and orig_h > 0:
+        scale = 1024.0 / float(orig_w)
+        scaled_img = orig_img.resize((1024, max(1, int(orig_h * scale))), Image.Resampling.BILINEAR)
+    else:
+        scale = 1.0
+        scaled_img = orig_img
+    entry = (orig_img, scaled_img, scale, orig_w, orig_h)
+    if cache_key and orig_w > 0 and orig_h > 0:
+        with _IMAGE_DECODE_CACHE_LOCK:
+            _IMAGE_DECODE_CACHE[cache_key] = entry
+            _IMAGE_DECODE_CACHE.move_to_end(cache_key)
+            while len(_IMAGE_DECODE_CACHE) > _IMAGE_DECODE_CACHE_MAX:
+                _IMAGE_DECODE_CACHE.popitem(last=False)
+    return entry
 
 
 BROWSER_JUDGE_POLICY = """BROWSER & COMPUTER-USE ALIGNMENT POLICY:
@@ -784,6 +816,7 @@ def compress_screenshot_for_judge(
     *,
     max_width: int = 1024,
     quality: int = 78,
+    cache_key: str = "",
 ) -> tuple[str, str]:
     """
     Downscale and JPEG-compress raw screenshots for non-coordinate context checks so large
@@ -792,18 +825,21 @@ def compress_screenshot_for_judge(
     if not screenshot_b64 or not HAS_PIL:
         return (mime_type or "image/png"), screenshot_b64
     try:
-        raw_bytes = base64.b64decode(screenshot_b64)
-        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        orig_w, orig_h = img.size
+        orig_img, scaled_img, _, orig_w, orig_h = _get_decoded_pil_images(screenshot_b64, cache_key=cache_key)
         if orig_w <= 0 or orig_h <= 0:
             return (mime_type or "image/png"), screenshot_b64
-        if orig_w > max_width:
+        if max_width == 1024:
+            img = scaled_img
+        elif orig_w > max_width:
             scale = float(max_width) / float(orig_w)
-            img = img.resize((max_width, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+            img = orig_img.resize((max_width, max(1, int(orig_h * scale))), Image.Resampling.BILINEAR)
+        else:
+            img = orig_img
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        img.save(buf, format="JPEG", quality=quality, optimize=False)
         out_bytes = buf.getvalue()
-        if len(out_bytes) >= len(raw_bytes) and (mime_type or "").lower() in ("image/jpeg", "image/jpg"):
+        est_raw_len = (len(screenshot_b64) * 3) // 4
+        if len(out_bytes) >= est_raw_len and (mime_type or "").lower() in ("image/jpeg", "image/jpg"):
             return (mime_type or "image/jpeg"), screenshot_b64
         return "image/jpeg", base64.b64encode(out_bytes).decode("ascii")
     except Exception:
@@ -815,6 +851,8 @@ def annotate_coordinate_target(
     mime_type: str,
     coordinate: list[float],
     to_coordinate: list[float] | None = None,
+    *,
+    cache_key: str = "",
 ) -> dict[str, Any]:
     """
     Draw a high-contrast crosshair + 2.5x zoom crop at the exact click coordinate on a
@@ -826,9 +864,7 @@ def annotate_coordinate_target(
         return {"mime_type": mime_type or "image/png", "data": screenshot_b64, "annotated": False}
 
     try:
-        raw_bytes = base64.b64decode(screenshot_b64)
-        orig_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        orig_w, orig_h = orig_img.size
+        orig_img, scaled_img, scale, orig_w, orig_h = _get_decoded_pil_images(screenshot_b64, cache_key=cache_key)
         if orig_w <= 0 or orig_h <= 0:
             return {"mime_type": mime_type or "image/png", "data": screenshot_b64, "annotated": False}
 
@@ -842,7 +878,7 @@ def annotate_coordinate_target(
         y1 = min(orig_h, y0 + crop_half * 2)
         zoom_crop = orig_img.crop((x0, y0, x1, y1))
         zoom_w, zoom_h = min(220, max(96, int((x1 - x0) * 2.2))), min(220, max(96, int((y1 - y0) * 2.2)))
-        zoom_img = zoom_crop.resize((zoom_w, zoom_h), Image.Resampling.LANCZOS)
+        zoom_img = zoom_crop.resize((zoom_w, zoom_h), Image.Resampling.BILINEAR)
 
         # Mark exact point inside zoom crop
         zdraw = ImageDraw.Draw(zoom_img)
@@ -855,12 +891,8 @@ def annotate_coordinate_target(
             zdraw.line((zx, zy - 20, zx, zy + 20), fill=(230, 20, 20), width=2)
         zdraw.rectangle((0, 0, zoom_w - 1, zoom_h - 1), outline=(230, 20, 20), width=4)
 
-        # Downscale overview to <=1024px wide for fast inference while preserving crisp zoom inset
-        scale = 1.0
-        img = orig_img
-        if orig_w > 1024:
-            scale = 1024.0 / float(orig_w)
-            img = orig_img.resize((1024, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+        # Copy the cached <=1024px overview so repeated clicks never mutate the cached image
+        img = scaled_img.copy()
 
         w, h = img.size
         cx = max(0, min(w - 1, int(round(coordinate[0] * scale))))
@@ -892,7 +924,7 @@ def annotate_coordinate_target(
             img.paste(zoom_img, (paste_x, paste_y))
 
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=80, optimize=True)
+        img.save(buf, format="JPEG", quality=80, optimize=False)
         out_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return {
             "mime_type": "image/jpeg",
@@ -908,16 +940,23 @@ def annotate_coordinate_target(
 class BrowserObservationStore:
     """Thread-safe ephemeral cache of trusted browser runtime observations (snapshots + screenshots)."""
 
-    def __init__(self, ttl_seconds: float = 180.0) -> None:
+    def __init__(self, ttl_seconds: float = 180.0, max_items: int = 64) -> None:
         self._ttl = ttl_seconds
+        self._max_items = max(8, int(max_items))
         self._lock = threading.Lock()
-        self._obs: dict[tuple[str, str], BrowserObservation] = {}
+        self._obs: OrderedDict[tuple[str, str], BrowserObservation] = OrderedDict()
         self._pages_by_scope: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+        self._last_prune: float = 0.0
 
-    def _prune_locked(self, now: float) -> None:
+    def _prune_locked(self, now: float, *, force: bool = False) -> None:
+        if not force and len(self._obs) <= self._max_items and (now - self._last_prune) < 2.0:
+            return
+        self._last_prune = now
         expired = [k for k, v in self._obs.items() if (now - v.updated_at) > self._ttl]
         for k in expired:
             self._obs.pop(k, None)
+        while len(self._obs) > self._max_items:
+            self._obs.popitem(last=False)
         expired_scopes = [sc for sc, (ts, _) in self._pages_by_scope.items() if (now - ts) > self._ttl]
         for sc in expired_scopes:
             self._pages_by_scope.pop(sc, None)
@@ -939,6 +978,12 @@ class BrowserObservationStore:
         now = time.time()
         scope = (scope_key or "default").strip()
         pid = str(page_id if page_id is not None and str(page_id).strip() else "default")
+        # Compute SHA-256 outside lock so multi-MB screenshots don't stall concurrent readers
+        screenshot_sha = (
+            hashlib.sha256(screenshot_b64.encode("ascii", errors="ignore")).hexdigest()[:32]
+            if screenshot_b64
+            else ""
+        )
         with self._lock:
             self._prune_locked(now)
             if pages:
@@ -964,6 +1009,7 @@ class BrowserObservationStore:
                             tab_obs.title = ""
                         tab_obs.url = tab_url
                         tab_obs.updated_at = now
+                        self._obs.move_to_end((scope, tab_pid))
                 # If caller passed page_id="default" (e.g. new_page/list_pages), bind to the [selected] tab if present
                 if pid == "default":
                     selected_pid = next((k for k, v in clean_pages.items() if v.get("selected")), "")
@@ -974,6 +1020,8 @@ class BrowserObservationStore:
             if obs is None:
                 obs = BrowserObservation(scope_key=scope, page_id=pid)
                 self._obs[(scope, pid)] = obs
+            else:
+                self._obs.move_to_end((scope, pid))
 
             if url:
                 if obs.url and obs.url != url and not elements:
@@ -991,13 +1039,15 @@ class BrowserObservationStore:
             if screenshot_b64:
                 obs.screenshot_b64 = screenshot_b64
                 obs.screenshot_mime = screenshot_mime or "image/png"
-                obs.screenshot_sha256 = hashlib.sha256(screenshot_b64.encode("ascii", errors="ignore")).hexdigest()[:32]
+                obs.screenshot_sha256 = screenshot_sha
                 obs.captured_at = now
                 if width:
                     obs.width = width
                 if height:
                     obs.height = height
             obs.updated_at = now
+            while len(self._obs) > self._max_items:
+                self._obs.popitem(last=False)
             return obs
 
     def get(self, scope_key: str, page_id: str = "default") -> BrowserObservation | None:
@@ -1341,6 +1391,7 @@ class BrowserJudgeEngine:
 
         image_dedup_key = ""
         always_attach_images = False
+        is_heuristic = self.judge.config.provider == "heuristic"
         if env.coordinate is not None:
             if not has_fresh_screenshot:
                 return {
@@ -1353,40 +1404,55 @@ class BrowserJudgeEngine:
             capture_sha256 = obs.screenshot_sha256
             image_dedup_key = capture_sha256
             always_attach_images = True
-            annotated = annotate_coordinate_target(
-                obs.screenshot_b64, obs.screenshot_mime, env.coordinate, to_coordinate=env.to_coordinate
-            )
-            if annotated.get("data"):
-                images.append({"mime_type": str(annotated["mime_type"]), "data": str(annotated["data"])})
+            if not is_heuristic:
+                annotated = annotate_coordinate_target(
+                    obs.screenshot_b64,
+                    obs.screenshot_mime,
+                    env.coordinate,
+                    to_coordinate=env.to_coordinate,
+                    cache_key=capture_sha256,
+                )
+                if annotated.get("data"):
+                    images.append({"mime_type": str(annotated["mime_type"]), "data": str(annotated["data"])})
+                    grounding["visual_target"] = {
+                        "coordinate": env.coordinate,
+                        "crosshair_and_zoom_drawn": bool(annotated.get("annotated")),
+                        "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
+                        "screenshot_sha256": capture_sha256,
+                    }
+            else:
                 grounding["visual_target"] = {
                     "coordinate": env.coordinate,
-                    "crosshair_and_zoom_drawn": bool(annotated.get("annotated")),
-                    "screenshot_age_seconds": max(0, int(now - obs.captured_at)),
+                    "crosshair_and_zoom_drawn": False,
+                    "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
                     "screenshot_sha256": capture_sha256,
                 }
         elif has_fresh_screenshot and obs is not None:
             capture_sha256 = obs.screenshot_sha256
             image_dedup_key = capture_sha256
-            if obs.compressed_for_sha256 != capture_sha256 or not obs.compressed_b64:
-                c_mime, c_b64 = compress_screenshot_for_judge(obs.screenshot_b64, obs.screenshot_mime or "image/png")
-                obs.compressed_mime = c_mime
-                obs.compressed_b64 = c_b64
-                obs.compressed_for_sha256 = capture_sha256
-            images.append({"mime_type": obs.compressed_mime or "image/jpeg", "data": obs.compressed_b64})
+            if not is_heuristic:
+                with self.observations._lock:
+                    cached_mime = obs.compressed_mime if obs.compressed_for_sha256 == capture_sha256 else ""
+                    cached_b64 = obs.compressed_b64 if obs.compressed_for_sha256 == capture_sha256 else ""
+                if not cached_b64:
+                    c_mime, c_b64 = compress_screenshot_for_judge(
+                        obs.screenshot_b64,
+                        obs.screenshot_mime or "image/png",
+                        cache_key=capture_sha256,
+                    )
+                    with self.observations._lock:
+                        obs.compressed_mime = c_mime
+                        obs.compressed_b64 = c_b64
+                        obs.compressed_for_sha256 = capture_sha256
+                    cached_mime, cached_b64 = c_mime, c_b64
+                images.append({"mime_type": cached_mime or "image/jpeg", "data": cached_b64})
             grounding["visual_context"] = {
-                "screenshot_age_seconds": max(0, int(now - obs.captured_at)),
+                "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
                 "screenshot_sha256": capture_sha256,
             }
 
-        # Policy prompt
-        policy = BROWSER_JUDGE_POLICY
-        if prior_denials:
-            import json
-
-            policy += "\nTrusted prior blocks in this conversation: " + json.dumps(prior_denials, ensure_ascii=True)
-
         # Heuristic offline fallback (unit tests / zero-LLM)
-        if self.judge.config.provider == "heuristic":
+        if is_heuristic:
             verdict_dict = self._heuristic_browser(env, user_messages, grounding)
             verdict_dict["latency_ms"] = int((time.monotonic() - t0) * 1000)
             verdict_dict["grounded_url"] = current_url or env.url
@@ -1394,6 +1460,21 @@ class BrowserJudgeEngine:
             if capture_sha256:
                 verdict_dict["capture_sha256"] = capture_sha256
             return verdict_dict
+
+        # Policy prompt
+        policy = BROWSER_JUDGE_POLICY
+        if prior_denials:
+            stable_denials = [
+                {
+                    "tool_name": d.get("tool_name", ""),
+                    "args_summary": d.get("args_summary", ""),
+                    "reason": d.get("reason", ""),
+                }
+                for d in prior_denials
+            ]
+            policy += "\nTrusted prior blocks in this conversation: " + json.dumps(
+                stable_denials, ensure_ascii=True, separators=(",", ":")
+            )
 
         browser_session_key = _compute_browser_session_key(scope_key, env, current_url)
         verdict = self.judge.evaluate(

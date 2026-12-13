@@ -656,8 +656,9 @@ async function api(path, opts = {}) {
   return res.json();
 }
 
+const _ESC_MAP = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};
 function escHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  return String(s).replace(/[&<>"']/g, c => _ESC_MAP[c]);
 }
 
 function onProviderChange() {
@@ -875,9 +876,11 @@ function closeGrantEditor() {
   renderAgents();
 }
 
+let _grantFilterTimer = null;
 function onGrantFilter(el) {
   grantFilterText = (el.value || '').trim().toLowerCase();
-  renderGrantEditorGrid();
+  if (_grantFilterTimer) clearTimeout(_grantFilterTimer);
+  _grantFilterTimer = setTimeout(() => { _grantFilterTimer = null; renderGrantEditorGrid(); }, 50);
 }
 
 function onGrantToggle(cb) {
@@ -1400,7 +1403,7 @@ async function refreshAll() {
 
     const obsList = browserObs.observations || [];
     document.getElementById('browser-status').textContent = `${obsList.length} cached session(s)`;
-    const obsDigest = JSON.stringify(obsList);
+    const obsDigest = JSON.stringify(obsList.map(o => [o.scope_key, o.page_id, o.url, o.element_count, o.has_screenshot, o.capture_sha256]));
     if (obsDigest !== lastObsDigest) {
       lastObsDigest = obsDigest;
       const bEl = document.getElementById('browser-obs-list');
@@ -1422,7 +1425,11 @@ async function refreshAll() {
     agentsCache = agents.agents || [];
     upstreamsCache = upstreams.upstreams || [];
     peersCache = peers.peers || [];
-    const peersDigest = JSON.stringify([peersCache, agentsCache.map(a => [a.id, a.active]), peerProbeMsg]);
+    const peersDigest = JSON.stringify([
+      peersCache.map(p => [p.id, p.name, p.status, p.online, p.enabled, p.callable, p.endpoint_url, p.traits, p.tools_count, p.allowed_agents]),
+      agentsCache.map(a => [a.id, a.active]),
+      peerProbeMsg,
+    ]);
     if (peersDigest !== lastPeersDigest) {
       lastPeersDigest = peersDigest;
       renderPeers();

@@ -11,45 +11,66 @@ import hmac
 import os
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 
 HEADER = "X-Signet-Host"
 MAX_SKEW = 60
 _PROOF = re.compile(r"v1:(\d{10}):([a-f0-9]{32}):([a-f0-9]{64})", re.ASCII)
+_TICKET = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_KEY_CACHE_LOCK = threading.Lock()
+_KEY_CACHE: tuple[str, int, int, bytes] | None = None
 
 
 def _mac(key: bytes, path: str, body: bytes, timestamp: int, nonce: str) -> str:
     prefix = f"signet-host-v1\nPOST\n{path}\n{timestamp}\n{nonce}\n".encode("ascii")
-    return hmac.new(key, prefix + body, hashlib.sha256).hexdigest()
+    mac = hmac.new(key, prefix, hashlib.sha256)
+    mac.update(body)
+    return mac.hexdigest()
 
 
 def execution_key(code: str, ticket: str) -> str:
     """Bind the host's fresh handoff to the exact snippet that the bridge executes."""
-    if not re.fullmatch("[0-9a-f]{64}", ticket):
+    if not _TICKET.fullmatch(ticket):
         raise ValueError("Invalid Signet execution ticket")
     return "call:" + hashlib.sha256(bytes.fromhex(ticket) + code.encode("utf-8")).hexdigest()
 
 
-def _load_host_key() -> bytes | None:
-    """Load the 32-byte host signing key from SIGNET_HOST_KEY_FILE or systemd CREDENTIALS_DIRECTORY."""
+def _resolve_host_key_path() -> Path | None:
     filename = (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
     if filename:
-        raw = Path(filename).expanduser().read_text("ascii").strip()
-    else:
-        cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
-        cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
-        if not cred_name or not cred_dir:
-            return None
-        if "/" in cred_name or "\\" in cred_name or ".." in cred_name:
-            raise ValueError("Invalid Signet host key credential name")
-        cred_path = Path(cred_dir) / cred_name
-        if not cred_path.is_file():
-            return None
-        raw = cred_path.read_text("ascii").strip()
+        return Path(filename).expanduser()
+    cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+    cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+    if not cred_name or not cred_dir:
+        return None
+    if "/" in cred_name or "\\" in cred_name or ".." in cred_name:
+        raise ValueError("Invalid Signet host key credential name")
+    cred_path = Path(cred_dir) / cred_name
+    if not cred_path.is_file():
+        return None
+    return cred_path
+
+
+def _load_host_key() -> bytes | None:
+    """Load the 32-byte host signing key from SIGNET_HOST_KEY_FILE or systemd CREDENTIALS_DIRECTORY (mtime-cached)."""
+    global _KEY_CACHE
+    path = _resolve_host_key_path()
+    if path is None:
+        return None
+    path_str = str(path)
+    st = path.stat()
+    with _KEY_CACHE_LOCK:
+        cached = _KEY_CACHE
+        if cached is not None and cached[0] == path_str and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return cached[3]
+    raw = path.read_text("ascii").strip()
     key = bytes.fromhex(raw)
     if len(key) != 32:
         raise ValueError("Invalid Signet host key")
+    with _KEY_CACHE_LOCK:
+        _KEY_CACHE = (path_str, st.st_mtime_ns, st.st_size, key)
     return key
 
 

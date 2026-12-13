@@ -156,10 +156,32 @@ def _maybe_expand_truncated_output(text: str) -> str:
     p = Path(m.group(1))
     try:
         if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
-            return p.read_text("utf-8", errors="replace")[:200000]
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                return fh.read(200000)
     except OSError:
         pass
     return text
+
+
+def _read_tail_lines(path: Path, max_lines: int = 40, tail_bytes: int = 512 * 1024) -> list[str]:
+    """Read only the tail of a potentially multi-MB JSONL transcript by seeking from EOF."""
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return []
+        if size <= tail_bytes:
+            return path.read_text("utf-8", errors="replace").splitlines()[-max_lines:]
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - tail_bytes))
+            chunk = fh.read()
+        # Drop the partial first line after seeking into the middle of the file
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            chunk = chunk[nl + 1 :]
+        lines = chunk.decode("utf-8", errors="replace").splitlines()
+        return lines[-max_lines:]
+    except OSError:
+        return []
 
 
 def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
@@ -172,13 +194,10 @@ def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
             path = sibling
     if not path.is_file():
         return ""
-    try:
-        lines = path.read_text("utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
+    lines = _read_tail_lines(path, max_lines=40)
 
     # Scan backwards for the tool execution step matching step_idx (or latest completed tool output)
-    for line in reversed(lines[-40:]):
+    for line in reversed(lines):
         line = line.strip()
         if not line:
             continue

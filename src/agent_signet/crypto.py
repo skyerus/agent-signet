@@ -88,11 +88,11 @@ class SecretBox:
             return "gcm1:" + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
 
         nonce = secrets.token_bytes(16)
-        enc_key = hmac.new(self._master_key, b"enc:" + nonce, hashlib.sha256).digest()
-        mac_key = hmac.new(self._master_key, b"mac:" + nonce, hashlib.sha256).digest()
+        enc_key = hmac.digest(self._master_key, b"enc:" + nonce, "sha256")
+        mac_key = hmac.digest(self._master_key, b"mac:" + nonce, "sha256")
         keystream = self._sha256_keystream(enc_key, nonce, len(plaintext))
-        ct = bytes(a ^ b for a, b in zip(plaintext, keystream))
-        tag = hmac.new(mac_key, b"etm1:" + nonce + ct, hashlib.sha256).digest()
+        ct = self._xor_bytes(plaintext, keystream)
+        tag = hmac.digest(mac_key, b"etm1:" + nonce + ct, "sha256")
         return "etm1:" + base64.urlsafe_b64encode(nonce + tag + ct).decode("ascii")
 
     def decrypt_json(self, token: str) -> dict[str, Any]:
@@ -109,23 +109,29 @@ class SecretBox:
             if len(blob) < 48:
                 raise ValueError("Corrupted ciphertext")
             nonce, tag, ct = blob[:16], blob[16:48], blob[48:]
-            enc_key = hmac.new(self._master_key, b"enc:" + nonce, hashlib.sha256).digest()
-            mac_key = hmac.new(self._master_key, b"mac:" + nonce, hashlib.sha256).digest()
-            expected = hmac.new(mac_key, b"etm1:" + nonce + ct, hashlib.sha256).digest()
+            enc_key = hmac.digest(self._master_key, b"enc:" + nonce, "sha256")
+            mac_key = hmac.digest(self._master_key, b"mac:" + nonce, "sha256")
+            expected = hmac.digest(mac_key, b"etm1:" + nonce + ct, "sha256")
             if not hmac.compare_digest(tag, expected):
                 raise ValueError("MAC verification failed — wrong master key or tampered data")
             keystream = self._sha256_keystream(enc_key, nonce, len(ct))
-            pt = bytes(a ^ b for a, b in zip(ct, keystream))
+            pt = self._xor_bytes(ct, keystream)
             return json.loads(pt.decode("utf-8"))
 
         raise ValueError("Unknown ciphertext envelope format")
 
     @staticmethod
+    def _xor_bytes(a: bytes, b: bytes) -> bytes:
+        n = len(a)
+        if n == 0:
+            return b""
+        return (int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).to_bytes(n, "big")
+
+    @staticmethod
     def _sha256_keystream(key: bytes, nonce: bytes, length: int) -> bytes:
-        out = bytearray()
-        counter = 0
-        while len(out) < length:
-            block = hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest()
-            out.extend(block)
-            counter += 1
-        return bytes(out[:length])
+        if length <= 0:
+            return b""
+        blocks = (length + 31) // 32
+        digest = hmac.digest
+        out = b"".join(digest(key, nonce + counter.to_bytes(8, "big"), "sha256") for counter in range(blocks))
+        return out[:length]

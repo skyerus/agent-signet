@@ -37,43 +37,50 @@ def main() -> int:
         print("SIGNET_TOKEN, SIGNET_TOKEN_KEYCHAIN, or SIGNET_TOKEN_FILE is required", file=sys.stderr)
         return 1
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            parsed = json.loads(line)
-            if isinstance(parsed, dict) and ("id" not in parsed or parsed.get("id") is None or str(parsed.get("method") or "").startswith("notifications/")):
+    from agent_signet.http_pool import HTTPConnectionPool
+
+    pool = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
+    endpoint = f"{hub_url}/mcp"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
                 continue
-        except Exception:
-            pass
-        req = urllib.request.Request(
-            f"{hub_url}/mcp",
-            data=line.encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json", "Authorization": f"Bearer {token}"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=200) as resp:
-                body = resp.read().decode("utf-8").strip()
+            rpc_id = None
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    rpc_id = parsed.get("id")
+                    if "id" not in parsed or rpc_id is None or str(parsed.get("method") or "").startswith("notifications/"):
+                        continue
+            except Exception:
+                pass
+            try:
+                resp = pool.request(
+                    endpoint,
+                    method="POST",
+                    headers=headers,
+                    body=line.encode("utf-8"),
+                    timeout=200,
+                )
+                body = resp.body.decode("utf-8").strip()
                 if body:
                     sys.stdout.write(body + "\n")
                     sys.stdout.flush()
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            try:
-                rpc_id = json.loads(line).get("id")
-            except Exception:
-                rpc_id = None
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": f"HTTP {exc.code}: {err_body}"}}) + "\n")
-            sys.stdout.flush()
-        except Exception as exc:
-            try:
-                rpc_id = json.loads(line).get("id")
-            except Exception:
-                rpc_id = None
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": str(exc)}}) + "\n")
-            sys.stdout.flush()
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": f"HTTP {exc.code}: {err_body}"}}) + "\n")
+                sys.stdout.flush()
+            except Exception as exc:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": str(exc)}}) + "\n")
+                sys.stdout.flush()
+    finally:
+        pool.close_all()
     return 0
 
 

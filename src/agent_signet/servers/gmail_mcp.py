@@ -19,6 +19,13 @@ import urllib.request
 from email.message import EmailMessage
 from typing import Any
 
+from concurrent.futures import ThreadPoolExecutor
+
+from agent_signet.http_pool import HTTPConnectionPool
+
+_HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
+_FETCH_POOL = ThreadPoolExecutor(max_workers=8)
+
 BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 TOOLS: list[dict[str, Any]] = [
@@ -50,10 +57,9 @@ def _gm_request(method: str, path: str, query: dict[str, Any] | None = None, bod
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw.strip() else {"status": resp.status}
+    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=25)
+    raw = resp.body.decode("utf-8")
+    return json.loads(raw) if raw.strip() else {"status": resp.status}
 
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -186,12 +192,13 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         elif name == "list_messages":
             max_r = max(1, min(int(args.get("max_results") or 20), 50))
             listing = _gm_request("GET", "/messages", {"q": args.get("query") or "", "maxResults": max_r})
-            items = []
-            for m in (listing.get("messages") or [])[:max_r]:
-                full = _gm_request("GET", f"/messages/{m['id']}", {"format": "full"})
+            msg_stubs = (listing.get("messages") or [])[:max_r]
+
+            def _fetch_msg(stub: dict[str, Any]) -> dict[str, Any]:
+                full = _gm_request("GET", f"/messages/{stub['id']}", {"format": "full"})
                 payload = full.get("payload") or {}
                 hdrs = {h["name"].lower(): h["value"] for h in (payload.get("headers") or [])}
-                items.append({
+                return {
                     "id": full.get("id"),
                     "thread_id": full.get("threadId"),
                     "date": hdrs.get("date"),
@@ -200,7 +207,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     "snippet": full.get("snippet"),
                     "labels": full.get("labelIds") or [],
                     "attachments": _attachment_names(payload),
-                })
+                }
+
+            if len(msg_stubs) <= 1:
+                items = [_fetch_msg(m) for m in msg_stubs]
+            else:
+                items = list(_FETCH_POOL.map(_fetch_msg, msg_stubs))
             data = {"count": len(items), "messages": items}
         elif name == "read_message":
             msg_id = urllib.parse.quote(str(args["id"]), safe="")

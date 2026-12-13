@@ -7,11 +7,11 @@ import hashlib
 import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
 
-from .crypto import compute_call_fingerprint
+from .crypto import canonical_json, compute_call_fingerprint
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,8 @@ class LeaseStore:
     def __init__(self, default_ttl_seconds: float = 30.0) -> None:
         self._ttl = default_ttl_seconds
         self._lock = threading.Lock()
-        self._leases: dict[str, list[Lease]] = {}
+        self._leases: dict[str, deque[Lease]] = {}
+        self._last_prune: float = 0.0
 
     def mint(
         self,
@@ -52,30 +53,66 @@ class LeaseStore:
             reason=reason,
         )
         with self._lock:
-            self._prune_locked(now)
-            self._leases.setdefault(fp, []).append(lease)
+            self._maybe_prune_locked(now)
+            bucket = self._leases.get(fp)
+            if bucket is None:
+                bucket = deque()
+                self._leases[fp] = bucket
+            bucket.append(lease)
         return lease
+
+    def _consume_fp_locked(self, fp: str, now: float) -> Lease | None:
+        bucket = self._leases.get(fp)
+        if not bucket:
+            return None
+        while bucket:
+            lease = bucket.popleft()
+            if lease.expires_at > now:
+                if not bucket:
+                    self._leases.pop(fp, None)
+                return lease
+        self._leases.pop(fp, None)
+        return None
 
     def consume(self, agent_id: str, tool_uri: str, tool_args: dict[str, Any]) -> Lease | None:
         now = time.monotonic()
         fp = compute_call_fingerprint(agent_id, tool_uri, tool_args)
         with self._lock:
+            self._maybe_prune_locked(now)
+            return self._consume_fp_locked(fp, now)
+
+    def consume_any(self, agent_id: str, tool_uris: list[str] | tuple[str, ...], tool_args: dict[str, Any]) -> Lease | None:
+        """Try consuming a lease for the first matching tool_uri, serializing tool_args only once."""
+        if not tool_uris:
+            return None
+        now = time.monotonic()
+        args_json = canonical_json(tool_args)
+        aid_json = canonical_json(agent_id)
+        fps = [
+            hashlib.sha256(
+                f'{{"agent_id":{aid_json},"tool_args":{args_json},"tool_uri":{canonical_json(uri)}}}'.encode("utf-8")
+            ).hexdigest()
+            for uri in tool_uris
+        ]
+        with self._lock:
+            self._maybe_prune_locked(now)
+            for fp in fps:
+                lease = self._consume_fp_locked(fp, now)
+                if lease is not None:
+                    return lease
+        return None
+
+    def _maybe_prune_locked(self, now: float) -> None:
+        if len(self._leases) > 512 or (now - self._last_prune) >= 5.0:
             self._prune_locked(now)
-            bucket = self._leases.get(fp)
-            if not bucket:
-                return None
-            lease = bucket.pop(0)
-            if not bucket:
-                self._leases.pop(fp, None)
-            return lease
+            self._last_prune = now
 
     def _prune_locked(self, now: float) -> None:
         expired_keys = []
         for fp, bucket in self._leases.items():
-            alive = [l for l in bucket if l.expires_at > now]
-            if alive:
-                self._leases[fp] = alive
-            else:
+            while bucket and bucket[0].expires_at <= now:
+                bucket.popleft()
+            if not bucket:
                 expired_keys.append(fp)
         for fp in expired_keys:
             self._leases.pop(fp, None)
@@ -89,10 +126,12 @@ class ExecutionContextStore:
     retry memory without persisting chat transcripts to SQLite.
     """
 
-    def __init__(self, default_ttl_seconds: float = 90.0) -> None:
+    def __init__(self, default_ttl_seconds: float = 90.0, max_items: int = 512) -> None:
         self._ttl = default_ttl_seconds
+        self._max_items = max(16, int(max_items))
         self._lock = threading.Lock()
-        self._contexts: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._contexts: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._last_prune: float = 0.0
 
     @staticmethod
     def _key(agent_id: str, execution_id: str) -> tuple[str, str]:
@@ -120,11 +159,18 @@ class ExecutionContextStore:
             "trusted_user_rules": [str(r).strip() for r in (trusted_user_rules or []) if str(r).strip()],
         }
         with self._lock:
-            self._prune_locked(now)
+            self._maybe_prune_locked(now)
             key = self._key(agent_id, execution_id)
-            if execution_id.startswith("call:") and key in self._contexts:
+            existing = self._contexts.get(key)
+            if existing is not None and existing[0] <= now:
+                self._contexts.pop(key, None)
+                existing = None
+            if execution_id.startswith("call:") and existing is not None:
                 return False
             self._contexts[key] = (now + (ttl_seconds or self._ttl), payload)
+            self._contexts.move_to_end(key)
+            while len(self._contexts) > self._max_items:
+                self._contexts.popitem(last=False)
             return True
 
     def get_context(
@@ -134,8 +180,12 @@ class ExecutionContextStore:
 
         now = time.monotonic()
         with self._lock:
-            self._prune_locked(now)
-            entry = self._contexts.get(self._key(agent_id, execution_id))
+            self._maybe_prune_locked(now)
+            key = self._key(agent_id, execution_id)
+            entry = self._contexts.get(key)
+            if entry is not None and entry[0] <= now:
+                self._contexts.pop(key, None)
+                entry = None
             if entry and run_id:
                 saved = entry[1]
                 if conversation_id and saved["conversation_id"] and conversation_id != saved["conversation_id"]:
@@ -160,7 +210,17 @@ class ExecutionContextStore:
             }
 
     def get(self, agent_id: str, execution_id: str) -> list[str]:
-        return list(self.get_context(agent_id, execution_id)["user_messages"])
+        now = time.monotonic()
+        with self._lock:
+            entry = self._contexts.get(self._key(agent_id, execution_id))
+            if entry is None or entry[0] <= now:
+                return []
+            return list(entry[1].get("user_messages") or [])
+
+    def _maybe_prune_locked(self, now: float) -> None:
+        if len(self._contexts) > self._max_items or (now - self._last_prune) >= 5.0:
+            self._prune_locked(now)
+            self._last_prune = now
 
     def _prune_locked(self, now: float) -> None:
         dead = [k for k, (exp, _) in self._contexts.items() if exp <= now]
@@ -195,27 +255,42 @@ class ImageBlobCache:
         self.instance_id: str = secrets.token_hex(8)
 
     def _prune_locked(self, now: float) -> None:
-        dead = [h for h, (exp, _) in self._blobs.items() if exp <= now]
-        for h in dead:
-            self._blobs.pop(h, None)
+        # OrderedDict is kept in access/insertion order, so check head first
+        while self._blobs:
+            first_key, (exp, _) = next(iter(self._blobs.items()))
+            if exp <= now:
+                self._blobs.pop(first_key, None)
+            else:
+                break
+
+    @staticmethod
+    def _prepare_inline_images(images: list[dict[str, str]] | None) -> list[tuple[str, dict[str, str]]]:
+        """Decode and hash inline images outside the cache lock."""
+        if not images:
+            return []
+        prepared: list[tuple[str, dict[str, str]]] = []
+        for item in images:
+            if not isinstance(item, dict):
+                continue
+            mime = str(item.get("mime_type") or "").strip().lower()
+            data = str(item.get("data") or "").strip()
+            if not mime.startswith("image/") or not data:
+                continue
+            digest = compute_image_sha256(data)
+            prepared.append((digest, {"mime_type": mime, "data": data}))
+        return prepared
 
     def put_images(self, images: list[dict[str, str]] | None) -> list[str]:
         """Store images by SHA-256 and return their digests."""
-        if not images:
+        prepared = self._prepare_inline_images(images)
+        if not prepared:
             return []
         now = time.monotonic()
         hashes: list[str] = []
         with self._lock:
             self._prune_locked(now)
-            for item in images:
-                if not isinstance(item, dict):
-                    continue
-                mime = str(item.get("mime_type") or "").strip().lower()
-                data = str(item.get("data") or "").strip()
-                if not mime.startswith("image/") or not data:
-                    continue
-                digest = compute_image_sha256(data)
-                self._blobs[digest] = (now + self._ttl, {"mime_type": mime, "data": data})
+            for digest, blob in prepared:
+                self._blobs[digest] = (now + self._ttl, blob)
                 self._blobs.move_to_end(digest)
                 hashes.append(digest)
             while len(self._blobs) > self._max_items:
@@ -228,18 +303,26 @@ class ImageBlobCache:
         image_refs: list[str] | None,
     ) -> tuple[list[dict[str, str]], list[str], list[str]]:
         """
-        Ingest any inline images and resolve any SHA-256 refs.
+        Ingest any inline images and resolve any SHA-256 refs in a single lock acquisition.
 
         Returns `(combined_images, cached_hashes, missing_refs)` preserving ref order.
         """
-        uploaded_hashes = self.put_images(inline_images)
+        prepared = self._prepare_inline_images(inline_images)
         now = time.monotonic()
+        uploaded_hashes: list[str] = []
         resolved: list[dict[str, str]] = []
         seen: set[str] = set()
         missing: list[str] = []
 
         with self._lock:
             self._prune_locked(now)
+            for digest, blob in prepared:
+                self._blobs[digest] = (now + self._ttl, blob)
+                self._blobs.move_to_end(digest)
+                uploaded_hashes.append(digest)
+            while len(self._blobs) > self._max_items:
+                self._blobs.popitem(last=False)
+
             for ref in image_refs or []:
                 h = str(ref or "").strip().lower()
                 if not h or h in seen:

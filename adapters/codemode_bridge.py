@@ -23,18 +23,21 @@ Env:
 from __future__ import annotations
 
 import ast
+import atexit
 from collections import deque
 import hashlib
 import http.client
 import json
 import os
 import secrets
+import select
+import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -204,6 +207,7 @@ class _KeepAliveClient:
             if self._conn.sock is not None:
                 try:
                     self._conn.sock.settimeout(timeout)
+                    self._conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
                     pass
             return self._conn
@@ -242,6 +246,12 @@ class _KeepAliveClient:
         for attempt in range(2):
             conn = self._connect(timeout)
             try:
+                if conn.sock is None:
+                    conn.connect()
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
                 conn.request(method, full_path, body=body, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read()
@@ -272,21 +282,119 @@ class CodeModeBridge:
         self._wire_index: dict[str, tuple[float, dict[str, Any]]] = {}
         self._toc_cache: tuple[float, list[str], list[str]] | None = None
         self._peers_cache: tuple[float, list[dict[str, Any]]] | None = None
+        # Pre-warmed single-use secretless child process to eliminate ~45ms Python startup per signet_execute
+        self._warm_lock = threading.Lock()
+        self._warm_proc: subprocess.Popen[str] | None = None
+        self._warm_closed = False
+        atexit.register(self._cleanup_warm_child)
+
+    def _spawn_sandbox_child(self) -> subprocess.Popen[str]:
+        child_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        popen_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"):
+                if os.environ.get(k):
+                    child_env[k] = os.environ[k]
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return subprocess.Popen(
+            [sys.executable, "-I", "-c", CHILD_RUNNER_CODE],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=child_env,
+            bufsize=1,
+            **popen_kwargs,
+        )
+
+    def _acquire_sandbox_child(self) -> subprocess.Popen[str]:
+        proc: subprocess.Popen[str] | None = None
+        with self._warm_lock:
+            if self._warm_proc is not None:
+                cand = self._warm_proc
+                self._warm_proc = None
+                if cand.poll() is None:
+                    proc = cand
+                else:
+                    self._close_proc(cand)
+        if proc is None:
+            proc = self._spawn_sandbox_child()
+        self._schedule_prewarm()
+        return proc
+
+    def _schedule_prewarm(self) -> None:
+        if os.environ.get("SIGNET_DISABLE_WARM_CHILD") == "1":
+            return
+
+        def _prewarm() -> None:
+            with self._warm_lock:
+                if self._warm_closed or (self._warm_proc is not None and self._warm_proc.poll() is None):
+                    return
+            try:
+                fresh = self._spawn_sandbox_child()
+            except Exception:
+                return
+            with self._warm_lock:
+                if self._warm_closed or (self._warm_proc is not None and self._warm_proc.poll() is None):
+                    self._close_proc(fresh)
+                else:
+                    self._warm_proc = fresh
+
+        threading.Thread(target=_prewarm, name="signet-prewarm-child", daemon=True).start()
+
+    @staticmethod
+    def _close_proc(proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        for s in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if s is not None:
+                    s.close()
+            except Exception:
+                pass
+
+    def _cleanup_warm_child(self) -> None:
+        with self._warm_lock:
+            self._warm_closed = True
+            proc = self._warm_proc
+            self._warm_proc = None
+        if proc is not None:
+            self._close_proc(proc)
+
+    def close(self) -> None:
+        self._cleanup_warm_child()
+        self._http.close()
 
     def _post(self, path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
         eff_timeout = DEFAULT_UPSTREAM_TIMEOUT if timeout is None else timeout
         return self._http.request_json("POST", path, payload=payload, timeout=eff_timeout)
 
     def _invalidate_cache(self, upstream_scope: str = "") -> None:
-        self._cached_tools = []
-        self._cache_expires = 0.0
         key = upstream_scope.strip().lower()
         if key:
             self._upstream_cache.pop(key, None)
             prefix = key.replace("/", "__") + "__"
+            if self._cached_tools:
+                self._cached_tools = [t for t in self._cached_tools if not str(t.get("name") or "").lower().startswith(prefix)]
             for wire in [w for w in self._wire_index if w.lower().startswith(prefix)]:
                 self._wire_index.pop(wire, None)
         else:
+            self._cached_tools = []
+            self._cache_expires = 0.0
             self._upstream_cache.clear()
             self._wire_index.clear()
 
@@ -697,31 +805,8 @@ class CodeModeBridge:
                     raise ValueError(verdict.get("reason") or "Codex intent registration failed")
                 exec_id = registration["execution_id"]
             return exec_id
-        # Minimal secretless environment for the child runner
-        child_env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "PYTHONNOUSERSITE": "1",
-            "PYTHONUTF8": "1",
-            "PYTHONIOENCODING": "utf-8",
-        }
-        popen_kwargs: dict[str, Any] = {}
-        if sys.platform == "win32":
-            for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"):
-                if os.environ.get(k):
-                    child_env[k] = os.environ[k]
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", CHILD_RUNNER_CODE],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=child_env,
-            bufsize=1,
-            **popen_kwargs,
-        )
+        # Acquire a fresh single-use secretless child runner (pre-warmed in background for ~0ms cold start)
+        proc = self._acquire_sandbox_child()
         assert proc.stdin is not None and proc.stdout is not None
         deadline = time.monotonic() + DEFAULT_EXEC_TIMEOUT
 
@@ -730,9 +815,15 @@ class CodeModeBridge:
             proc.stdin.flush()
 
             while True:
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     proc.kill()
                     return {"isError": True, "content": [{"type": "text", "text": "Code Mode execution timed out."}]}
+                if os.name == "posix":
+                    ready, _, _ = select.select([proc.stdout], [], [], remaining)
+                    if not ready:
+                        proc.kill()
+                        return {"isError": True, "content": [{"type": "text", "text": "Code Mode execution timed out."}]}
                 line = proc.stdout.readline()
                 if not line:
                     err = proc.stderr.read() if proc.stderr else ""
@@ -771,21 +862,7 @@ class CodeModeBridge:
                     combined = f"{stdout}\nError: {err_text}".strip() if stdout else err_text
                     return {"isError": True, "content": [{"type": "text", "text": combined}]}
         finally:
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            for s in (proc.stdin, proc.stdout, proc.stderr):
-                try:
-                    if s is not None:
-                        s.close()
-                except Exception:
-                    pass
+            self._close_proc(proc)
 
     def _execute_nested_call(
         self, tool_ref: str, call_args: dict[str, Any], context_for_write: Callable[[], str] | str, *, run_id: str = ""
@@ -884,56 +961,60 @@ class CodeModeBridge:
         return {"ok": True, "data": result}
 
     def serve_stdio(self) -> int:
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-            except Exception:
-                continue
-            rpc_id = req.get("id")
-            method = str(req.get("method") or "")
-            params = req.get("params") if isinstance(req.get("params"), dict) else {}
-
-            if "id" not in req or rpc_id is None or method.startswith("notifications/"):
-                continue
-            if method == "initialize":
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "result": {
-                        "protocolVersion": str(params.get("protocolVersion") or "2025-06-18"),
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "agent-signet-codemode", "version": "0.1.0"},
-                    },
-                }
-            elif method == "ping":
-                resp = {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
-            elif method == "tools/list":
-                resp = {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": self.build_meta_tools()}}
-            elif method == "tools/call":
-                name = str(params.get("name") or "")
-                cargs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        self._schedule_prewarm()
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
                 try:
-                    if name == "signet_search":
-                        result = self.handle_search(cargs)
-                    elif name == "signet_execute":
-                        result = self.handle_execute(cargs, meta=params.get("_meta"))
-                    else:
-                        result = {"isError": True, "content": [{"type": "text", "text": f"Unknown Code Mode tool: {name}"}]}
-                except Exception as exc:
-                    # A failed Hub lookup must not tear down the stdio session.
-                    # Never echo upstream data or replay a possibly submitted write.
-                    self._http.close()
-                    message = f"Agent Signet request failed ({type(exc).__name__})."
-                    result = {"isError": True, "content": [{"type": "text", "text": message}]}
-                resp = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
-            else:
-                resp = {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+                    req = json.loads(line)
+                except Exception:
+                    continue
+                rpc_id = req.get("id")
+                method = str(req.get("method") or "")
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
-            sys.stdout.write(json.dumps(resp, ensure_ascii=True) + "\n")
-            sys.stdout.flush()
+                if "id" not in req or rpc_id is None or method.startswith("notifications/"):
+                    continue
+                if method == "initialize":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "protocolVersion": str(params.get("protocolVersion") or "2025-06-18"),
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "agent-signet-codemode", "version": "0.1.0"},
+                        },
+                    }
+                elif method == "ping":
+                    resp = {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
+                elif method == "tools/list":
+                    resp = {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": self.build_meta_tools()}}
+                elif method == "tools/call":
+                    name = str(params.get("name") or "")
+                    cargs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                    try:
+                        if name == "signet_search":
+                            result = self.handle_search(cargs)
+                        elif name == "signet_execute":
+                            result = self.handle_execute(cargs, meta=params.get("_meta"))
+                        else:
+                            result = {"isError": True, "content": [{"type": "text", "text": f"Unknown Code Mode tool: {name}"}]}
+                    except Exception as exc:
+                        # A failed Hub lookup must not tear down the stdio session.
+                        # Never echo upstream data or replay a possibly submitted write.
+                        self._http.close()
+                        message = f"Agent Signet request failed ({type(exc).__name__})."
+                        result = {"isError": True, "content": [{"type": "text", "text": message}]}
+                    resp = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+                else:
+                    resp = {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+                sys.stdout.write(json.dumps(resp, ensure_ascii=True) + "\n")
+                sys.stdout.flush()
+        finally:
+            self.close()
         return 0
 
 
