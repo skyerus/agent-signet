@@ -52,6 +52,12 @@ from .oauth_onboarding import (
 from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
+from .ssh_cert import (
+    SSHCertManager,
+    SSHRootCA,
+    render_ssh_approve_page,
+    render_ssh_enroll_page,
+)
 from .storage import SignetStore
 from .touchid import (
     OwnerPolicyChallengeManager,
@@ -188,6 +194,8 @@ class SignetContext:
         self.ledger = ConversationLedger()
         self.touchid = TouchIdChallengeManager()
         self.owner_challenges = OwnerPolicyChallengeManager()
+        self.ssh_ca = SSHRootCA(data_dir)
+        self.ssh_certs = SSHCertManager(self.ssh_ca)
         self._policy_sig_cache: dict[tuple[Any, ...], bool] = {}
         self.oauth_flows = OAuthFlowStore()
         self.escalation_timeout = escalation_timeout_seconds
@@ -297,12 +305,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        def _send_html(self, status: int, html: str) -> None:
+        def _send_html(self, status: int, html: str, *, no_store: bool = False) -> None:
             body = html.encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                if no_store:
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Frame-Options", "DENY")
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
@@ -426,6 +439,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return None
             return agent
 
+        def _require_ssh_requester(self) -> str | None:
+            """Allow either Hub admin token or an active agent explicitly granted `ssh_ca`."""
+            tok = self._bearer_token()
+            if tok and hmac.compare_digest(tok, ctx.admin_token):
+                return "admin"
+            agent = ctx.store.authenticate_agent(tok) if tok else None
+            if not agent:
+                self._send_json(401, {"error": "Invalid or missing bearer token"})
+                return None
+            for g in agent.get("grants") or []:
+                integ = str(g.get("integration") or "").strip()
+                up = str(g.get("upstream") or "").strip()
+                if integ in ("*", "ssh_ca") or up in ("*", "ssh_ca/*"):
+                    return str(agent["id"])
+            self._send_json(403, {"error": "Agent is not granted ssh_ca request access"})
+            return None
+
         def _agent_has_peer_grant(self, agent: dict[str, Any], peer_id: str) -> bool:
             for g in agent.get("grants") or []:
                 integ = str(g.get("integration") or "").strip()
@@ -532,6 +562,63 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if path.startswith(DRIVE_DOWNLOAD_PATH_PREFIX):
                 raw_token = path[len(DRIVE_DOWNLOAD_PATH_PREFIX):]
                 self._handle_drive_download(raw_token)
+                return
+
+            if path.startswith("/ssh-approve/"):
+                req_id = urllib.parse.unquote(path[len("/ssh-approve/") :]).strip("/")
+                view_tok = (qs.get("t") or [""])[0].strip()
+                if not req_id or not view_tok or ctx.ssh_certs.get_for_approval(req_id, view_tok) is None:
+                    self._send_html(404, "<!doctype html><meta charset=utf-8><title>Not found</title><p>Invalid or expired SSH approval link.</p>", no_store=True)
+                    return
+                self._send_html(200, render_ssh_approve_page(req_id, view_tok), no_store=True)
+                return
+
+            if path.startswith("/ssh-enroll/"):
+                enroll_tok = urllib.parse.unquote(path[len("/ssh-enroll/") :]).strip("/")
+                rec = ctx.ssh_certs.peek_enroll_token(enroll_tok) if enroll_tok else None
+                if rec is None:
+                    self._send_html(404, "<!doctype html><meta charset=utf-8><title>Expired</title><p>Invalid or expired Passkey enrollment link.</p>", no_store=True)
+                    return
+                self._send_html(200, render_ssh_enroll_page(enroll_tok, rec.label), no_store=True)
+                return
+
+            if path.startswith("/api/ssh-cert/"):
+                req_id = urllib.parse.unquote(path[len("/api/ssh-cert/") :]).strip("/")
+                view_tok = (qs.get("t") or [""])[0].strip()
+                req = ctx.ssh_certs.get_for_approval(req_id, view_tok) if req_id and view_tok else None
+                if req is None:
+                    self._send_json(404, {"ok": False, "error": "Invalid or expired SSH approval request."})
+                    return
+                owner_keys = ctx.store.list_owner_touchid_keys(active_only=True)
+                payload = req.to_approval_dict()
+                payload["passkey_credential_ids"] = [k["credential_id"] for k in owner_keys if k.get("credential_id")]
+                self._send_json(200, payload)
+                return
+
+            if path.startswith("/v1/ssh-cert/") and path.endswith("/wait"):
+                requester_id = self._require_ssh_requester()
+                if not requester_id:
+                    return
+                req_id = urllib.parse.unquote(path[len("/v1/ssh-cert/") : -len("/wait")]).strip("/")
+                try:
+                    timeout_s = max(1.0, min(180.0, float((qs.get("timeout") or ["180"])[0])))
+                except ValueError:
+                    timeout_s = 180.0
+                result = ctx.ssh_certs.wait_for_result(req_id, agent_id=requester_id, timeout_seconds=timeout_s)
+                if result is None:
+                    self._send_json(404, {"ok": False, "error": "SSH certificate request not found."})
+                    return
+                if result.get("status") == "approved" and result.get("certificate"):
+                    ctx.store.record_audit(
+                        requester_id,
+                        "ssh_cert_issued",
+                        f"ssh:{result['principal']}:{req_id}",
+                        "allow",
+                        f"Delivered single-use {result['ttl_seconds']}s SSH cert (approved by {result.get('approved_by_key_id') or 'owner'})",
+                        "owner_passkey",
+                        0,
+                    )
+                self._send_json(200, {"ok": result.get("status") == "approved", **result})
                 return
 
             if path == "/healthz":
@@ -713,6 +800,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         },
                     )
                     return
+                if path == "/admin/api/ssh-cert/ca":
+                    self._send_json(
+                        200,
+                        {
+                            "ca_public_key": ctx.ssh_ca.public_key(),
+                            "principals": list(ctx.ssh_certs.allowed_principals),
+                            "public_url": self._request_base_url(),
+                            "pending": ctx.ssh_certs.list_pending_summaries(),
+                        },
+                    )
+                    return
                 if path == "/admin/api/peers":
                     agents_list = ctx.store.list_agents()
                     peers_list = [self._format_peer_for_admin(p, agents_list) for p in ctx.store.list_peers()]
@@ -799,6 +897,114 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
             if path == "/v1/purchases/mandates":
                 self._handle_purchase_mandate_create()
+                return
+            if path == "/v1/ssh-cert/request":
+                requester_id = self._require_ssh_requester()
+                if not requester_id:
+                    return
+                try:
+                    body = self._read_json()
+                    created = ctx.ssh_certs.create_request(
+                        agent_id=requester_id,
+                        pubkey_line=str(body.get("pubkey") or ""),
+                        principal=str(body.get("principal") or "root"),
+                        command_summary=str(body.get("command") or ""),
+                        reason=str(body.get("reason") or ""),
+                        ttl_seconds=int(body.get("ttl_seconds") or 300),
+                        permit_pty=bool(body.get("permit_pty", False)),
+                        base_url=self._request_base_url(),
+                    )
+                except (ValueError, TypeError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                ctx.store.record_audit(
+                    requester_id,
+                    "ssh_cert_requested",
+                    f"ssh:{created['principal']}:{created['request_id']}",
+                    "escalate",
+                    f"Requested {created['ttl_seconds']}s SSH cert: {str(body.get('command') or body.get('reason') or '')[:160]}",
+                    "owner_passkey_required",
+                    0,
+                )
+                self._send_json(200, {"ok": True, **created})
+                return
+            if path.startswith("/api/ssh-cert/enroll/"):
+                enroll_tok = urllib.parse.unquote(path[len("/api/ssh-cert/enroll/") :]).strip("/")
+                try:
+                    body = self._read_json()
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                pubkey_hex = str(body.get("pubkey_hex") or "").strip().lower()
+                credential_id = str(body.get("credential_id") or "").strip()
+                if not pubkey_hex or not credential_id:
+                    self._send_json(400, {"ok": False, "error": "pubkey_hex and credential_id are required."})
+                    return
+                try:
+                    raw_pk = bytes.fromhex(pubkey_hex)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid P-256 public key hex."})
+                    return
+                if len(raw_pk) != 65 or raw_pk[0] != 0x04:
+                    self._send_json(400, {"ok": False, "error": "Expected 65-byte uncompressed P-256 public key (0x04 || X || Y)."})
+                    return
+                rec = ctx.ssh_certs.consume_enroll_token(enroll_tok) if enroll_tok else None
+                if rec is None:
+                    self._send_json(404, {"ok": False, "error": "Invalid or expired enrollment link."})
+                    return
+                try:
+                    key_rec = ctx.store.register_owner_touchid_key(
+                        pubkey_hex,
+                        label=rec.label,
+                        credential_id=credential_id,
+                        key_type="webauthn_passkey",
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                ctx.store.record_audit("admin", "owner_key_enrolled", key_rec["id"], "allow", f"Enrolled remote Face ID Passkey {key_rec['id']} ({rec.label})", "ssh_enroll_link", 0)
+                self._send_json(200, {"ok": True, "key": key_rec})
+                return
+            if path.startswith("/api/ssh-cert/") and path.endswith("/approve"):
+                req_id = urllib.parse.unquote(path[len("/api/ssh-cert/") : -len("/approve")]).strip("/")
+                try:
+                    body = self._read_json()
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                view_tok = str(body.get("view_token") or "").strip()
+                wa = body.get("owner_webauthn") if isinstance(body.get("owner_webauthn"), dict) else None
+                sig_hex = str(body.get("owner_signature_hex") or "").strip()
+                owner_keys = ctx.store.list_owner_touchid_keys(active_only=True)
+                ok, msg, detail = ctx.ssh_certs.approve(
+                    req_id,
+                    view_token=view_tok,
+                    owner_keys=owner_keys,
+                    webauthn=wa,
+                    signature_der_hex=sig_hex,
+                )
+                if not ok:
+                    ctx.store.record_audit("owner", "ssh_cert_approve_denied", f"ssh:{req_id}", "deny", msg, "owner_passkey_rejected", 0)
+                    self._send_json(403, {"ok": False, "error": msg})
+                    return
+                ctx.store.record_audit("owner", "ssh_cert_approved", f"ssh:{req_id}", "allow", msg, "owner_passkey", 0)
+                self._send_json(200, {"ok": True, "message": msg, "request": detail})
+                return
+            if path.startswith("/api/ssh-cert/") and path.endswith("/deny"):
+                req_id = urllib.parse.unquote(path[len("/api/ssh-cert/") : -len("/deny")]).strip("/")
+                try:
+                    body = self._read_json()
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                view_tok = str(body.get("view_token") or "").strip()
+                note = str(body.get("note") or "").strip()
+                ok, msg = ctx.ssh_certs.deny(req_id, view_token=view_tok, note=note)
+                if not ok:
+                    self._send_json(404, {"ok": False, "error": msg})
+                    return
+                ctx.store.record_audit("owner", "ssh_cert_denied", f"ssh:{req_id}", "deny", note or "Denied by owner", "owner_passkey", 0)
+                self._send_json(200, {"ok": True, "message": msg})
                 return
             if path.startswith("/v1/purchases/mandates/") and path.endswith("/consume"):
                 mandate_id = urllib.parse.unquote(path[len("/v1/purchases/mandates/") : -len("/consume")]).strip("/")
@@ -2372,6 +2578,25 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 revoked = ctx.store.revoke_owner_touchid_key(key_id)
                 ctx._policy_sig_cache.clear()
                 self._send_json(200 if revoked else 404, {"revoked": revoked})
+                return
+
+            if path == "/admin/api/ssh-cert/enroll-link":
+                label = str(body.get("label") or "iPhone Face ID Passkey").strip()[:80]
+                body_sha = hashlib.sha256(label.encode("utf-8")).hexdigest()
+                ok_auth, _, _, _ = _require_owner_auth(
+                    action="create_ssh_enroll_link",
+                    target_id="hub",
+                    payload_fn=lambda n: canonical_owner_admin_payload(action="create_ssh_enroll_link", target_id="hub", body_sha256=body_sha, nonce=n),
+                    reason=f"Signet Admin: mint one-time Passkey enrollment link ({label})",
+                )
+                if not ok_auth:
+                    return
+                issued = ctx.ssh_certs.create_enroll_token(label=label)
+                base = self._request_base_url()
+                if base and issued["enroll_path"].startswith("/"):
+                    issued["enroll_url"] = f"{base}{issued['enroll_path']}"
+                ctx.store.record_audit("admin", "ssh_enroll_link_created", "hub", "allow", f"Minted one-time Passkey enrollment link ({label})", "admin", 0)
+                self._send_json(200, {"ok": True, **issued})
                 return
 
             if path == "/admin/api/integrations":
