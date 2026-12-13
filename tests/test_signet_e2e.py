@@ -808,8 +808,11 @@ for line in sys.stdin:
         # 1. Dashboard HTML & enriched /healthz
         with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
             page = resp.read().decode("utf-8")
-            self.assertIn("Connect New Account to Encrypted Vault", page)
-            self.assertIn("Test Browser Judge", page)
+            self.assertIn("Add account", page)
+            self.assertIn("Test browser judge", page)
+            self.assertIn('onclick="resolveEsc(this, true)">Approve</button>', page)
+            self.assertIn('onclick="resolveEsc(this, false)">Deny</button>', page)
+            self.assertNotIn("Approve once", page)
 
         status, health = http_json(f"{self.base_url}/healthz")
         self.assertEqual(status, 200)

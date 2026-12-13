@@ -1,836 +1,154 @@
-"""Control Plane Web UI for Agent Signet: live Judge switcher, Browser Judge, 1-Click OAuth/Vault Wizard, Escalations, Agents, Audit."""
+"""Self-contained Agent Signet Hub pages."""
 
-DASHBOARD_HTML = """<!doctype html>
+import html
+
+from .brand import FAVICON, MARK, lockup
+from .web_style import CSS
+
+_HEAD = """<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Agent Signet — Control plane</title>
-<meta name="theme-color" content="#0b0e12" />
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0e12'/%3E%3Cg transform='translate(3.2 3.2) scale(0.9)'%3E%3Cpath d='M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5' fill='none' stroke='%23f0f0ee' stroke-width='7.4' stroke-linecap='butt' stroke-linejoin='round'/%3E%3Cpath d='M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5' fill='none' stroke='%23f0f0ee' stroke-width='7.4' stroke-linecap='butt' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='32' r='4.8' fill='%23e04832'/%3E%3C/g%3E%3C/svg%3E" />
-<style>
-  :root {
-    --paper: #0b0e12;
-    --surface: #11151b;
-    --raised: #161b23;
-    --ink: #f0f0ee;
-    --muted: #9ea5b0;
-    --subtle: #68707c;
-    --line: rgba(240, 240, 238, 0.12);
-    --line-soft: rgba(240, 240, 238, 0.06);
-    --line-strong: rgba(240, 240, 238, 0.24);
-    --seal: #e04832;
-    --seal-ink: #ee6a56;
-    --ok: #38b874;
-    --warn: #d99330;
-    --info: #8fa6d4;
-    --sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
-    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
-    --gutter: clamp(20px, 3vw, 48px);
-    --ease: cubic-bezier(0.22, 1, 0.36, 1);
-    /* aliases used by dynamic markup */
-    --bg: var(--paper);
-    --text: var(--ink);
-    --accent: var(--ink);
-    color-scheme: dark;
-  }
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Agent Signet</title>
+""" + FAVICON + "<style>" + CSS + "</style></head><body>"
 
-  * { box-sizing: border-box; }
-  html {
-    background: var(--paper);
-    scrollbar-gutter: stable;
-    scroll-behavior: smooth;
-    font-synthesis: none;
-    font-kerning: normal;
-  }
-  body {
-    margin: 0;
-    background: var(--paper);
-    color: var(--ink);
-    font: 400 14.5px/1.55 var(--sans);
-    -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
-  }
-  ::selection { background: var(--ink); color: var(--paper); }
-  code {
-    font-family: var(--mono);
-    font-size: 0.88em;
-    color: var(--ink);
-  }
-  button, input, textarea, select { font: inherit; }
-  :focus-visible { outline: 1.5px solid var(--ink); outline-offset: 3px; }
+_BRAND = '<div class="brand">' + lockup("currentColor") + '</div>'
 
-  /* Quiet low-chrome header */
-  header {
-    position: sticky;
-    top: 0;
-    z-index: 20;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-    padding: 16px var(--gutter);
-    background: rgba(11, 14, 18, 0.84);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    border-bottom: 1px solid var(--line);
-  }
-  .header-left, .header-right {
-    display: flex;
-    align-items: center;
-    gap: 18px;
-    flex-wrap: wrap;
-  }
-  .brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 11px;
-  }
-  .brand-mark { display: block; flex: none; }
-  header h1 {
-    margin: 0;
-    font-size: 16px;
-    font-weight: 500;
-    letter-spacing: -0.03em;
-    color: var(--ink);
-    white-space: nowrap;
-  }
 
-  /* Quiet status indicators — no loud pill clutter */
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--subtle);
-    white-space: nowrap;
-  }
-  .pill::before {
-    content: "";
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--subtle);
-  }
-  .pill.ok { color: var(--muted); }
-  .pill.ok::before { background: var(--ok); }
-  .pill.quiet { color: var(--subtle); }
-  .pill.quiet::before { display: none; }
+def oauth_result(title: str, detail: str, ok: bool) -> str:
+    """Return only the outcome to the originating tab. Keep provider text escaped."""
+    return (
+        _HEAD + '<div class="gate"><main class="entry result">' + _BRAND
+        + f"<h1>{html.escape(title)}</h1><p>{html.escape(detail)}</p>"
+        + '<a class="button primary" href="/">Return to Agent Signet</a></main></div>'
+        + "<script>if(window.opener)window.opener.postMessage({type:'signet-oauth-complete',ok:"
+        + ("true" if ok else "false") + "}, '*')</script></body></html>"
+    )
 
-  /* Layout shell */
-  main {
-    max-width: 1240px;
-    margin: 0 auto;
-    padding: 0 var(--gutter) 96px;
-  }
 
-  /* Editorial hairline summary ledger (replaces boxed KPI cards) */
-  .stats {
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    padding: clamp(24px, 3vw, 36px) 0;
-    gap: 0;
-  }
-  .stat {
-    padding: 4px 20px 4px 0;
-    border-left: 1px solid var(--line);
-    padding-left: 20px;
-  }
-  .stat:first-child {
-    border-left: none;
-    padding-left: 0;
-  }
-  .stat .label {
-    font-size: 12.5px;
-    font-weight: 400;
-    color: var(--subtle);
-    letter-spacing: -0.005em;
-  }
-  .stat .val {
-    margin-top: 6px;
-    font-size: clamp(26px, 2.6vw, 34px);
-    font-weight: 500;
-    letter-spacing: -0.035em;
-    line-height: 1.05;
-    font-variant-numeric: tabular-nums;
-    color: var(--ink);
-  }
-
-  /* Open hairline chapters — single-boundary ownership (border-top only) */
-  section {
-    border-top: 1px solid var(--line);
-    padding: clamp(32px, 4.2vw, 52px) 0;
-    display: grid;
-    grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
-    gap: clamp(24px, 4vw, 56px);
-    align-items: start;
-  }
-  .sec-head {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .sec-kicker {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--subtle);
-    letter-spacing: 0.02em;
-  }
-  h2 {
-    margin: 0;
-    font-size: 19px;
-    font-weight: 500;
-    letter-spacing: -0.03em;
-    line-height: 1.2;
-    color: var(--ink);
-  }
-  h2 code {
-    display: block;
-    margin-top: 6px;
-    font-size: 12px;
-    font-weight: 400;
-    color: var(--muted);
-  }
-  .sec-desc {
-    margin: 2px 0 0;
-    font-size: 13px;
-    color: var(--subtle);
-    max-width: 28ch;
-    line-height: 1.5;
-  }
-  .sec-body { min-width: 0; }
-  .sec-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    flex-wrap: wrap;
-    margin-bottom: 18px;
-  }
-
-  /* Controls & inputs */
-  .row {
-    display: flex;
-    gap: 10px;
-    align-items: center;
-    flex-wrap: wrap;
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 180px;
-    flex: 1;
-  }
-  .field label, .ctrl-label {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--muted);
-    letter-spacing: -0.005em;
-  }
-  input, textarea, select {
-    background: var(--surface);
-    color: var(--ink);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 8px 11px;
-    font-size: 13.5px;
-    width: 100%;
-    transition: border-color 180ms var(--ease), background 180ms var(--ease);
-  }
-  input::placeholder { color: var(--subtle); }
-  input:hover, select:hover, textarea:hover { border-color: var(--line-strong); }
-  input:focus, select:focus, textarea:focus {
-    outline: none;
-    border-color: var(--ink);
-    background: var(--raised);
-  }
-  .inline-input { width: auto; }
-
-  /* Selective capsule buttons — monochrome primary, hairline secondary, vermilion destructive */
-  button {
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 7px;
-    border: 1px solid var(--line-strong);
-    background: transparent;
-    color: var(--ink);
-    border-radius: 999px;
-    padding: 7px 15px;
-    font-size: 13px;
-    font-weight: 500;
-    letter-spacing: -0.01em;
-    transition: border-color 180ms var(--ease), background 180ms var(--ease), color 180ms var(--ease);
-  }
-  button:hover {
-    border-color: var(--ink);
-    background: rgba(240, 240, 238, 0.05);
-  }
-  button.approve, button.primary {
-    background: var(--ink);
-    border-color: var(--ink);
-    color: var(--paper);
-  }
-  button.approve:hover, button.primary:hover {
-    background: #ffffff;
-    border-color: #ffffff;
-    color: var(--paper);
-  }
-  button.deny {
-    background: transparent;
-    border-color: rgba(224, 72, 50, 0.42);
-    color: var(--seal-ink);
-  }
-  button.deny:hover {
-    background: var(--seal);
-    border-color: var(--seal);
-    color: #fff;
-  }
-
-  /* Open typographic tabs (no pill soup) */
-  .tabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 20px;
-    flex-wrap: wrap;
-    border-bottom: 1px solid var(--line);
-    width: 100%;
-    padding-bottom: 2px;
-    margin-bottom: 18px;
-  }
-  button.tab {
-    position: relative;
-    border: none;
-    border-radius: 0;
-    background: transparent;
-    padding: 6px 0 10px;
-    color: var(--subtle);
-    font-size: 13px;
-    font-weight: 500;
-  }
-  button.tab:hover {
-    background: transparent;
-    color: var(--ink);
-  }
-  button.tab.active {
-    color: var(--ink);
-  }
-  button.tab.active::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: -3px;
-    height: 1.5px;
-    background: var(--ink);
-  }
-
-  /* Hairline ledger items (replaces heavy bordered card grids) */
-  .card {
-    border-top: 1px solid var(--line);
-    padding: 16px 0;
-    background: transparent;
-    overflow-wrap: anywhere;
-  }
-  .card:first-child { border-top: none; padding-top: 0; }
-  .card.pending {
-    border-top: none;
-    border-left: 2px solid var(--seal);
-    padding: 16px 18px;
-    margin-bottom: 12px;
-    background: var(--surface);
-    border-radius: 0 6px 6px 0;
-  }
-  .card.pending pre {
-    background: var(--paper);
-  }
-  .meta {
-    font-size: 12.5px;
-    color: var(--muted);
-    display: flex;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-bottom: 6px;
-    align-items: center;
-  }
-  .meta strong { color: var(--ink); font-weight: 500; }
-  .meta code { overflow-wrap: anywhere; color: var(--muted); }
-  pre {
-    background: var(--surface);
-    padding: 12px 14px;
-    border-radius: 6px;
-    overflow-x: auto;
-    font-size: 12px;
-    font-family: var(--mono);
-    margin: 10px 0 12px;
-    border: 1px solid var(--line);
-    color: var(--muted);
-  }
-
-  /* Crisp 2-column hairline index for integrations & browser cache */
-  .grid2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0 32px;
-  }
-  .grid2 .card {
-    border-top: 1px solid var(--line);
-    padding: 16px 0;
-  }
-  .grid2 .card:nth-child(-n+2) {
-    border-top: none;
-    padding-top: 0;
-  }
-
-  /* Form layout */
-  .form-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 14px 16px;
-    margin-bottom: 16px;
-  }
-
-  /* Audit table */
-  #audit-list { overflow-x: auto; }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-  }
-  th, td {
-    text-align: left;
-    padding: 10px 12px 10px 0;
-    border-bottom: 1px solid var(--line-soft);
-    vertical-align: top;
-  }
-  th {
-    color: var(--subtle);
-    font-weight: 500;
-    font-size: 12px;
-    border-bottom: 1px solid var(--line);
-    white-space: nowrap;
-  }
-  tbody tr:hover { background: rgba(240, 240, 238, 0.025); }
-  td code { white-space: nowrap; color: var(--ink); }
-
-  /* Quiet typographic status tags */
-  .tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 500;
-    padding: 1px 7px;
-    border-radius: 4px;
-    border: 1px solid var(--line);
-    color: var(--muted);
-  }
-  .tag.allow, .tag.approved, .tag.auto_approve {
-    color: var(--ok);
-    border-color: rgba(56, 184, 116, 0.3);
-    background: rgba(56, 184, 116, 0.07);
-  }
-  .tag.deny, .tag.denied {
-    color: var(--seal-ink);
-    border-color: rgba(224, 72, 50, 0.34);
-    background: rgba(224, 72, 50, 0.08);
-  }
-  .tag.escalate, .tag.pending, .tag.ask {
-    color: var(--warn);
-    border-color: rgba(217, 147, 48, 0.34);
-    background: rgba(217, 147, 48, 0.07);
-  }
-  .tag.browser {
-    color: var(--ink);
-    border-color: var(--line-strong);
-    background: var(--surface);
-  }
-  .tag.cap {
-    color: var(--muted);
-    border-color: var(--line);
-    background: transparent;
-  }
-  .tag.online {
-    color: var(--ok);
-    border-color: rgba(56, 184, 116, 0.3);
-    background: rgba(56, 184, 116, 0.07);
-  }
-  .tag.offline, .tag.unknown {
-    color: var(--muted);
-    border-color: var(--line);
-    background: transparent;
-  }
-  .tag.disabled {
-    color: var(--seal-ink);
-    border-color: rgba(224, 72, 50, 0.34);
-    background: rgba(224, 72, 50, 0.08);
-  }
-
-  /* Agent network peer cards & access toggles */
-  .peer-traits {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin: 8px 0 6px;
-  }
-  .peer-access-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-top: 10px;
-  }
-  .peer-access-label {
-    font-size: 12px;
-    color: var(--subtle);
-    margin-right: 4px;
-  }
-  button.access-chip {
-    border-radius: 5px;
-    padding: 3px 9px;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    color: var(--subtle);
-  }
-  button.access-chip:hover {
-    border-color: var(--line-strong);
-    color: var(--ink);
-  }
-  button.access-chip.allowed {
-    color: var(--ink);
-    border-color: rgba(56, 184, 116, 0.42);
-    background: rgba(56, 184, 116, 0.08);
-  }
-  button.access-chip.allowed::before {
-    content: "";
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--ok);
-    flex: none;
-  }
-  .peer-probe-msg {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-
-  .empty { color: var(--subtle); font-size: 13px; }
-  .hidden { display: none; }
-
-  /* Agent grants display & inline editor */
-  .grant-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin: 10px 0 4px;
-  }
-  .grant-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--ink);
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    padding: 3px 8px;
-  }
-  .grant-chip::before {
-    content: "";
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--ok);
-    flex: none;
-  }
-  .grant-note {
-    font-size: 12.5px;
-    color: var(--muted);
-    margin: 5px 0 0;
-  }
-  .grant-saved {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--ok);
-  }
-  .grant-editor {
-    margin-top: 14px;
-    padding: 16px;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-  }
-  .grant-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 12px;
-  }
-  .grant-toolbar input {
-    flex: 1 1 200px;
-    min-width: 0;
-    background: var(--paper);
-  }
-  .grant-count {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .grant-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    max-height: 360px;
-    overflow-y: auto;
-    padding-right: 2px;
-  }
-  .grant-item {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 10px 12px;
-    background: var(--paper);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    cursor: pointer;
-    transition: border-color 160ms var(--ease), background 160ms var(--ease);
-  }
-  .grant-item:hover {
-    border-color: var(--line-strong);
-  }
-  .grant-item.checked {
-    border-color: rgba(56, 184, 116, 0.42);
-    background: rgba(56, 184, 116, 0.06);
-  }
-  .grant-item input[type="checkbox"] {
-    width: 15px;
-    height: 15px;
-    margin: 2px 0 0;
-    padding: 0;
-    flex: none;
-    accent-color: var(--ok);
-    cursor: pointer;
-  }
-  .grant-item-body {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .grant-item-id {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--ink);
-    word-break: break-word;
-  }
-  .grant-item-desc {
-    font-size: 12px;
-    color: var(--subtle);
-    line-height: 1.35;
-  }
-  .grant-custom {
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid var(--line-soft);
-  }
-  .grant-custom summary {
-    cursor: pointer;
-    font-size: 12.5px;
-    color: var(--muted);
-    user-select: none;
-    list-style: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .grant-custom summary:hover { color: var(--ink); }
-  .grant-custom-form {
-    margin-top: 12px;
-  }
-  .grant-actions {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-top: 14px;
-    padding-top: 12px;
-    border-top: 1px solid var(--line-soft);
-  }
-  button.subtle {
-    padding: 5px 11px;
-    font-size: 12px;
-    border-color: var(--line);
-    color: var(--muted);
-  }
-  button.subtle:hover {
-    color: var(--ink);
-    border-color: var(--line-strong);
-  }
-
-  footer {
-    max-width: 1240px;
-    margin: 0 auto;
-    padding: 24px var(--gutter) 52px;
-    border-top: 1px solid var(--line);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    color: var(--subtle);
-    font-size: 12.5px;
-  }
-  .foot-mark {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--muted);
-    font-weight: 500;
-    letter-spacing: -0.02em;
-  }
-
-  @media (max-width: 900px) {
-    .stats {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 20px 24px;
-    }
-    .stat, .stat:first-child {
-      border-left: none;
-      padding: 0;
-    }
-    section {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 20px;
-    }
-    .sec-desc { max-width: 52ch; }
-  }
-  @media (max-width: 640px) {
-    header { padding: 14px 16px; gap: 10px; }
-    .header-left { width: 100%; gap: 8px 14px; }
-    .header-right { width: 100%; flex-wrap: nowrap; gap: 8px; }
-    .pill { white-space: normal; font-size: 11px; }
-    #admin-token { width: auto !important; min-width: 0 !important; flex: 1 1 auto; }
-    .form-grid { grid-template-columns: minmax(0, 1fr); }
-    .field { min-width: 0; }
-    .grid2 { grid-template-columns: minmax(0, 1fr); }
-    .grid2 .card:nth-child(2) { border-top: 1px solid var(--line); padding-top: 16px; }
-    .grant-grid { grid-template-columns: minmax(0, 1fr); max-height: 300px; }
-    .tabs { gap: 14px; }
-    button { padding: 7px 13px; font-size: 12.5px; }
-  }
-</style>
-</head>
-<body>
+DASHBOARD_HTML = _HEAD + """
+<div class="gate" id="gate">
+  <form class="entry" id="auth" method="post">
+    """ + _BRAND + """
+    <label for="admin-token">Admin token</label>
+    <input id="admin-token" type="password" autocomplete="current-password" required placeholder="Enter your hub token">
+    <p role="alert" id="auth-error"></p>
+    <button class="primary" type="submit" id="connect">Connect</button>
+    <p class="hint">This browser saves your token until you disconnect.</p>
+  </form>
+</div>
+<div id="workspace" hidden>
 <header>
-  <div class="header-left">
-    <div class="brand">
-      <svg class="brand-mark" viewBox="0 0 64 64" width="28" height="28" aria-hidden="true" focusable="false">
-        <path d="M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5" fill="none" stroke="#f0f0ee" stroke-width="6.6" stroke-linecap="butt" stroke-linejoin="round"/>
-        <path d="M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5" fill="none" stroke="#f0f0ee" stroke-width="6.6" stroke-linecap="butt" stroke-linejoin="round"/>
-        <circle cx="32" cy="32" r="4.4" fill="#e04832"/>
-      </svg>
-      <h1>Agent Signet</h1>
-    </div>
-    <span id="status-pill" class="pill">Disconnected</span>
-    <span id="vision-pill" class="pill hidden">Vision crosshair</span>
-  </div>
-  <div class="header-right">
-    <input id="admin-token" class="inline-input" type="password" placeholder="Admin token" style="width: 220px;" />
-    <button class="primary" onclick="saveToken()">Connect</button>
+  <div class="head-inner">
+    <a href="#approvals" aria-label="Agent Signet home">""" + _BRAND + """</a>
+    <button class="quiet" id="toggle-menu" aria-label="Menu" aria-controls="nav" aria-expanded="false">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M2 8h20M2 16h20" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+    </button>
+    <nav id="nav" aria-label="Hub">
+      <a href="#approvals">Approvals <span id="queue-count" hidden></span></a>
+      <a href="#audit">Activity</a>
+      <a href="#agents">Agents</a>
+      <a href="#accounts">Add account</a>
+      <details id="more">
+        <summary>Hub <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6l5 5 5-5" stroke="currentColor" stroke-width="1.5" fill="none"/></svg></summary>
+        <div class="popover">
+          <a href="#overview">Overview</a>
+          <a href="#integrations">Integrations</a>
+          <a href="#peers">Network</a>
+          <a href="#browser">Browser sessions</a>
+          <a href="#judge">Alignment judge</a>
+          <button class="quiet" id="disconnect">Disconnect</button>
+        </div>
+      </details>
+    </nav>
+    <span id="status-pill" role="status">Connected</span>
   </div>
 </header>
-
 <main>
-  <div class="stats" aria-label="Vault overview">
-    <div class="stat"><div class="label">Vault accounts</div><div class="val" id="stat-accounts">—</div></div>
-    <div class="stat"><div class="label">Active upstreams</div><div class="val" id="stat-upstreams">—</div></div>
-    <div class="stat"><div class="label">Network peers</div><div class="val" id="stat-peers">—</div></div>
-    <div class="stat"><div class="label">Scoped agents</div><div class="val" id="stat-agents">—</div></div>
-    <div class="stat"><div class="label">Pending approvals</div><div class="val" id="stat-escalations">—</div></div>
-    <div class="stat"><div class="label">Browser grounding</div><div class="val" id="stat-browser">—</div></div>
-  </div>
-
-  <section>
+  <p role="alert" class="warning" id="notice"></p>
+  <section id="page-approvals" hidden>
     <div class="sec-head">
-      <span class="sec-kicker">01 / Alignment judge</span>
-      <h2>Hot-swappable judge</h2>
-      <p class="sec-desc">Switch subscription-native harness or model live with zero restart.</p>
-      <span id="judge-msg" class="empty"></span>
-    </div>
-    <div class="sec-body">
-      <div class="form-grid" style="margin-bottom:14px;">
-        <div class="field">
-          <label for="judge-provider">Harness or provider</label>
-          <select id="judge-provider" onchange="onProviderChange()"></select>
-        </div>
-        <div class="field">
-          <label for="judge-model">Model</label>
-          <input id="judge-model" list="judge-model-suggestions" placeholder="Default model" />
-          <datalist id="judge-model-suggestions"></datalist>
-        </div>
+      <div>
+        <h2>Approvals</h2>
+        <p class="sec-desc" id="pending-summary" role="status"></p>
       </div>
-      <div class="row">
-        <button class="approve" onclick="saveJudge()">Switch Judge</button>
-        <button onclick="testJudge()">Test Alignment</button>
-        <button onclick="testBrowserJudge()">Test Browser Judge</button>
+      <button id="refresh" class="quiet" onclick="refreshAll()" title="Refresh requests" aria-label="Refresh requests">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="M20 10a8 8 0 1 0-.86 6M20 4v6h-6"/>
+        </svg>
+      </button>
+    </div>
+    <div id="escalations-list"></div>
+    <div id="clear" class="complete" hidden>
+      <svg viewBox="0 0 100 100" aria-hidden="true">""" + MARK + """</svg>
+      <h3>No requests waiting</h3>
+      <a href="#audit">View activity</a>
+    </div>
+  </section>
+  <section id="page-overview" hidden>
+    <div class="sec-head"><h2>Hub overview</h2></div>
+    <div class="stats" aria-label="Hub overview">
+      <div class="stat"><div class="label">Vault accounts</div><div class="val" id="stat-accounts">—</div></div>
+      <div class="stat"><div class="label">Upstreams</div><div class="val" id="stat-upstreams">—</div></div>
+      <div class="stat"><div class="label">Online peers</div><div class="val" id="stat-peers">—</div></div>
+      <div class="stat"><div class="label">Scoped agents</div><div class="val" id="stat-agents">—</div></div>
+      <div class="stat"><div class="label">Pending approvals</div><div class="val" id="stat-escalations">—</div></div>
+      <div class="stat"><div class="label">Browser sessions</div><div class="val" id="stat-browser">—</div></div>
+    </div>
+  </section>
+  <section id="page-audit" hidden>
+    <div class="sec-head">
+      <div>
+        <h2>Activity</h2>
       </div>
     </div>
-  </section>
-
-  <section>
-    <div class="sec-head">
-      <span class="sec-kicker">02 / Escalations</span>
-      <h2>Pending human escalations</h2>
-      <p class="sec-desc">Opt-in held calls from headless or cron agents awaiting approval.</p>
-      <div style="margin-top:6px;"><button onclick="refreshAll()">Refresh</button></div>
-    </div>
-    <div class="sec-body">
-      <div id="escalations-list" class="empty">Enter admin token to view live escalations.</div>
-    </div>
-  </section>
-
-  <section>
-    <div class="sec-head">
-      <span class="sec-kicker">03 / Browser cache</span>
-      <h2>Browser grounding</h2>
-      <p class="sec-desc">Trusted runtime snapshots and captures held for 90 seconds.</p>
-      <span id="browser-status" class="empty"></span>
-    </div>
-    <div class="sec-body">
-      <div id="browser-obs-list" class="empty">No active browser snapshots or captures cached (90s ephemeral TTL).</div>
-    </div>
-  </section>
-
-  <section>
-    <div class="sec-head">
-      <span class="sec-kicker">04 / Vault onboarding</span>
-      <h2>Connect New Account to Encrypted Vault</h2>
-      <p class="sec-desc">Sign in once with OAuth2 PKCE or encrypt a static token at rest.</p>
-    </div>
-    <div class="sec-body">
+    <div class="sheet">
       <div class="tabs">
-        <button id="mode-oauth" class="tab active" onclick="setConnectMode('oauth')">1-Click OAuth2</button>
-        <button id="mode-token" class="tab" onclick="setConnectMode('token')">API Key / PAT / Secret</button>
+        <button id="af-all" class="tab active" onclick="setAuditFilter('all')">All</button>
+        <button id="af-peer" class="tab" onclick="setAuditFilter('peer')">Network</button>
+        <button id="af-browser" class="tab" onclick="setAuditFilter('browser')">Browser</button>
+        <button id="af-mcp" class="tab" onclick="setAuditFilter('mcp')">MCP</button>
+        <button id="af-flagged" class="tab" onclick="setAuditFilter('flagged')">Flagged</button>
+      </div>
+      <div id="audit-list">—</div>
+    </div>
+  </section>
+  <section id="page-agents" hidden>
+    <div class="sec-head">
+      <div>
+        <h2>Agents</h2>
+        <p class="sec-desc">Manage account grants, protection tiers, and Touch ID policy lock.</p>
+      </div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center;">
+        <span id="owner-lock-pill" class="tag cap">Policy lock: checking...</span>
+        <button type="button" class="subtle" onclick="enrollOwnerPasskey()">+ Enroll Touch ID Passkey</button>
+      </div>
+    </div>
+    <div id="owner-lock-msg" class="empty" style="margin-bottom:10px;"></div>
+    <div class="sec-body">
+      <div id="agents-list">—</div>
+    </div>
+  </section>
+  <section id="page-accounts" hidden>
+    <div class="sec-head">
+      <div>
+        <h2>Add account</h2>
+        <p class="sec-desc">Credentials are encrypted in your vault.</p>
+      </div>
+    </div>
+    <div class="sheet">
+      <div class="tabs">
+        <button id="mode-oauth" class="tab active" onclick="setConnectMode('oauth')">OAuth</button>
+        <button id="mode-token" class="tab" onclick="setConnectMode('token')">API key or token</button>
       </div>
 
       <div id="connect-oauth">
         <div class="form-grid">
           <div class="field">
-            <label>Preset provider</label>
-            <select id="oa-preset" onchange="applyOAuthPreset()">
-              <option value="google-workspace">Google Workspace — All Products (Drive, Docs, Sheets, Calendar, Tasks)</option>
+            <label for="oa-preset">Preset provider</label><select id="oa-preset" onchange="applyOAuthPreset()">
+              <option value="google-workspace">Google Workspace</option>
               <option value="google-drive">Google Drive (OAuth2)</option>
               <option value="google-calendar">Google Calendar (OAuth2)</option>
               <option value="google-colab">Google Colab (OAuth2 — Official Colab MCP)</option>
@@ -842,63 +160,70 @@ DASHBOARD_HTML = """<!doctype html>
               <option value="custom">Custom OAuth2 Provider</option>
             </select>
           </div>
-          <div class="field"><label>Integration ID</label><input id="oa-integ" value="google-workspace" /></div>
-          <div class="field"><label>Instance slug</label><input id="oa-inst" placeholder="personal / work" value="work" /></div>
-          <div class="field"><label>Label</label><input id="oa-label" placeholder="Work Gmail" /></div>
+          <div class="field"><label for="oa-integ">Integration ID</label><input id="oa-integ" value="google-workspace" /></div>
+          <div class="field"><label for="oa-inst">Instance slug</label><input id="oa-inst" placeholder="personal / work" value="work" /></div>
+          <div class="field"><label for="oa-label">Label</label><input id="oa-label" placeholder="Work Gmail" /></div>
         </div>
         <div class="form-grid">
-          <div class="field"><label>Authorize URL</label><input id="oa-auth-url" /></div>
-          <div class="field"><label>Token URL</label><input id="oa-tok-url" /></div>
-          <div class="field"><label>Scopes</label><input id="oa-scopes" /></div>
-          <div class="field"><label>Token auth style</label>
-            <select id="oa-style"><option value="post">Form POST</option><option value="basic">HTTP Basic</option></select>
+          <div class="field"><label for="oa-auth-url">Authorize URL</label><input id="oa-auth-url" /></div>
+          <div class="field"><label for="oa-tok-url">Token URL</label><input id="oa-tok-url" /></div>
+          <div class="field"><label for="oa-scopes">Scopes</label><input id="oa-scopes" /></div>
+          <div class="field"><label for="oa-style">Token auth style</label><select id="oa-style"><option value="post">Form POST</option><option value="basic">HTTP Basic</option></select>
           </div>
         </div>
         <div class="form-grid">
-          <div class="field"><label>OAuth Client ID</label><input id="oa-client-id" placeholder="Client ID" /></div>
-          <div class="field"><label>OAuth Client Secret (optional for PKCE)</label><input id="oa-client-secret" type="password" placeholder="Client Secret" /></div>
-          <div class="field"><label>Redirect URI (register in provider app)</label><input id="oa-redirect" /></div>
+          <div class="field"><label for="oa-client-id">OAuth Client ID</label><input id="oa-client-id" placeholder="Client ID" /></div>
+          <div class="field"><label for="oa-client-secret">OAuth Client Secret (optional for PKCE)</label><input id="oa-client-secret" type="password" placeholder="Client Secret" /></div>
+          <div class="field"><label for="oa-redirect">Redirect URI (register in provider app)</label><input id="oa-redirect" /></div>
         </div>
         <div class="row">
-          <button class="approve" onclick="startOAuthFlow()">Connect in Browser (1-Click OAuth2)</button>
+          <button class="approve" onclick="startOAuthFlow()">Continue in browser</button>
           <span id="oa-msg" class="empty"></span>
         </div>
       </div>
 
       <div id="connect-token" class="hidden">
         <div class="form-grid">
-          <div class="field"><label>Integration ID</label><input id="tk-integ" placeholder="github / supabase / netlify / porkbun" /></div>
-          <div class="field"><label>Instance slug</label><input id="tk-inst" placeholder="personal / prod" value="default" /></div>
-          <div class="field"><label>Label</label><input id="tk-label" placeholder="Production Account" /></div>
-          <div class="field"><label>Auth type</label>
-            <select id="tk-auth-type">
+          <div class="field"><label for="tk-integ">Integration ID</label><input id="tk-integ" placeholder="github / supabase / netlify / porkbun" /></div>
+          <div class="field"><label for="tk-inst">Instance slug</label><input id="tk-inst" placeholder="personal / prod" value="default" /></div>
+          <div class="field"><label for="tk-label">Label</label><input id="tk-label" placeholder="Production Account" /></div>
+          <div class="field"><label for="tk-auth-type">Auth type</label><select id="tk-auth-type">
               <option value="bearer">Bearer Token / PAT</option>
               <option value="api_key">API Key / Env Secret</option>
             </select>
           </div>
         </div>
         <div class="form-grid">
-          <div class="field"><label>Token or secret value (encrypted at rest)</label><input id="tk-secret" type="password" placeholder="ghp_... / sbp_..." /></div>
-          <div class="field"><label>Optional MCP HTTP URL</label><input id="tk-url" placeholder="https://..." /></div>
+          <div class="field"><label for="tk-secret">Token or secret value (encrypted at rest)</label><input id="tk-secret" type="password" placeholder="ghp_... / sbp_..." /></div>
+          <div class="field"><label for="tk-url">Optional MCP HTTP URL</label><input id="tk-url" placeholder="https://..." /></div>
         </div>
         <div class="row">
-          <button class="approve" onclick="saveSecretAccount()">Encrypt &amp; Save to Vault</button>
+          <button class="approve" onclick="saveSecretAccount()">Save to vault</button>
           <span id="tk-msg" class="empty"></span>
         </div>
       </div>
     </div>
   </section>
-
-  <section>
+  <section id="page-integrations" hidden>
     <div class="sec-head">
-      <span class="sec-kicker">05 / Agent network</span>
-      <h2>Network peers<code>mcp:peer/&lt;id&gt;</code></h2>
-      <p class="sec-desc">Machines and agents discoverable by trait via <code>signet_search</code>.</p>
-      <div style="margin-top:6px;"><button id="toggle-peer-form-btn" onclick="togglePeerForm()">+ Register peer</button></div>
-      <span id="peer-form-msg" class="empty"></span>
+      <div>
+        <h2>Integrations</h2>
+      </div>
     </div>
     <div class="sec-body">
-      <div id="peer-register-panel" class="grant-editor hidden" style="margin-top:0;margin-bottom:18px;">
+      <div id="integrations-list">—</div>
+    </div>
+  </section>
+  <section id="page-peers" hidden>
+    <div class="sec-head">
+      <div>
+        <h2>Network</h2>
+      </div>
+      <button id="toggle-peer-form-btn" onclick="togglePeerForm()">Register peer</button>
+      <span id="peer-form-msg" class="empty" role="status"></span>
+    </div>
+    <div class="sec-body">
+      <div id="peer-register-panel" class="sheet hidden" style="margin-top:0;margin-bottom:18px;">
         <div class="form-grid">
           <div class="field"><label for="pr-id">Peer ID</label><input id="pr-id" placeholder="macbook / vps-hermes / gpu-box" /></div>
           <div class="field"><label for="pr-name">Display name</label><input id="pr-name" placeholder="MacBook Pro" /></div>
@@ -937,71 +262,115 @@ DASHBOARD_HTML = """<!doctype html>
           <button type="button" onclick="togglePeerForm(false)">Cancel</button>
         </div>
       </div>
-      <div id="peers-list" class="empty">No network peers registered yet.</div>
+      <div id="peers-list">No network peers registered yet.</div>
     </div>
   </section>
-
-  <section>
+  <section id="page-browser" hidden>
     <div class="sec-head">
-      <span class="sec-kicker">06 / Access control</span>
-      <h2>Scoped agents</h2>
-      <p class="sec-desc">Binary per-account grants, protection tiers, and Touch ID policy lock.</p>
-      <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px;">
-        <span id="owner-lock-pill" class="tag cap">Policy lock: checking...</span>
-        <button type="button" class="subtle" onclick="enrollOwnerPasskey()">+ Enroll Touch ID Passkey</button>
+      <div>
+        <h2>Browser sessions</h2>
+        <p class="sec-desc">Snapshots expire after 90 seconds.</p>
       </div>
-      <div id="owner-lock-msg" class="empty" style="margin-top:6px;"></div>
+      <span id="browser-status" class="empty"></span>
     </div>
     <div class="sec-body">
-      <div id="agents-list" class="empty">—</div>
+      <div id="browser-obs-list">No active sessions.</div>
     </div>
   </section>
-
-  <section>
+  <section id="page-judge" hidden>
     <div class="sec-head">
-      <span class="sec-kicker">07 / Ontology</span>
-      <h2>Integrations<code>mcp:&lt;integration&gt;/&lt;instance&gt;:&lt;tool&gt;</code></h2>
-      <p class="sec-desc">Built-in and custom manifests registered on this Hub.</p>
-    </div>
-    <div class="sec-body">
-      <div id="integrations-list" class="empty">—</div>
-    </div>
-  </section>
-
-  <section>
-    <div class="sec-head">
-      <span class="sec-kicker">08 / Audit ledger</span>
-      <h2>Live audit log</h2>
-      <p class="sec-desc">Recent evaluations, lease grants, and blocked calls.</p>
-    </div>
-    <div class="sec-body">
-      <div class="tabs">
-        <button id="af-all" class="tab active" onclick="setAuditFilter('all')">All</button>
-        <button id="af-peer" class="tab" onclick="setAuditFilter('peer')">Peer Network</button>
-        <button id="af-browser" class="tab" onclick="setAuditFilter('browser')">Browser Judge</button>
-        <button id="af-mcp" class="tab" onclick="setAuditFilter('mcp')">External MCP</button>
-        <button id="af-flagged" class="tab" onclick="setAuditFilter('flagged')">Flagged / Blocked</button>
+      <div>
+        <h2>Alignment judge</h2>
+        <p class="sec-desc">Choose how Signet checks an action against your instructions.</p>
       </div>
-      <div id="audit-list" class="empty">—</div>
+      <span id="judge-state" class="empty"></span>
+      <span id="vision-pill" class="empty"></span>
+      <span id="judge-msg" class="empty" role="status"></span>
+    </div>
+    <div class="sheet">
+      <div class="form-grid" style="margin-bottom:14px;">
+        <div class="field">
+          <label for="judge-provider">Harness or provider</label>
+          <select id="judge-provider" onchange="onProviderChange()"></select>
+        </div>
+        <div class="field">
+          <label for="judge-model">Model</label>
+          <input id="judge-model" list="judge-model-suggestions" placeholder="Default model" />
+          <datalist id="judge-model-suggestions"></datalist>
+        </div>
+      </div>
+      <div class="row">
+        <button class="approve" onclick="saveJudge()">Save changes</button>
+        <button onclick="testJudge()">Test alignment</button>
+        <button onclick="testBrowserJudge()">Test browser judge</button>
+      </div>
     </div>
   </section>
 </main>
-
-<footer>
-  <span class="foot-mark">
-    <svg viewBox="0 0 64 64" width="18" height="18" aria-hidden="true" focusable="false">
-      <path d="M 47 13 H 23 A 10 10 0 0 0 13 23 V 31.5 A 4 4 0 0 0 17 35.5 H 23.5" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="butt" stroke-linejoin="round"/>
-      <path d="M 17 51 H 41 A 10 10 0 0 0 51 41 V 32.5 A 4 4 0 0 0 47 28.5 H 40.5" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="butt" stroke-linejoin="round"/>
-      <circle cx="32" cy="32" r="4.6" fill="#e04832"/>
-    </svg>
-    Agent Signet
-  </span>
-  <span>Self-hosted control plane — credentials stay inside the Vault.</span>
-</footer>
+</div>
 
 <script>
-const tokenInput = document.getElementById('admin-token');
-tokenInput.value = localStorage.getItem('agent_signet_admin_token') || '';
+
+const get = id => document.getElementById(id);
+const auth = get('auth');
+const nav = get('nav');
+const more = get('more');
+const menu = get('toggle-menu');
+const tokenKey = 'agent_signet_admin_token';
+const tokenInput = get('admin-token');
+let token = localStorage.getItem(tokenKey) || '';
+let connected = false;
+
+function setMenu(open) {
+  nav.classList.toggle('open', open);
+  menu.setAttribute('aria-expanded', String(open));
+  if (!open) more.open = false;
+}
+
+function showSection() {
+  const page = get('page-' + location.hash.slice(1)) || get('page-approvals');
+  document.querySelectorAll('main > section').forEach(section => section.hidden = section !== page);
+  for (const link of nav.querySelectorAll('a')) {
+    if (link.hash === '#' + page.id.slice(5)) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  document.title = connected ? page.querySelector('h2').textContent + ' · Agent Signet' : 'Agent Signet';
+  setMenu(false);
+  window.scrollTo(0, 0);
+}
+
+menu.addEventListener('click', () => setMenu(!nav.classList.contains('open')));
+nav.addEventListener('click', ev => {
+  if (ev.target.closest('a')) setMenu(false);
+});
+document.addEventListener('click', ev => {
+  if (!more.contains(ev.target)) more.open = false;
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Escape') return;
+  if (more.open) {
+    more.open = false;
+    more.querySelector('summary').focus();
+  } else if (nav.classList.contains('open')) {
+    setMenu(false);
+    menu.focus();
+  }
+});
+window.addEventListener('hashchange', showSection);
+get('disconnect').addEventListener('click', () => {
+  localStorage.removeItem(tokenKey);
+  location.reload();
+});
+window.addEventListener('storage', ev => {
+  if (ev.key === tokenKey && ev.newValue !== token) location.reload();
+});
+auth.addEventListener('submit', ev => {
+  ev.preventDefault();
+  if (refreshInFlight) return;
+  token = tokenInput.value.trim();
+  if (token) refreshAll();
+});
+
 let providersCache = [];
 let auditCache = [];
 let agentsCache = [];
@@ -1108,12 +477,6 @@ function setAuditFilter(mode) {
     document.getElementById('af-' + k).classList.toggle('active', k === mode);
   }
   renderAudit();
-}
-
-function saveToken() {
-  localStorage.setItem('agent_signet_admin_token', tokenInput.value.trim());
-  judgeLoaded = false;
-  refreshAll();
 }
 
 function bufToB64Url(buf) {
@@ -1267,7 +630,6 @@ async function sealAgentPolicy(btn) {
 }
 
 async function api(path, opts = {}) {
-  const token = (tokenInput.value || '').trim();
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
   if (token) headers['Authorization'] = 'Bearer ' + token;
   const res = await fetch(path, Object.assign({}, opts, { headers }));
@@ -1276,7 +638,7 @@ async function api(path, opts = {}) {
     if (body && body.decision === 'owner_touchid_required' && body.challenge) {
       const credIds = body.passkey_credential_ids || ownerKeysState.passkey_credential_ids || [];
       if (!credIds.length) {
-        throw new Error('Owner Policy Lock requires Touch ID — enroll a Browser Passkey at http://localhost:8787 or use `agent-signet admin-policy` in terminal.');
+        throw Object.assign(new Error('Owner Policy Lock requires Touch ID — enroll a Browser Passkey at http://localhost:8787 or use `agent-signet admin-policy` in terminal.'), {status: 428});
       }
       const webauthn = await signOwnerChallengeWithPasskey(body.challenge, credIds);
       const parsedBody = opts.body ? JSON.parse(opts.body) : {};
@@ -1285,12 +647,12 @@ async function api(path, opts = {}) {
         owner_webauthn: webauthn,
       });
       const retryRes = await fetch(path, Object.assign({}, opts, { headers, body: JSON.stringify(retryBody) }));
-      if (!retryRes.ok) throw new Error(retryRes.status + ' ' + await retryRes.text());
+      if (!retryRes.ok) throw Object.assign(new Error(retryRes.status + ' ' + await retryRes.text()), {status: retryRes.status});
       return retryRes.json();
     }
-    throw new Error('428 ' + JSON.stringify(body));
+    throw Object.assign(new Error('428 ' + JSON.stringify(body)), {status: 428});
   }
-  if (!res.ok) throw new Error(res.status + ' ' + await res.text());
+  if (!res.ok) throw Object.assign(new Error(res.status + ' ' + await res.text()), {status:res.status});
   return res.json();
 }
 
@@ -1396,7 +758,7 @@ async function saveSecretAccount() {
 }
 
 window.addEventListener('message', (ev) => {
-  if (ev.data && ev.data.type === 'signet-oauth-complete') {
+  if (ev.origin === location.origin && ev.data && ev.data.type === 'signet-oauth-complete') {
     document.getElementById('oa-msg').textContent = ev.data.ok
       ? 'OAuth connected and encrypted into Vault.'
       : 'OAuth flow did not complete.';
@@ -1404,9 +766,73 @@ window.addEventListener('message', (ev) => {
   }
 });
 
-async function resolveEsc(id, approve) {
-  await api(`/admin/api/escalations/${encodeURIComponent(id)}/${approve ? 'approve' : 'deny'}`, { method: 'POST', body: '{}' });
-  await refreshAll();
+
+function labelFor(value) {
+  const words = String(value).replaceAll('_', ' ').replaceAll('-', ' ').trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function approvalCard(e) {
+  const args = Object.entries(e.tool_args || {});
+  const title = labelFor(String(e.tool_uri).split(':').pop()) || 'Review request';
+  const reason = e.judge_reason === `Tool '${e.tool_uri}' requires explicit human confirmation by policy.`
+    ? 'Your policy requires approval for this action.' : e.judge_reason;
+  return `
+    <article class="card pending">
+      <div class="request">
+        <div><h3>${escHtml(title)}</h3><code>${escHtml(e.tool_uri)}</code></div>
+        <div class="owner">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/><path d="M8 16l8-8M8 8h8v8"/>
+          </svg>
+          ${escHtml(e.agent_id)}
+        </div>
+      </div>
+      ${args.length ? `<dl>${args.map(([key, value]) => `
+        <dt>${escHtml(labelFor(key) || key)}</dt>
+        <dd>${typeof value === 'string' && value.trim()
+          ? escHtml(value)
+          : `<code>${escHtml(JSON.stringify(value, null, 2))}</code>`}</dd>`).join('')}</dl>` : ''}
+      <div class="request-note">
+        ${e.user_summary ? `<p><span>Instruction</span><bdi>${escHtml(e.user_summary)}</bdi></p>` : ''}
+        <p><span>Reason</span><bdi>${escHtml(reason)}</bdi></p>
+      </div>
+      <details>
+        <summary>Request details</summary>
+        <code>${escHtml(e.id)}</code>
+        ${reason !== e.judge_reason ? `<p>${escHtml(e.judge_reason)}</p>` : ''}
+        <pre>${escHtml(JSON.stringify(e.tool_args, null, 2))}</pre>
+      </details>
+      <div class="row decisions" data-request="${escHtml(e.id)}">
+        <button class="approve" onclick="resolveEsc(this, true)">Approve</button>
+        <button class="deny" onclick="resolveEsc(this, false)">Deny</button>
+      </div>
+    </article>`;
+}
+
+function renderApprovals(requests) {
+  const n = requests.length;
+  get('queue-count').textContent = n;
+  get('queue-count').hidden = !n;
+  get('clear').hidden = n > 0;
+  get('pending-summary').hidden = !n;
+  get('pending-summary').textContent = n === 1 ? '1 request needs your review' : `${n} requests need your review`;
+  get('escalations-list').innerHTML = requests.map(approvalCard).join('');
+}
+
+async function resolveEsc(button, approve) {
+  const row = button.closest('[data-request]');
+  const id = row.dataset.request;
+  const buttons = row.querySelectorAll('button');
+  buttons.forEach(b => b.disabled = true);
+  try {
+    await api(`/admin/api/escalations/${encodeURIComponent(id)}/${approve ? 'approve' : 'deny'}`, { method: 'POST', body: '{}' });
+    if (row.isConnected) button.textContent = approve ? 'Approved' : 'Denied';
+    await refreshAll();
+  } catch (err) {
+    get('notice').textContent = 'Could not confirm the decision. Refresh to check the request.';
+    buttons.forEach(b => b.disabled = false);
+  }
 }
 
 async function revokeAgent(btn) {
@@ -1665,20 +1091,20 @@ function renderAgents() {
         ` : `
           <div class="grant-editor" id="grant-editor-panel">
             <div class="grant-toolbar">
-              <input id="grant-filter-input" type="search" placeholder="Filter accounts (e.g. sentry, github, supabase)..." value="${escHtml(grantFilterText)}" oninput="onGrantFilter(this)" />
+              <input id="grant-filter-input" aria-label="Filter accounts" type="search" placeholder="Filter accounts (e.g. sentry, github, supabase)..." value="${escHtml(grantFilterText)}" oninput="onGrantFilter(this)" />
               <span id="grant-count" class="grant-count"></span>
               <button type="button" class="subtle" onclick="selectVisibleGrants(true)">Select all</button>
               <button type="button" class="subtle" onclick="selectVisibleGrants(false)">Clear</button>
             </div>
             <div id="grant-editor-grid" class="grant-grid"></div>
             <details class="grant-custom">
-              <summary>+ Add custom or wildcard grant</summary>
+              <summary>Add custom or wildcard grant</summary>
               <div class="grant-custom-form">
                 <div class="form-grid" style="margin-bottom:10px;">
-                  <div class="field"><label>Integration ID</label><input id="gc-integ" placeholder="sentry / github / *" /></div>
-                  <div class="field"><label>Instance slug</label><input id="gc-inst" placeholder="rack / personal / *" value="*" /></div>
-                  <div class="field"><label>Hard-confirm tools (optional)</label><input id="gc-hard" placeholder="delete_*, resolve_issue" /></div>
-                  <div class="field"><label>Policy note (optional)</label><input id="gc-policy" placeholder="Custom guidance for Alignment Judge" /></div>
+                  <div class="field"><label for="gc-integ">Integration ID</label><input id="gc-integ" placeholder="sentry / github / *" /></div>
+                  <div class="field"><label for="gc-inst">Instance slug</label><input id="gc-inst" placeholder="rack / personal / *" value="*" /></div>
+                  <div class="field"><label for="gc-hard">Hard-confirm tools (optional)</label><input id="gc-hard" placeholder="delete_*, resolve_issue" /></div>
+                  <div class="field"><label for="gc-policy">Policy note (optional)</label><input id="gc-policy" placeholder="Custom guidance for Alignment Judge" /></div>
                 </div>
                 <button type="button" class="subtle" onclick="addCustomGrant()">Add to draft</button>
               </div>
@@ -1692,7 +1118,7 @@ function renderAgents() {
         `}
       </div>
     `;
-  }).join('') : '<div class="empty">No agents configured yet.</div>';
+  }).join('') : '<div class="empty">No agents connected.</div>';
 
   if (editingAgentId) renderGrantEditorGrid();
 }
@@ -1875,7 +1301,7 @@ function renderPeers() {
         </div>
       </div>
     `;
-  }).join('') : '<div class="empty">No network peers registered yet. Register a workstation or VM so agents can discover it by trait.</div>';
+  }).join('') : '<div class="empty">No peers registered.</div>';
 }
 
 function renderAudit() {
@@ -1889,32 +1315,20 @@ function renderAudit() {
     if (auditFilter === 'flagged') return r.decision !== 'allow' && r.decision !== 'auto_approve';
     return true;
   });
-  auditEl.innerHTML = rows.length ? `
-    <table>
-      <thead><tr><th>Agent</th><th>Surface</th><th>Tool / target</th><th>Decision</th><th>Tier</th><th>Reason</th><th>ms</th></tr></thead>
-      <tbody>
-        ${rows.map(r => {
-          const uri = String(r.tool_uri || '');
-          const isBrowser = r.event_type === 'browser_evaluate' || uri.startsWith('browser:');
-          const isPeer = uri.startsWith('mcp:peer/') || uri.startsWith('peer/') || String(r.event_type || '').startsWith('peer_');
-          const surfaceTag = isBrowser ? 'browser' : (isPeer ? 'peer' : r.event_type);
-          return `
-            <tr>
-              <td><code>${escHtml(r.agent_id)}</code></td>
-              <td><span class="tag ${isBrowser ? 'browser' : (isPeer ? 'online' : 'cap')}">${escHtml(surfaceTag)}</span></td>
-              <td><code>${escHtml(r.tool_uri)}</code></td>
-              <td><span class="tag ${escHtml(r.decision)}">${escHtml(r.decision)}</span></td>
-              <td>${escHtml(r.tier)}</td>
-              <td>${escHtml(r.reason)}</td>
-              <td>${r.latency_ms}</td>
-            </tr>
-          `;
-        }).join('')}
-      </tbody>
-    </table>
-  ` : '<div class="empty">No matching audit events.</div>';
+
+  auditEl.innerHTML = rows.length ? rows.map(r => `
+    <details class="audit-row">
+      <summary>
+        <span>${escHtml(r.agent_id)}</span>
+        <code>${escHtml(r.tool_uri)}</code>
+        <span class="tag ${escHtml(r.decision)}">${escHtml(r.decision)}</span>
+      </summary>
+      <p>${escHtml(r.reason)}</p>
+      <small>${escHtml(r.event_type)} · ${escHtml(r.tier)} · ${escHtml(r.latency_ms)} ms</small>
+    </details>`).join('') : '<div class="empty">No matching activity.</div>';
 }
 
+let refreshQueued = false;
 let refreshInFlight = false;
 let lastIntegrationsDigest = '';
 let lastAuditDigest = '';
@@ -1922,8 +1336,14 @@ let lastEscalationsDigest = '';
 let lastObsDigest = '';
 
 async function refreshAll() {
-  if (refreshInFlight) return;
+  if (!token) return;
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
   refreshInFlight = true;
+  get('refresh').disabled = get('connect').disabled = true;
+  get('notice').textContent = get('auth-error').textContent = '';
   try {
     const overview = await api('/admin/api/overview?audit_limit=80');
     const health = overview.health || {};
@@ -1949,14 +1369,8 @@ async function refreshAll() {
       }
     }
 
-    const pill = document.getElementById('status-pill');
-    pill.textContent = `Connected / ${health.judge_provider}${health.judge_model ? ' (' + health.judge_model + ')' : ''}`;
-    pill.className = 'pill ok';
-
-    const vpill = document.getElementById('vision-pill');
-    vpill.classList.remove('hidden');
-    vpill.textContent = health.vision_crosshair ? '· Vision crosshair ready' : '· Vision text-only';
-    vpill.className = 'pill quiet';
+    get('judge-state').textContent = [health.judge_provider, health.judge_model].filter(Boolean).join(' · ');
+    get('vision-pill').textContent = health.vision_crosshair ? 'Vision crosshair ready' : 'Text only';
 
     document.getElementById('stat-accounts').textContent = health.accounts ?? '—';
     document.getElementById('stat-upstreams').textContent = health.upstreams ?? '—';
@@ -1981,23 +1395,7 @@ async function refreshAll() {
     const escDigest = JSON.stringify(escs.escalations || []);
     if (escDigest !== lastEscalationsDigest) {
       lastEscalationsDigest = escDigest;
-      const escEl = document.getElementById('escalations-list');
-      escEl.innerHTML = escs.escalations.length ? escs.escalations.map(e => `
-        <div class="card pending">
-          <div class="meta">
-            <strong>${escHtml(e.agent_id)}</strong>
-            <code>${escHtml(e.tool_uri)}</code>
-            <span>ID <code>${escHtml(e.id)}</code></span>
-          </div>
-          <div><strong>Why flagged:</strong> ${escHtml(e.judge_reason)}</div>
-          ${e.user_summary ? `<div style="margin-top:4px;color:var(--muted);font-size:12.5px;">User context: ${escHtml(e.user_summary)}</div>` : ''}
-          <pre>${escHtml(JSON.stringify(e.tool_args, null, 2))}</pre>
-          <div class="row">
-            <button class="approve" onclick="resolveEsc('${escHtml(e.id)}', true)">Approve once</button>
-            <button class="deny" onclick="resolveEsc('${escHtml(e.id)}', false)">Deny</button>
-          </div>
-        </div>
-      `).join('') : '<div class="empty">No pending escalations. Aligned actions are auto-approving cleanly.</div>';
+      renderApprovals(escs.escalations);
     }
 
     const obsList = browserObs.observations || [];
@@ -2018,7 +1416,7 @@ async function refreshAll() {
             DOM elements: ${o.element_count} / Screenshot: ${o.has_screenshot ? 'cached (' + escHtml(o.capture_sha256.slice(0,8)) + ')' : 'none'}
           </div>
         </div>
-      `).join('') + `</div>` : '<div class="empty">No active browser snapshots or captures cached (90s ephemeral TTL).</div>';
+      `).join('') + `</div>` : '<div class="empty">No active sessions.</div>';
     }
 
     agentsCache = agents.agents || [];
@@ -2070,21 +1468,49 @@ async function refreshAll() {
       auditCache = entries;
       renderAudit();
     }
+
+    if (!connected) {
+      localStorage.setItem(tokenKey, token);
+      tokenInput.value = '';
+      connected = true;
+      get('gate').hidden = true;
+      get('workspace').hidden = false;
+      showSection();
+    }
+    get('status-pill').textContent = 'Connected';
+    get('status-pill').classList.remove('stale');
   } catch (err) {
-    document.getElementById('status-pill').textContent = 'Auth required';
-    document.getElementById('status-pill').className = 'pill';
+    if (!connected || err.status === 401 || err.status === 403) {
+      if (connected) {
+        localStorage.removeItem(tokenKey);
+        location.reload();
+        return;
+      }
+      token = '';
+      if (err.status === 401 || err.status === 403) localStorage.removeItem(tokenKey);
+      get('auth-error').textContent = err.status === 401 || err.status === 403
+        ? 'Check your admin token and try again.' : 'Could not connect. Check that the hub is running.';
+    } else {
+      get('status-pill').textContent = 'Reconnecting';
+      get('status-pill').classList.add('stale');
+      get('notice').textContent = 'The hub could not refresh. You’re seeing the last update.';
+    }
   } finally {
     refreshInFlight = false;
+    get('refresh').disabled = get('connect').disabled = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      refreshAll();
+    }
   }
 }
 
-if (tokenInput.value && !document.hidden) refreshAll();
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && tokenInput.value) refreshAll();
-});
-setInterval(() => {
-  if (!document.hidden && tokenInput.value) refreshAll();
-}, 10000);
+function refreshVisible() {
+  if (!document.hidden && token) refreshAll();
+}
+refreshVisible();
+document.addEventListener('visibilitychange', refreshVisible);
+setInterval(refreshVisible, 10000);
 </script>
 </body>
 </html>
