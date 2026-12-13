@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import html
 import json
 import os
 import secrets
@@ -63,7 +62,7 @@ from .touchid import (
 )
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 from .upstreams import UpstreamManager
-from .web_ui import DASHBOARD_HTML
+from .web_ui import DASHBOARD_HTML, oauth_result
 
 
 def load_or_create_admin_token(token_path: Path, env_var: str = "SIGNET_ADMIN_TOKEN") -> str:
@@ -890,21 +889,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
         def _handle_oauth_callback(self, qs: dict[str, list[str]]) -> None:
             def render_result(title: str, detail: str, ok: bool) -> None:
-                color = "#3fb950" if ok else "#f85149"
-                body = (
-                    "<!doctype html><html><head><meta charset='utf-8'><title>Agent Signet OAuth</title>"
-                    "<style>body{font-family:-apple-system,sans-serif;background:#0d1117;color:#e6edf3;display:grid;"
-                    "place-items:center;min-height:100vh;margin:0}.box{max-width:480px;background:#161b22;"
-                    "border:1px solid #30363d;border-radius:10px;padding:24px;text-align:center}"
-                    f"h1{{font-size:18px;margin:0 0 10px;color:{color}}}p{{color:#8b949e;font-size:14px}}"
-                    "a{color:#58a6ff;text-decoration:none}</style></head><body><div class='box'>"
-                    f"<h1>{html.escape(title)}</h1><p>{html.escape(detail)}</p>"
-                    "<p><a href='/'>Return to Agent Signet Control Plane</a></p></div>"
-                    "<script>try{if(window.opener){window.opener.postMessage({type:'signet-oauth-complete',ok:"
-                    + ("true" if ok else "false")
-                    + "}, '*');}}catch(e){}</script></body></html>"
-                )
-                self._send_html(200 if ok else 400, body)
+                self._send_html(200 if ok else 400, oauth_result(title, detail, ok))
 
             err = (qs.get("error") or [""])[0].strip()
             if err:

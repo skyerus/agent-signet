@@ -1,13 +1,13 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img alt="Agent Signet" src="assets/logo-dark.svg" width="260">
+  <img alt="Agent Signet" src="assets/logo-dark.svg" width="242">
 </picture>
 
 [![CI](https://github.com/skyerus/agent-signet/actions/workflows/ci.yml/badge.svg)](https://github.com/skyerus/agent-signet/actions/workflows/ci.yml)
-![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-11151b?style=flat-square&labelColor=0b0e12)
-![Zero dependencies](https://img.shields.io/badge/dependencies-zero-11151b?style=flat-square&labelColor=0b0e12)
-![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-11151b?style=flat-square&labelColor=0b0e12)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-363638?style=flat-square&labelColor=141415)
+![Zero dependencies](https://img.shields.io/badge/dependencies-zero-363638?style=flat-square&labelColor=141415)
+![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-363638?style=flat-square&labelColor=141415)
 
 **Self-hosted credential vault and conversation-grounded alignment judge for AI agents.**
 
@@ -15,7 +15,12 @@ Connect your accounts once, keep every agent sandbox secretless, and judge every
 
 [Demo](https://youtu.be/p3QSWl3HXeA) · [Quickstart](#quickstart) · [Pillars](#the-three-pillars) · [Architecture](#architecture) · [Control Plane](#web-control-plane) · [Tests](#running-tests)
 
-[![Watch the 42-second Agent Signet demo](assets/demo-video.png)](https://youtu.be/p3QSWl3HXeA)
+<a href="https://youtu.be/p3QSWl3HXeA">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+    <img alt="Watch the 42-second Agent Signet demo" src="assets/demo-video.png">
+  </picture>
+</a>
 
 ---
 
@@ -93,12 +98,14 @@ Eighteen built-in manifests live in `integrations/`: `google-workspace`, `google
 
 ## Web Control Plane
 
-Open **`http://localhost:8787/`** in your **personal browser** (never in an agent-controlled browser) and authenticate with your mode-`0600` `admin.token`.
+Open **`http://localhost:8787/`** in your **personal browser** (never in an agent-controlled browser) and connect with your mode-`0600` `admin.token`. On a shared computer, choose **Hub → Disconnect** when you finish.
 
-- **Account onboarding.** Connect OAuth2 PKCE or API-key accounts directly into the encrypted SQLite Vault (`/admin/api/oauth/start` and `/oauth/callback`). Built-in presets cover Gmail, GitHub, FreeAgent, Slack, Linear, and custom providers. Raw tokens never touch agent configs.
-- **Owner Touch ID Passkey Lock & Policy Sealing.** Click **+ Enroll Touch ID Passkey** (or run `agent-signet owner-key enroll`) to lock all sensitive Hub mutations (`grants`, `hard_confirm`, protection tiers, Touch ID keys, and integration manifests) behind a hardware Touch ID / WebAuthn ES256 signature (`HTTP 428 owner_touchid_required`). Every signed change also cryptographically seals the agent's policy row (`policy_sig_hex`) so direct SQLite tampering fails closed (`policy_tamper_detected`).
-- **Live judge switcher.** Change between `agy-cli`, `codex-cli`, `claude-cli`, `ollama`, and API providers with no restart, and run live alignment and browser-judge probes.
-- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, switch agent protection tiers (`unverified` / `standard` / `isolated`), edit per-account `hard_confirm` rules, rotate or revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Peer Network*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
+**Approvals** opens first. For an agent configured with `hub_hold`, review the agent, tool, parameters and reason. **Approve** or **Deny** applies to that request only. **Request details** shows the request ID and exact arguments.
+
+- **Activity** shows recent decisions. Expand an entry for the reason, event type, tier and latency.
+- **Agents** lets you review account access, edit grants, switch protection tiers (`unverified` / `standard` / `isolated`), enroll an **Owner Touch ID Passkey** (`+ Enroll Touch ID Passkey`), seal policies against direct SQLite tampering (`policy_sig_hex`), and revoke tokens.
+- **Add account** connects OAuth2 PKCE or API-key accounts to the encrypted vault.
+- **Hub** includes the overview, integrations, network, browser sessions and alignment judge. Switch providers or test a judge without restarting the hub.
 - **Agent network peers (`mcp:peer/<id>`).** Register remote workstations, VMs, or specialist agents with capability traits (`macos`, `xcode`, `ios-sim`, `gpu`), live heartbeat status, and one-click per-agent access toggles. Authorized agents discover online peers by trait through `signet_search` or `signet.peers()` and invoke `peer_rpc` / HTTP MCP bridges through Signet's existing RBAC and Alignment Judge.
 
 ```bash
