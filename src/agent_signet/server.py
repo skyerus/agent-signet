@@ -619,6 +619,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     peers_list = [self._format_peer_for_admin(p, agents_list) for p in raw_peers]
                     pending_escs = ctx.store.list_escalations(status="pending")
                     obs_summaries = ctx.browser.observations.list_summaries()
+                    owner_keys_all = ctx.store.list_owner_touchid_keys(active_only=False)
+                    owner_keys_active = [k for k in owner_keys_all if k["active"]]
                     self._send_json(
                         200,
                         {
@@ -644,6 +646,11 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             },
                             "escalations": {"escalations": pending_escs},
                             "agents": {"agents": agents_list},
+                            "owner_keys": {
+                                "owner_policy_lock_active": bool(owner_keys_active),
+                                "passkey_credential_ids": [k["credential_id"] for k in owner_keys_active if k.get("credential_id")],
+                                "keys": owner_keys_all,
+                            },
                             "peers": {"peers": peers_list},
                             "integrations": {
                                 "integrations": integrations_list,
@@ -2289,15 +2296,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 reason: str,
             ) -> tuple[bool, str, str, str]:
                 """
-                Gate sensitive Hub admin mutations with Owner Touch ID when ≥1 owner key is enrolled.
-                Returns `(authorized, matched_key_id, verified_sig_hex, verified_nonce)`.
+                Gate sensitive Hub admin mutations with Owner Touch ID (CLI or Browser WebAuthn Passkey)
+                when ≥1 owner key is enrolled.
+                Returns `(authorized, matched_key_id, verified_sig_hex, seal_nonce)`.
                 """
                 owner_keys = ctx.store.list_owner_touchid_keys(active_only=True)
                 if not owner_keys:
                     return True, "", "", ""
                 cid = str(body.get("owner_challenge_id") or "").strip()
                 sig = str(body.get("owner_signature_hex") or "").strip()
-                if not cid or not sig:
+                wa = body.get("owner_webauthn") if isinstance(body.get("owner_webauthn"), dict) else None
+                if not cid or (not sig and not wa):
                     ch = ctx.owner_challenges.create(
                         action=action,
                         target_id=target_id,
@@ -2311,28 +2320,37 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             "decision": "owner_touchid_required",
                             "reason": reason,
                             "challenge": ch.to_public_dict(),
+                            "passkey_credential_ids": [k["credential_id"] for k in owner_keys if k.get("credential_id")],
                         },
                     )
                     return False, "", "", ""
-                ok, msg, ch, key_id = ctx.owner_challenges.verify_and_consume(
+                ok, msg, ch, key_id, verified_sig, seal_nonce = ctx.owner_challenges.verify_and_consume(
                     challenge_id=cid,
                     action=action,
                     target_id=target_id,
                     expected_payload_fn=payload_fn,
                     signature_der_hex=sig,
+                    webauthn=wa,
                     owner_keys=owner_keys,
                 )
                 if not ok or ch is None:
                     ctx.store.record_audit("admin", "owner_policy_auth_denied", f"{action}:{target_id}", "deny", msg, "owner_touchid_rejected", 0)
                     self._send_json(403, {"ok": False, "error": msg})
                     return False, "", "", ""
-                return True, key_id, sig, ch.nonce
+                return True, key_id, verified_sig, seal_nonce
 
             if path == "/admin/api/owner-keys":
                 # First owner key enrolls via admin.token; subsequent owner keys require an existing Owner Touch ID signature.
                 pubkey_hex = str(body.get("pubkey_hex") or "").strip().lower()
                 label = str(body.get("label") or "").strip()
-                body_sha = hashlib.sha256(json.dumps({"pubkey_hex": pubkey_hex, "label": label}, sort_keys=True).encode("utf-8")).hexdigest()
+                credential_id = str(body.get("credential_id") or "").strip()
+                key_type = str(body.get("key_type") or ("webauthn_passkey" if credential_id else "touchid_cli")).strip()
+                body_sha = hashlib.sha256(
+                    json.dumps(
+                        {"pubkey_hex": pubkey_hex, "label": label, "credential_id": credential_id, "key_type": key_type},
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest()
                 ok_auth, _, _, _ = _require_owner_auth(
                     action="enroll_owner_key",
                     target_id="hub",
@@ -2342,11 +2360,16 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if not ok_auth:
                     return
                 try:
-                    rec = ctx.store.register_owner_touchid_key(pubkey_hex, label=label)
+                    rec = ctx.store.register_owner_touchid_key(
+                        pubkey_hex,
+                        label=label,
+                        credential_id=credential_id,
+                        key_type=key_type,
+                    )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
-                ctx.store.record_audit("admin", "owner_key_enrolled", rec["id"], "allow", f"Enrolled Owner Touch ID key {rec['id']} ({label})", "admin", 0)
+                ctx.store.record_audit("admin", "owner_key_enrolled", rec["id"], "allow", f"Enrolled Owner {key_type} key {rec['id']} ({label})", "admin", 0)
                 self._send_json(200, {"key": rec, "owner_policy_lock_active": True})
                 return
 
@@ -2367,7 +2390,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if path == "/admin/api/integrations":
-                clean_manifest = {k: v for k, v in body.items() if k not in ("owner_challenge_id", "owner_signature_hex")}
+                clean_manifest = {k: v for k, v in body.items() if k not in ("owner_challenge_id", "owner_signature_hex", "owner_webauthn")}
                 body_sha = hashlib.sha256(json.dumps(clean_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
                 target_integ = str(clean_manifest.get("id") or "manifest")
                 ok_auth, _, _, _ = _require_owner_auth(

@@ -331,6 +331,108 @@ class TestTouchIdApproval(unittest.TestCase):
         self.assertEqual(tamp_ev["decision"], "deny")
         self.assertEqual(tamp_ev["tier"], "policy_tamper_detected")
 
+    def test_webauthn_passkey_portal_assertion_seals_policy_and_rejects_uv_missing_or_tamper(self):
+        import base64
+        import hashlib
+        import struct
+
+        def b64u(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+        def make_assertion(priv_pem: Path, payload_txt: str, *, origin: str = "http://localhost:8787", rp_id: str = "localhost", flags: int = 0x05, cred_id: str = "cred-passkey-1") -> dict:
+            ch_b64u = b64u(hashlib.sha256(payload_txt.encode("utf-8")).digest())
+            client_raw = json.dumps({"type": "webauthn.get", "challenge": ch_b64u, "origin": origin}).encode("utf-8")
+            auth_data = hashlib.sha256(rp_id.encode("utf-8")).digest() + bytes([flags]) + struct.pack(">I", 1)
+            sig_hex = _openssl_sign_sha256(priv_pem, auth_data + hashlib.sha256(client_raw).digest())
+            return {
+                "credential_id": cred_id,
+                "authenticator_data_b64": b64u(auth_data),
+                "client_data_json_b64": b64u(client_raw),
+                "signature_hex": sig_hex,
+            }
+
+        wa_dir = self.root / "wa"
+        wa_dir.mkdir()
+        pk_priv, pk_pub = _openssl_generate_p256_keypair(wa_dir)
+
+        # 1. Enroll WebAuthn Browser Passkey as Owner Key
+        st_enr, enr = self._post(
+            "/admin/api/owner-keys",
+            {"pubkey_hex": pk_pub, "credential_id": "cred-passkey-1", "key_type": "webauthn_passkey", "label": "Chrome Touch ID"},
+            admin=True,
+        )
+        self.assertEqual(st_enr, 200, enr)
+        self.assertEqual(enr["key"]["credential_id"], "cred-passkey-1")
+
+        # 2. Request grant edit -> HTTP 428 includes passkey_credential_ids
+        new_grants = [{"integration": "demo-mail", "instance": "work", "hard_confirm": ["delete_permanently"]}]
+        st_428, b428 = self._post("/admin/api/agents/mac-agent/grants", {"grants": new_grants}, admin=True)
+        self.assertEqual(st_428, 428, b428)
+        self.assertEqual(b428["passkey_credential_ids"], ["cred-passkey-1"])
+        ch = b428["challenge"]
+
+        # 3. Missing UV (Touch ID) flag (0x01 only) -> rejected 403
+        no_uv = make_assertion(pk_priv, ch["payload_to_sign"], flags=0x01)
+        st_nouv, _ = self._post(
+            "/admin/api/agents/mac-agent/grants",
+            {"grants": new_grants, "owner_challenge_id": ch["challenge_id"], "owner_webauthn": no_uv},
+            admin=True,
+        )
+        self.assertEqual(st_nouv, 403)
+
+        # 4. Insecure non-localhost HTTP origin -> rejected 403
+        bad_orig = make_assertion(pk_priv, ch["payload_to_sign"], origin="http://evil.example.com", rp_id="evil.example.com")
+        st_orig, _ = self._post(
+            "/admin/api/agents/mac-agent/grants",
+            {"grants": new_grants, "owner_challenge_id": ch["challenge_id"], "owner_webauthn": bad_orig},
+            admin=True,
+        )
+        self.assertEqual(st_orig, 403)
+
+        # 5. Valid WebAuthn Passkey assertion -> 200 OK & seals policy with webauthn: nonce
+        good_wa = make_assertion(pk_priv, ch["payload_to_sign"])
+        st_ok, ok_body = self._post(
+            "/admin/api/agents/mac-agent/grants",
+            {"grants": new_grants, "owner_challenge_id": ch["challenge_id"], "owner_webauthn": good_wa},
+            admin=True,
+        )
+        self.assertEqual(st_ok, 200, ok_body)
+        self.assertTrue(ok_body["agent"]["policy_sig_nonce"].startswith("webauthn:"))
+
+        # 6. Sealed policy passes normal read evaluation
+        st_read, read_ev = self._post(
+            "/v1/evaluate",
+            {
+                "tool_name": "demo-mail__work__list_messages",
+                "tool_args": {},
+                "conversation_id": "conv-wa",
+                "user_messages": ["List messages"],
+            },
+        )
+        self.assertEqual(st_read, 200)
+        self.assertEqual(read_ev["decision"], "allow")
+
+        # 7. Direct SQLite tamper on WebAuthn-sealed row -> fails closed!
+        with self.ctx.store._lock:
+            self.ctx.store._conn.execute(
+                "UPDATE agents SET assurance_tier = 'isolated' WHERE id = ?",
+                ("mac-agent",),
+            )
+            self.ctx.store._conn.commit()
+            self.ctx.store._agent_auth_cache.clear()
+        st_tamp, tamp_ev = self._post(
+            "/v1/evaluate",
+            {
+                "tool_name": "demo-mail__work__delete_permanently",
+                "tool_args": {"id": "msg_1"},
+                "conversation_id": "conv-wa",
+                "user_messages": ["Delete msg_1"],
+            },
+        )
+        self.assertEqual(st_tamp, 200)
+        self.assertEqual(tamp_ev["decision"], "deny")
+        self.assertEqual(tamp_ev["tier"], "policy_tamper_detected")
+
 
 if __name__ == "__main__":
     unittest.main()
