@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS owner_touchid_keys (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL DEFAULT '',
     pubkey_hex TEXT NOT NULL,
+    credential_id TEXT NOT NULL DEFAULT '',
+    key_type TEXT NOT NULL DEFAULT 'touchid_cli',
     active INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL
 );
@@ -228,6 +230,11 @@ class SignetStore:
         # Migrate legacy tier names to the canonical unverified / standard / isolated ladder
         self._conn.execute("UPDATE agents SET assurance_tier = 'standard' WHERE assurance_tier = 'sandboxed_workstation'")
         self._conn.execute("UPDATE agents SET assurance_tier = 'isolated' WHERE assurance_tier = 'isolated_host'")
+        own_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(owner_touchid_keys)").fetchall()}
+        if "credential_id" not in own_cols:
+            self._conn.execute("ALTER TABLE owner_touchid_keys ADD COLUMN credential_id TEXT NOT NULL DEFAULT ''")
+        if "key_type" not in own_cols:
+            self._conn.execute("ALTER TABLE owner_touchid_keys ADD COLUMN key_type TEXT NOT NULL DEFAULT 'touchid_cli'")
 
     def close(self) -> None:
         with self._lock:
@@ -574,35 +581,57 @@ class SignetStore:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def register_owner_touchid_key(self, pubkey_hex: str, label: str = "") -> dict[str, Any]:
+    def register_owner_touchid_key(
+        self,
+        pubkey_hex: str,
+        label: str = "",
+        *,
+        credential_id: str = "",
+        key_type: str = "touchid_cli",
+    ) -> dict[str, Any]:
         clean_hex = pubkey_hex.strip().lower()
         if len(clean_hex) != 130 or not clean_hex.startswith("04"):
             raise ValueError("pubkey_hex must be an uncompressed 65-byte P-256 public key (130 hex chars starting with 04).")
         bytes.fromhex(clean_hex)
         key_id = "own_" + uuid.uuid4().hex[:12]
         now = time.time()
+        clean_cred = (credential_id or "").strip()
+        clean_type = (key_type or "touchid_cli").strip() or "touchid_cli"
         with self._lock:
             self._conn.execute(
-                "INSERT INTO owner_touchid_keys (id, label, pubkey_hex, active, created_at) VALUES (?, ?, ?, 1, ?)",
-                (key_id, label.strip(), clean_hex, now),
+                "INSERT INTO owner_touchid_keys (id, label, pubkey_hex, credential_id, key_type, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (key_id, label.strip(), clean_hex, clean_cred, clean_type, now),
             )
             self._conn.commit()
-        return {"id": key_id, "label": label.strip(), "pubkey_hex": clean_hex, "active": True, "created_at": now}
+        return {
+            "id": key_id,
+            "label": label.strip(),
+            "pubkey_hex": clean_hex,
+            "credential_id": clean_cred,
+            "key_type": clean_type,
+            "active": True,
+            "created_at": now,
+        }
 
     def list_owner_touchid_keys(self, *, active_only: bool = True) -> list[dict[str, Any]]:
         where = "WHERE active = 1" if active_only else ""
         with self._lock:
             rows = self._conn.execute(f"SELECT * FROM owner_touchid_keys {where} ORDER BY created_at DESC").fetchall()
-        return [
-            {
-                "id": r["id"],
-                "label": r["label"],
-                "pubkey_hex": r["pubkey_hex"],
-                "active": bool(r["active"]),
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rkeys = r.keys()
+            out.append(
+                {
+                    "id": r["id"],
+                    "label": r["label"],
+                    "pubkey_hex": r["pubkey_hex"],
+                    "credential_id": r["credential_id"] if "credential_id" in rkeys and r["credential_id"] else "",
+                    "key_type": r["key_type"] if "key_type" in rkeys and r["key_type"] else "touchid_cli",
+                    "active": bool(r["active"]),
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
 
     def revoke_owner_touchid_key(self, key_id: str) -> bool:
         with self._lock:

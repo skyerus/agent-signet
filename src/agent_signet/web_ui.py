@@ -945,7 +945,12 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="sec-head">
       <span class="sec-kicker">06 / Access control</span>
       <h2>Scoped agents</h2>
-      <p class="sec-desc">Binary per-account grants and active escalation policies.</p>
+      <p class="sec-desc">Binary per-account grants, protection tiers, and Touch ID policy lock.</p>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px;">
+        <span id="owner-lock-pill" class="tag cap">Policy lock: checking...</span>
+        <button type="button" class="subtle" onclick="enrollOwnerPasskey()">+ Enroll Touch ID Passkey</button>
+      </div>
+      <div id="owner-lock-msg" class="empty" style="margin-top:6px;"></div>
     </div>
     <div class="sec-body">
       <div id="agents-list" class="empty">—</div>
@@ -1111,11 +1116,179 @@ function saveToken() {
   refreshAll();
 }
 
+function bufToB64Url(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+}
+
+function b64UrlToBuf(str) {
+  const s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(s + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}
+
+function bufToHex(buf) {
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function extractP256PubkeyHex(spkiBuf) {
+  const bytes = new Uint8Array(spkiBuf);
+  if (bytes.length < 65 || bytes[bytes.length - 65] !== 0x04) {
+    throw new Error('Passkey did not return an uncompressed NIST P-256 public key.');
+  }
+  return bufToHex(bytes.slice(bytes.length - 65));
+}
+
+async function signOwnerChallengeWithPasskey(challenge, credentialIds) {
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    throw new Error('WebAuthn Passkeys are not supported in this browser.');
+  }
+  if (window.location.hostname === '127.0.0.1') {
+    const loc = `http://localhost:${window.location.port || '8787'}${window.location.pathname}`;
+    throw new Error(`Open ${loc} (localhost instead of 127.0.0.1) to sign with browser Touch ID Passkeys.`);
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(challenge.payload_to_sign));
+  const allowCredentials = (credentialIds || []).filter(Boolean).map(id => ({
+    type: 'public-key',
+    id: b64UrlToBuf(id),
+  }));
+  const assertion = await navigator.credentials.get({
+    publicKey: {
+      challenge: digest,
+      rpId: window.location.hostname,
+      allowCredentials,
+      userVerification: 'required',
+      timeout: 60000,
+    },
+  });
+  if (!assertion || !assertion.response) throw new Error('Touch ID Passkey confirmation was cancelled.');
+  return {
+    credential_id: bufToB64Url(assertion.rawId),
+    authenticator_data_b64: bufToB64Url(assertion.response.authenticatorData),
+    client_data_json_b64: bufToB64Url(assertion.response.clientDataJSON),
+    signature_hex: bufToHex(assertion.response.signature),
+  };
+}
+
+let ownerKeysState = { owner_policy_lock_active: false, passkey_credential_ids: [], keys: [] };
+
+async function enrollOwnerPasskey() {
+  const msgEl = document.getElementById('owner-lock-msg');
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    msgEl.textContent = 'WebAuthn Passkeys are unavailable in this browser.';
+    return;
+  }
+  if (window.location.hostname === '127.0.0.1') {
+    const loc = `http://localhost:${window.location.port || '8787'}${window.location.pathname}`;
+    msgEl.innerHTML = `Browser Passkeys require <code>localhost</code>: <a href="${escHtml(loc)}">Switch to ${escHtml(loc)}</a>`;
+    return;
+  }
+  msgEl.textContent = 'Waiting for Touch ID Passkey enrollment...';
+  try {
+    const randUser = crypto.getRandomValues(new Uint8Array(16));
+    const randChallenge = crypto.getRandomValues(new Uint8Array(32));
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        rp: { name: 'Agent Signet Hub', id: window.location.hostname },
+        user: { id: randUser, name: 'owner@agent-signet', displayName: 'Agent Signet Owner' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          userVerification: 'required',
+          residentKey: 'preferred',
+        },
+        challenge: randChallenge,
+        timeout: 60000,
+      },
+    });
+    if (!cred || !cred.response || typeof cred.response.getPublicKey !== 'function') {
+      throw new Error('Browser did not return a P-256 public key.');
+    }
+    const spki = cred.response.getPublicKey();
+    if (!spki) throw new Error('Empty SPKI public key from authenticator.');
+    const pubkey_hex = extractP256PubkeyHex(spki);
+    const credential_id = bufToB64Url(cred.rawId);
+    const res = await api('/admin/api/owner-keys', {
+      method: 'POST',
+      body: JSON.stringify({
+        pubkey_hex,
+        credential_id,
+        key_type: 'webauthn_passkey',
+        label: `Browser Passkey (${navigator.platform || 'Touch ID'})`,
+      }),
+    });
+    msgEl.textContent = `Enrolled Touch ID Passkey ${res.key.id}. Policy edits now confirm via browser Touch ID.`;
+    await refreshAll();
+  } catch (err) {
+    msgEl.textContent = 'Passkey error: ' + err.message;
+  }
+}
+
+async function setAgentTier(sel) {
+  const id = sel.dataset.agentId;
+  const tier = sel.value;
+  const msgEl = document.getElementById('owner-lock-msg');
+  msgEl.textContent = `Updating protection tier for ${id}...`;
+  try {
+    await api(`/admin/api/agents/${encodeURIComponent(id)}/assurance-tier`, {
+      method: 'POST',
+      body: JSON.stringify({ assurance_tier: tier }),
+    });
+    msgEl.textContent = `Set ${id} protection tier to ${tier}.`;
+    lastAgentsDigest = '';
+    await refreshAll();
+  } catch (err) {
+    msgEl.textContent = 'Error: ' + err.message;
+    await refreshAll();
+  }
+}
+
+async function sealAgentPolicy(btn) {
+  const id = btn.dataset.agentId;
+  const msgEl = document.getElementById('owner-lock-msg');
+  msgEl.textContent = `Sealing policy for ${id} with Touch ID...`;
+  try {
+    await api(`/admin/api/agents/${encodeURIComponent(id)}/seal-policy`, {
+      method: 'POST',
+      body: '{}',
+    });
+    msgEl.textContent = `Cryptographically sealed policy for ${id}.`;
+    lastAgentsDigest = '';
+    await refreshAll();
+  } catch (err) {
+    msgEl.textContent = 'Error: ' + err.message;
+  }
+}
+
 async function api(path, opts = {}) {
   const token = (tokenInput.value || '').trim();
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
   if (token) headers['Authorization'] = 'Bearer ' + token;
   const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (res.status === 428) {
+    const body = await res.json();
+    if (body && body.decision === 'owner_touchid_required' && body.challenge) {
+      const credIds = body.passkey_credential_ids || ownerKeysState.passkey_credential_ids || [];
+      if (!credIds.length) {
+        throw new Error('Owner Policy Lock requires Touch ID — enroll a Browser Passkey at http://localhost:8787 or use `agent-signet admin-policy` in terminal.');
+      }
+      const webauthn = await signOwnerChallengeWithPasskey(body.challenge, credIds);
+      const parsedBody = opts.body ? JSON.parse(opts.body) : {};
+      const retryBody = Object.assign({}, parsedBody, {
+        owner_challenge_id: body.challenge.challenge_id,
+        owner_webauthn: webauthn,
+      });
+      const retryRes = await fetch(path, Object.assign({}, opts, { headers, body: JSON.stringify(retryBody) }));
+      if (!retryRes.ok) throw new Error(retryRes.status + ' ' + await retryRes.text());
+      return retryRes.json();
+    }
+    throw new Error('428 ' + JSON.stringify(body));
+  }
   if (!res.ok) throw new Error(res.status + ' ' + await res.text());
   return res.json();
 }
@@ -1450,6 +1623,8 @@ function renderAgents() {
           <strong>${escHtml(a.id)}</strong>
           <span>${escHtml(a.name)}</span>
           <span class="tag ${a.active ? 'allow' : 'deny'}">${a.active ? 'active' : 'revoked'}</span>
+          <span class="tag ${a.assurance_tier === 'isolated' ? 'allow' : (a.assurance_tier === 'standard' ? 'cap' : 'deny')}">tier: ${escHtml(a.assurance_tier || 'isolated')}</span>
+          ${a.policy_sig_hex ? '<span class="tag allow">sealed</span>' : ''}
           <span>escalation: <code>${escHtml(a.escalation_mode)}</code></span>
           <span>strict lease: <code>${a.enforce_lease}</code></span>
           <span><code>${grants.length}</code> ${grants.length === 1 ? 'account' : 'accounts'}</span>
@@ -1475,8 +1650,14 @@ function renderAgents() {
             return `<div class="grant-note"><code>mcp:${escHtml(target)}</code> ${parts.join(' ')}</div>`;
           }).join('')}
           ${a.active ? `
-            <div class="row" style="margin-top:12px;">
+            <div class="row" style="margin-top:12px;flex-wrap:wrap;gap:8px;align-items:center;">
               <button data-agent-id="${escHtml(a.id)}" onclick="openGrantEditor(this)">Edit grants</button>
+              <select data-agent-id="${escHtml(a.id)}" onchange="setAgentTier(this)" aria-label="Protection tier" style="width:auto;padding:5px 8px;font-size:12px;">
+                <option value="unverified" ${a.assurance_tier === 'unverified' ? 'selected' : ''}>unverified</option>
+                <option value="standard" ${a.assurance_tier === 'standard' ? 'selected' : ''}>standard</option>
+                <option value="isolated" ${(a.assurance_tier || 'isolated') === 'isolated' ? 'selected' : ''}>isolated</option>
+              </select>
+              ${ownerKeysState.owner_policy_lock_active ? `<button class="subtle" data-agent-id="${escHtml(a.id)}" onclick="sealAgentPolicy(this)">${a.policy_sig_hex ? 'Re-seal' : 'Seal policy'}</button>` : ''}
               <button class="deny" data-agent-id="${escHtml(a.id)}" onclick="revokeAgent(this)">Revoke token</button>
             </div>
           ` : ''}
@@ -1753,6 +1934,19 @@ async function refreshAll() {
     const upstreams = overview.upstreams || { upstreams: [] };
     const audit = overview.audit || { entries: [] };
     const browserObs = overview.browser_observations || { observations: [] };
+    ownerKeysState = overview.owner_keys || { owner_policy_lock_active: false, passkey_credential_ids: [], keys: [] };
+    const lockPill = document.getElementById('owner-lock-pill');
+    if (lockPill) {
+      const activeCount = (ownerKeysState.keys || []).filter(k => k.active).length;
+      const passkeyCount = (ownerKeysState.passkey_credential_ids || []).length;
+      if (ownerKeysState.owner_policy_lock_active) {
+        lockPill.className = 'tag allow';
+        lockPill.textContent = `Touch ID locked (${activeCount} key${activeCount === 1 ? '' : 's'}, ${passkeyCount} passkey${passkeyCount === 1 ? '' : 's'})`;
+      } else {
+        lockPill.className = 'tag escalate';
+        lockPill.textContent = 'Policy lock: unlocked (enroll Touch ID Passkey)';
+      }
+    }
 
     const pill = document.getElementById('status-pill');
     pill.textContent = `Connected / ${health.judge_provider}${health.judge_model ? ' (' + health.judge_model + ')' : ''}`;
