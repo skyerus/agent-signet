@@ -30,6 +30,10 @@ import urllib.request
 import uuid
 from typing import Any
 
+from agent_signet.http_pool import HTTPConnectionPool
+
+_HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
+
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
 DOCS_API = "https://docs.googleapis.com/v1"
@@ -512,10 +516,15 @@ def _google_request(
         data = json.dumps(body).encode("utf-8")
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(clean_url, data=data, headers=headers, method=method.upper())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-        return int(resp.status), resp_headers, resp.read()
+    resp = _HTTP_POOL.request(
+        clean_url,
+        method=method.upper(),
+        headers=headers,
+        body=data,
+        timeout=timeout,
+    )
+    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+    return int(resp.status), resp_headers, resp.body
 
 
 def _google_json(

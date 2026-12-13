@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import hmac
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -49,7 +52,7 @@ from .oauth_onboarding import (
     resolve_oauth_client_credentials,
     save_oauth_client_credentials,
 )
-from .policy import evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address
+from .policy import _grant_matches_address, evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .ssh_cert import (
@@ -69,6 +72,16 @@ from .touchid import (
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 from .upstreams import UpstreamManager
 from .web_ui import DASHBOARD_HTML, oauth_result
+
+_DASHBOARD_BYTES = DASHBOARD_HTML.encode("utf-8")
+_DASHBOARD_GZIP = gzip.compress(_DASHBOARD_BYTES, compresslevel=6)
+_DASHBOARD_ETAG = '"' + hashlib.sha256(_DASHBOARD_BYTES).hexdigest()[:16] + '"'
+
+
+class _FastThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def load_or_create_admin_token(token_path: Path, env_var: str = "SIGNET_ADMIN_TOKEN") -> str:
@@ -196,9 +209,26 @@ class SignetContext:
         self.owner_challenges = OwnerPolicyChallengeManager()
         self.ssh_ca = SSHRootCA(data_dir)
         self.ssh_certs = SSHCertManager(self.ssh_ca)
+        self._policy_sig_lock = threading.Lock()
         self._policy_sig_cache: dict[tuple[Any, ...], bool] = {}
+        self._host_key_lock = threading.Lock()
+        self._host_key_cache: dict[str, bytes] = {}
+        self._tools_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="signet-tools")
         self.oauth_flows = OAuthFlowStore()
         self.escalation_timeout = escalation_timeout_seconds
+
+    def host_key_for_bearer(self, raw_token: str) -> bytes:
+        """Cached domain-separated host signing key derivation per bearer token."""
+        with self._host_key_lock:
+            cached = self._host_key_cache.get(raw_token)
+            if cached is not None:
+                return cached
+        key = self.secret_box.host_key(hash_token(raw_token))
+        with self._host_key_lock:
+            if len(self._host_key_cache) > 256:
+                self._host_key_cache.clear()
+            self._host_key_cache[raw_token] = key
+        return key
 
     def verify_agent_policy_integrity(self, agent: dict[str, Any]) -> tuple[bool, str]:
         """Verify persisted policy signature against enrolled Owner Touch ID keys (cached by exact content)."""
@@ -209,7 +239,7 @@ class SignetContext:
         require_all = bool(self.store.get_setting("require_signed_policies", False))
         if not sig_hex and not require_all:
             return True, ""
-        grants_canon = json.dumps(agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        grants_canon = self.store.cached_agent_grants_canon(agent)
         cache_key = (
             str(agent["id"]),
             str(agent.get("assurance_tier") or ""),
@@ -219,14 +249,15 @@ class SignetContext:
             str(agent.get("policy_sig_nonce") or ""),
             tuple(str(k.get("pubkey_hex") or "") for k in owner_keys),
         )
-        cached = self._policy_sig_cache.get(cache_key)
-        if cached is True:
-            return True, ""
+        with self._policy_sig_lock:
+            if self._policy_sig_cache.get(cache_key) is True:
+                return True, ""
         ok, reason = verify_sealed_agent_policy(agent, owner_keys)
         if ok:
-            if len(self._policy_sig_cache) > 512:
-                self._policy_sig_cache.clear()
-            self._policy_sig_cache[cache_key] = True
+            with self._policy_sig_lock:
+                if len(self._policy_sig_cache) > 512:
+                    self._policy_sig_cache.clear()
+                self._policy_sig_cache[cache_key] = True
             return True, ""
         return False, reason
 
@@ -249,6 +280,7 @@ class SignetContext:
         return new_cfg
 
     def close(self) -> None:
+        self._tools_pool.shutdown(wait=False)
         self.judge.close()
         self.upstreams.shutdown()
         self.store.close()
@@ -257,6 +289,8 @@ class SignetContext:
 def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServer:
     class SignetHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+        timeout = 60.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             if os.environ.get("SIGNET_QUIET") == "1" or os.environ.get("AGENT_HUB_QUIET") == "1":
@@ -283,7 +317,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             proofs = self.headers.get_all(HOST_PROOF_HEADER) or []
             if not proofs:
                 return body, ""
-            key = ctx.secret_box.host_key(hash_token(self._bearer_token()))
+            key = ctx.host_key_for_bearer(self._bearer_token())
             proof = verify_proof(key, path, raw, proofs[0]) if len(proofs) == 1 else None
             if proof and ctx.store.claim_host_nonce(*proof):
                 return body, proof[0]
@@ -294,11 +328,20 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             ctx.store.record_audit(agent_id, "evaluate", target, "deny", reason, "unverified_intent", 0)
             self._send_json(200, {"decision": "deny", "tier": "unverified_intent", "reason": reason})
 
+        def _accepts_gzip(self) -> bool:
+            return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
         def _send_json(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+            use_gzip = len(body) >= 2048 and self._accepts_gzip()
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=5)
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -469,9 +512,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         return True
             return False
 
-        def _format_peer_for_agent(self, peer: dict[str, Any], *, agent_id: str) -> dict[str, Any]:
-            cached = ctx.store.get_cached_tools(f"peer/{peer['id']}", max_age_seconds=0) or []
-            tool_names = [str(t.get("name") or "") for t in cached if isinstance(t, dict) and t.get("name")]
+        def _format_peer_for_agent(
+            self,
+            peer: dict[str, Any],
+            *,
+            agent_id: str,
+            tool_names_map: dict[str, list[str]] | None = None,
+        ) -> dict[str, Any]:
+            uid = f"peer/{peer['id']}"
+            if tool_names_map is not None:
+                tool_names = list(tool_names_map.get(uid) or ())
+            else:
+                cached = ctx.store.get_cached_tools(uid, max_age_seconds=0) or []
+                tool_names = [str(t.get("name") or "") for t in cached if isinstance(t, dict) and t.get("name")]
             return {
                 "id": peer["id"],
                 "scope": peer["scope"],
@@ -490,9 +543,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 "tools": tool_names,
             }
 
-        def _format_peer_for_admin(self, peer: dict[str, Any], agents_list: list[dict[str, Any]]) -> dict[str, Any]:
-            cached = ctx.store.get_cached_tools(f"peer/{peer['id']}", max_age_seconds=0) or []
-            tool_names = [str(t.get("name") or "") for t in cached if isinstance(t, dict) and t.get("name")]
+        def _format_peer_for_admin(
+            self,
+            peer: dict[str, Any],
+            agents_list: list[dict[str, Any]],
+            *,
+            tool_names_map: dict[str, list[str]] | None = None,
+        ) -> dict[str, Any]:
+            uid = f"peer/{peer['id']}"
+            if tool_names_map is not None:
+                tool_names = list(tool_names_map.get(uid) or ())
+            else:
+                cached = ctx.store.get_cached_tools(uid, max_age_seconds=0) or []
+                tool_names = [str(t.get("name") or "") for t in cached if isinstance(t, dict) and t.get("name")]
             allowed_agents = [a["id"] for a in agents_list if a.get("active") and self._agent_has_peer_grant(a, peer["id"])]
             return {
                 **peer,
@@ -504,8 +567,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
         def _build_toc_for_agent(self, agent: dict[str, Any]) -> dict[str, Any]:
             accounts: list[dict[str, Any]] = []
             seen_scopes: set[str] = set()
-            upstreams = {u["id"]: u for u in ctx.store.list_upstreams()}
+            sorted_upstreams = sorted((u["id"], u) for u in ctx.store.list_upstreams())
             peers_by_id = {p["id"]: p for p in ctx.store.list_peers()}
+            peer_tools_map = ctx.store.get_all_cached_tool_names("peer/") if peers_by_id else {}
             for g in agent.get("grants") or []:
                 integ = str(g.get("integration") or "").strip()
                 inst = str(g.get("instance") or "*").strip()
@@ -517,7 +581,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         integ, inst = "*", "*"
                     else:
                         continue
-                for uid, up in sorted(upstreams.items()):
+                for uid, up in sorted_upstreams:
                     if uid in seen_scopes:
                         continue
                     u_integ = str(up.get("integration_id") or "")
@@ -538,7 +602,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         accounts.append(entry)
 
             visible_peers = [
-                self._format_peer_for_agent(p, agent_id=agent["id"])
+                self._format_peer_for_agent(p, agent_id=agent["id"], tool_names_map=peer_tools_map)
                 for p in peers_by_id.values()
                 if p["enabled"] and self._agent_has_peer_grant(agent, p["id"])
             ]
@@ -552,7 +616,30 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             qs = parse_qs(parsed.query)
 
             if path == "/":
-                self._send_html(200, DASHBOARD_HTML)
+                if (self.headers.get("If-None-Match") or "").strip() == _DASHBOARD_ETAG:
+                    try:
+                        self.send_response(304)
+                        self.send_header("ETag", _DASHBOARD_ETAG)
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                use_gzip = self._accepts_gzip()
+                body = _DASHBOARD_GZIP if use_gzip else _DASHBOARD_BYTES
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("ETag", _DASHBOARD_ETAG)
+                    self.send_header("Cache-Control", "no-cache")
+                    if use_gzip:
+                        self.send_header("Content-Encoding", "gzip")
+                        self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
 
             if path == "/oauth/callback":
@@ -623,7 +710,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             if path == "/healthz":
                 jcfg = ctx.judge.config
-                peers_list = ctx.store.list_peers()
+                counts = ctx.store.get_health_counts()
                 self._send_json(
                     200,
                     {
@@ -633,12 +720,12 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         "judge_model": jcfg.model,
                         "vision_crosshair": HAS_PIL,
                         "integrations": len(ctx.registry.list_all()),
-                        "accounts": len(ctx.store.list_accounts()),
-                        "upstreams": len(ctx.store.list_upstreams()),
-                        "agents": len(ctx.store.list_agents()),
-                        "peers": len(peers_list),
-                        "peers_online": sum(1 for p in peers_list if p["online"]),
-                        "pending_escalations": len(ctx.store.list_escalations(status="pending")),
+                        "accounts": counts["accounts"],
+                        "upstreams": counts["upstreams"],
+                        "agents": counts["agents"],
+                        "peers": counts["peers"],
+                        "peers_online": counts["peers_online"],
+                        "pending_escalations": counts["pending_escalations"],
                         "browser_observations": len(ctx.browser.observations.list_summaries()),
                     },
                 )
@@ -661,17 +748,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 exclude_self = (qs.get("exclude_self") or ["0"])[0].lower() in ("1", "true", "yes")
                 q_tokens = [tok for tok in q_filter.split() if tok]
 
+                raw_enabled_peers = ctx.store.list_peers(enabled_only=True)
+                peer_tools_map = ctx.store.get_all_cached_tool_names("peer/") if raw_enabled_peers else {}
                 out_peers: list[dict[str, Any]] = []
-                for p in ctx.store.list_peers(enabled_only=True):
+                for p in raw_enabled_peers:
                     if not self._agent_has_peer_grant(agent, p["id"]):
                         continue
                     if online_only and not p["online"]:
                         continue
-                    formatted = self._format_peer_for_agent(p, agent_id=agent["id"])
-                    if exclude_self and formatted["is_self"]:
+                    if exclude_self and p.get("owner_agent_id") == agent["id"]:
                         continue
-                    if trait_filter and trait_filter not in formatted["traits"]:
+                    if trait_filter and trait_filter not in (p.get("traits") or ()):
                         continue
+                    formatted = self._format_peer_for_agent(p, agent_id=agent["id"], tool_names_map=peer_tools_map)
                     if q_tokens:
                         hay = " ".join(
                             [
@@ -702,7 +791,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     upstreams_list = ctx.store.list_upstreams()
                     agents_list = ctx.store.list_agents()
                     raw_peers = ctx.store.list_peers()
-                    peers_list = [self._format_peer_for_admin(p, agents_list) for p in raw_peers]
+                    peer_tools_map = ctx.store.get_all_cached_tool_names("peer/") if raw_peers else {}
+                    peers_list = [self._format_peer_for_admin(p, agents_list, tool_names_map=peer_tools_map) for p in raw_peers]
                     pending_escs = ctx.store.list_escalations(status="pending")
                     obs_summaries = ctx.browser.observations.list_summaries()
                     owner_keys_all = ctx.store.list_owner_touchid_keys(active_only=False)
@@ -813,7 +903,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 if path == "/admin/api/peers":
                     agents_list = ctx.store.list_agents()
-                    peers_list = [self._format_peer_for_admin(p, agents_list) for p in ctx.store.list_peers()]
+                    raw_peers = ctx.store.list_peers()
+                    peer_tools_map = ctx.store.get_all_cached_tool_names("peer/") if raw_peers else {}
+                    peers_list = [self._format_peer_for_admin(p, agents_list, tool_names_map=peer_tools_map) for p in raw_peers]
                     self._send_json(200, {"peers": peers_list})
                     return
                 if path == "/admin/api/escalations":
@@ -1280,29 +1372,21 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             raw_tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
             tool_args = {k: v for k, v in raw_tool_args.items() if k != "toolSummary"}
             capture_sha256 = str(body.get("capture_sha256") or "")
-            lease = ctx.leases.consume(
-                agent["id"],
+            base = tool_name.split("__")[-1]
+            candidate_uris = [
                 f"browser:{tool_name}",
+                f"browser:mcp_riptide_hermes_browser_{base}",
+                f"browser:mcp__riptide_hermes_browser__{base}",
+                f"browser:mcp_cua_driver_{base}",
+                f"browser:mcp__cua_driver__{base}",
+                f"browser:mcp_cua-driver_{base}",
+                f"browser:mcp__cua-driver__{base}",
+            ]
+            lease = ctx.leases.consume_any(
+                agent["id"],
+                candidate_uris,
                 {"tool_args": tool_args, "capture_sha256": capture_sha256},
             )
-            if lease is None:
-                # Also check normalized base tool name (e.g. `chrome_input` vs `mcp_riptide_hermes_browser_chrome_input`)
-                base = tool_name.split("__")[-1]
-                for prefix in (
-                    "mcp_riptide_hermes_browser_",
-                    "mcp__riptide_hermes_browser__",
-                    "mcp_cua_driver_",
-                    "mcp__cua_driver__",
-                    "mcp_cua-driver_",
-                    "mcp__cua-driver__",
-                ):
-                    lease = ctx.leases.consume(
-                        agent["id"],
-                        f"browser:{prefix}{base}",
-                        {"tool_args": tool_args, "capture_sha256": capture_sha256},
-                    )
-                    if lease is not None:
-                        break
             if lease is None:
                 reason = (
                     "No active Signet browser alignment lease for this action and capture "
@@ -1460,24 +1544,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(400, {"error": "session_id and non-empty text/prompts are required."})
                 return
 
-            appended = 0
-            last_entry = None
             try:
-                for idx, txt in enumerate(texts):
-                    seq_arg = (client_seq + idx) if client_seq is not None else None
-                    entry, is_new = ctx.ledger.append(
-                        agent["id"],
-                        session_id,
-                        txt,
-                        turn_id=turn_id,
-                        source=source,
-                        harness=harness,
-                        media_refs=raw_media if idx == len(texts) - 1 else (),
-                        client_seq=seq_arg,
-                    )
-                    last_entry = entry
-                    if is_new:
-                        appended += 1
+                last_entry, appended = ctx.ledger.append_batch(
+                    agent["id"],
+                    session_id,
+                    texts,
+                    turn_id=turn_id,
+                    source=source,
+                    harness=harness,
+                    media_refs=raw_media,
+                    client_seq=client_seq,
+                )
             except PermissionError as exc:
                 ctx.store.record_audit(agent["id"], "intent_append", session_id, "deny", str(exc), "nonhuman_source", 0)
                 self._send_json(403, {"ok": False, "error": str(exc)})
@@ -1777,8 +1854,6 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     user_messages = list(ledger_ctx["user_messages"])
                     conversation_id = ledger_ctx["session_id"]
 
-            merged_trusted_rules = merge_trusted_rules(trusted_user_rules, load_server_trusted_rules(ctx.data_dir))
-
             parsed_addr = parse_tool_address(tool_name)
             if parsed_addr.integration == "peer":
                 peer_row = ctx.store.get_peer(parsed_addr.instance)
@@ -1788,7 +1863,6 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     ctx.store.record_audit(agent["id"], "evaluate", parsed_addr.canonical_uri, "deny", msg, "peer_disabled", latency, tool_args)
                     self._send_json(200, _with_img_meta({"decision": "deny", "tier": "peer_disabled", "reason": msg, "tool_uri": parsed_addr.canonical_uri}))
                     return
-            tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
             policy_ok, tamper_reason = ctx.verify_agent_policy_integrity(agent)
             if not policy_ok:
                 latency = int((time.monotonic() - t0) * 1000)
@@ -1805,6 +1879,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     ),
                 )
                 return
+            has_matching_grant = any(_grant_matches_address(g, parsed_addr) for g in (agent.get("grants") or ()))
+            tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool) if has_matching_grant else None
             assurance_tier = ctx.store.normalize_assurance_tier(agent.get("assurance_tier"))
             policy = evaluate_rbac_and_tier(
                 agent["grants"],
@@ -1911,6 +1987,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     verdict_reason = f"User explicitly confirmed retry of previously blocked action '{uri}'."
                     tier_label = "alignment_judge:heuristic"
                 else:
+                    merged_trusted_rules = merge_trusted_rules(trusted_user_rules, load_server_trusted_rules(ctx.data_dir))
                     verdict = ctx.judge.evaluate(
                         user_messages=[str(m) for m in user_messages],
                         plain_english_policy=_build_judge_policy(policy.plain_english_policy, hard_confirm_retry=is_hc_retry),
@@ -2067,8 +2144,6 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if method == "tools/list":
-                from concurrent.futures import ThreadPoolExecutor
-
                 upstream_filter = str(params.get("upstream") or "").strip().lower()
                 disabled_peers = {p["id"] for p in ctx.store.list_peers() if not p["enabled"]}
                 granted_upstreams: list[dict[str, Any]] = []
@@ -2107,9 +2182,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     for up in granted_upstreams:
                         all_visible.extend(_fetch(up))
                 else:
-                    with ThreadPoolExecutor(max_workers=min(6, len(granted_upstreams))) as pool:
-                        for chunk in pool.map(_fetch, granted_upstreams):
-                            all_visible.extend(chunk)
+                    for chunk in ctx._tools_pool.map(_fetch, granted_upstreams):
+                        all_visible.extend(chunk)
                 self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": all_visible}})
                 return
 
@@ -2118,7 +2192,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 vname = str(params.get("name") or "")
                 args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
                 parsed_addr = parse_tool_address(vname)
-                tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool)
+                has_matching_grant = any(_grant_matches_address(g, parsed_addr) for g in (agent.get("grants") or ()))
+                tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool) if has_matching_grant else None
                 policy = evaluate_rbac_and_tier(
                     agent["grants"], vname, registry=ctx.registry, tool_meta=tool_meta, tool_args=args
                 )
@@ -3109,4 +3184,4 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             self._send_json(404, {"error": "Not found"})
 
-    return ThreadingHTTPServer((host, port), SignetHandler)
+    return _FastThreadingHTTPServer((host, port), SignetHandler)

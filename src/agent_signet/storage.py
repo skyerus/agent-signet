@@ -17,6 +17,7 @@ from .policy import make_upstream_id, split_upstream_id
 
 PEER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 VALID_PEER_TRANSPORTS = frozenset({"none", "http", "peer_rpc", "stdio"})
+_MISSING_SETTING = object()
 
 
 SCHEMA = """
@@ -178,6 +179,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_escalations_status_created ON escalations(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_purchase_mandates_status_created ON purchase_mandates(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_peers_enabled_last_seen ON peers(enabled, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_host_nonces_expires ON host_nonces(expires_at);
 """
 
 
@@ -189,7 +191,14 @@ class SignetStore:
         self._box = secret_box
         self._lock = threading.Lock()
         self._agent_auth_cache: dict[str, dict[str, Any]] = {}
+        self._agent_grants_canon_cache: dict[str, str] = {}
         self._upstream_cache: dict[str, dict[str, Any]] | None = None
+        self._settings_cache: dict[str, Any] = {}
+        self._owner_keys_active_cache: list[dict[str, Any]] | None = None
+        self._account_cache: dict[str, dict[str, Any]] = {}
+        self._recent_nonces: dict[str, int] = {}
+        self._nonce_ops_since_prune: int = 0
+        self._last_nonce_prune: float = 0.0
         self._db_data_version: int | None = None
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -199,6 +208,8 @@ class SignetStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA cache_size=-16000")
+            self._conn.execute("PRAGMA mmap_size=67108864")
             self._conn.executescript(SCHEMA)
             self._migrate_purchase_mandates_locked()
             self._migrate_agents_locked()
@@ -243,6 +254,7 @@ class SignetStore:
     # --- Settings (runtime judge config, etc.) ---
 
     def set_setting(self, key: str, value: Any) -> None:
+        encoded = json.dumps(value)
         with self._lock:
             self._conn.execute(
                 """
@@ -250,16 +262,24 @@ class SignetStore:
                 VALUES (?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
                 """,
-                (key, json.dumps(value), time.time()),
+                (key, encoded, time.time()),
             )
             self._conn.commit()
+            self._settings_cache[key] = json.loads(encoded)
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._lock:
+            self._refresh_caches_if_db_changed_locked()
+            if key in self._settings_cache:
+                val = self._settings_cache[key]
+                return default if val is _MISSING_SETTING else val
             row = self._conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
-        if row is None:
-            return default
-        return json.loads(row["value_json"])
+            if row is None:
+                self._settings_cache[key] = _MISSING_SETTING
+                return default
+            parsed = json.loads(row["value_json"])
+            self._settings_cache[key] = parsed
+            return parsed
 
     # --- Accounts (Encrypted Vault) ---
 
@@ -291,14 +311,23 @@ class SignetStore:
                 (account_id, provider, label, auth_type, enc, meta_json, now, now),
             )
             self._conn.commit()
+            self._account_cache.pop(account_id, None)
         return self.get_account(account_id, include_secrets=False)  # type: ignore
 
     def get_account(self, account_id: str, include_secrets: bool = False) -> dict[str, Any] | None:
         with self._lock:
+            self._refresh_caches_if_db_changed_locked()
+            cached = self._account_cache.get(account_id)
+            if cached is not None:
+                if not include_secrets:
+                    return {k: (dict(v) if k == "metadata" else v) for k, v in cached.items() if k != "secrets"}
+                if "secrets" in cached:
+                    out = {k: (dict(v) if k in ("metadata", "secrets") else v) for k, v in cached.items()}
+                    return out
             row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if row is None:
             return None
-        res = {
+        res: dict[str, Any] = {
             "id": row["id"],
             "provider": row["provider"],
             "label": row["label"],
@@ -309,6 +338,14 @@ class SignetStore:
         }
         if include_secrets:
             res["secrets"] = self._box.decrypt_json(row["encrypted_secrets"])
+        with self._lock:
+            prev = self._account_cache.get(account_id)
+            if prev is not None and "secrets" in prev and "secrets" not in res:
+                stored = dict(res)
+                stored["secrets"] = prev["secrets"]
+            else:
+                stored = {k: (dict(v) if k in ("metadata", "secrets") else v) for k, v in res.items()}
+            self._account_cache[account_id] = stored
         return res
 
     def list_accounts(self) -> list[dict[str, Any]]:
@@ -333,6 +370,7 @@ class SignetStore:
         with self._lock:
             cur = self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             self._conn.commit()
+            self._account_cache.pop(account_id, None)
             return cur.rowcount > 0
 
     # --- Upstreams (integration/instance) ---
@@ -377,7 +415,11 @@ class SignetStore:
         version = int(row[0]) if row else None
         if version != self._db_data_version:
             self._agent_auth_cache.clear()
+            self._agent_grants_canon_cache.clear()
             self._upstream_cache = None
+            self._settings_cache.clear()
+            self._owner_keys_active_cache = None
+            self._account_cache.clear()
             self._db_data_version = version
 
     def _load_upstreams_locked(self) -> dict[str, dict[str, Any]]:
@@ -447,6 +489,53 @@ class SignetStore:
             else:
                 self._conn.execute("DELETE FROM tool_schema_cache")
             self._conn.commit()
+
+    def get_all_cached_tool_names(self, prefix: str = "") -> dict[str, list[str]]:
+        """Batch-load cached tool names in a single SQL query (eliminates N+1 peer/overview queries)."""
+        with self._lock:
+            if prefix:
+                rows = self._conn.execute(
+                    "SELECT upstream_id, tools_json FROM tool_schema_cache WHERE upstream_id LIKE ?",
+                    (prefix + "%",),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT upstream_id, tools_json FROM tool_schema_cache").fetchall()
+        out: dict[str, list[str]] = {}
+        for r in rows:
+            try:
+                parsed = json.loads(r["tools_json"])
+                if isinstance(parsed, list):
+                    out[str(r["upstream_id"])] = [
+                        str(t.get("name") or "") for t in parsed if isinstance(t, dict) and t.get("name")
+                    ]
+            except Exception:
+                continue
+        return out
+
+    def get_health_counts(self) -> dict[str, int]:
+        """Fast SQL COUNT(*) summary for /healthz without hydrating full tables or parsing JSON."""
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM accounts) AS accounts,
+                    (SELECT COUNT(*) FROM upstreams) AS upstreams,
+                    (SELECT COUNT(*) FROM agents) AS agents,
+                    (SELECT COUNT(*) FROM peers) AS peers,
+                    (SELECT COUNT(*) FROM peers WHERE enabled = 1 AND (ttl_seconds <= 0 OR (last_seen_at IS NOT NULL AND (? - last_seen_at) <= ttl_seconds))) AS peers_online,
+                    (SELECT COUNT(*) FROM escalations WHERE status = 'pending') AS pending_escalations
+                """,
+                (now,),
+            ).fetchone()
+        return {
+            "accounts": int(row["accounts"]),
+            "upstreams": int(row["upstreams"]),
+            "agents": int(row["agents"]),
+            "peers": int(row["peers"]),
+            "peers_online": int(row["peers_online"]),
+            "pending_escalations": int(row["pending_escalations"]),
+        }
 
     @staticmethod
     def _row_to_upstream(row: sqlite3.Row) -> dict[str, Any]:
@@ -603,6 +692,7 @@ class SignetStore:
                 (key_id, label.strip(), clean_hex, clean_cred, clean_type, now),
             )
             self._conn.commit()
+            self._owner_keys_active_cache = None
         return {
             "id": key_id,
             "label": label.strip(),
@@ -614,9 +704,21 @@ class SignetStore:
         }
 
     def list_owner_touchid_keys(self, *, active_only: bool = True) -> list[dict[str, Any]]:
-        where = "WHERE active = 1" if active_only else ""
+        if active_only:
+            with self._lock:
+                self._refresh_caches_if_db_changed_locked()
+                if self._owner_keys_active_cache is not None:
+                    return [dict(k) for k in self._owner_keys_active_cache]
+                rows = self._conn.execute("SELECT * FROM owner_touchid_keys WHERE active = 1 ORDER BY created_at DESC").fetchall()
+                out = self._rows_to_owner_keys(rows)
+                self._owner_keys_active_cache = out
+                return [dict(k) for k in out]
         with self._lock:
-            rows = self._conn.execute(f"SELECT * FROM owner_touchid_keys {where} ORDER BY created_at DESC").fetchall()
+            rows = self._conn.execute("SELECT * FROM owner_touchid_keys ORDER BY created_at DESC").fetchall()
+        return self._rows_to_owner_keys(rows)
+
+    @staticmethod
+    def _rows_to_owner_keys(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for r in rows:
             rkeys = r.keys()
@@ -637,6 +739,7 @@ class SignetStore:
         with self._lock:
             cur = self._conn.execute("UPDATE owner_touchid_keys SET active = 0 WHERE id = ?", (key_id,))
             self._conn.commit()
+            self._owner_keys_active_cache = None
             return cur.rowcount > 0
 
     def seal_agent_policy(self, agent_id: str, sig_hex: str, nonce: str, key_id: str) -> dict[str, Any] | None:
@@ -750,13 +853,42 @@ class SignetStore:
 
     def claim_host_nonce(self, nonce: str, expires_at: int) -> bool:
         # Persist the short replay window across restarts and concurrent handlers.
-        with self._lock, self._conn:
-            now = int(time.time())
-            if expires_at < now:
+        now = int(time.time())
+        if expires_at < now:
+            return False
+        with self._lock:
+            # Fast-reject in-memory replay before touching SQLite
+            prev_exp = self._recent_nonces.get(nonce)
+            if prev_exp is not None and prev_exp >= now:
                 return False
-            self._conn.execute("DELETE FROM host_nonces WHERE expires_at < ?", (now,))
-            cur = self._conn.execute("INSERT OR IGNORE INTO host_nonces VALUES (?, ?)", (nonce, expires_at))
-            return cur.rowcount == 1
+            self._nonce_ops_since_prune += 1
+            mono_now = time.monotonic()
+            should_prune = self._nonce_ops_since_prune >= 256 or (mono_now - self._last_nonce_prune) >= 5.0
+            with self._conn:
+                if should_prune:
+                    self._conn.execute("DELETE FROM host_nonces WHERE expires_at < ?", (now,))
+                    self._nonce_ops_since_prune = 0
+                    self._last_nonce_prune = mono_now
+                    if len(self._recent_nonces) > 256:
+                        self._recent_nonces = {k: v for k, v in self._recent_nonces.items() if v >= now}
+                cur = self._conn.execute("INSERT OR IGNORE INTO host_nonces VALUES (?, ?)", (nonce, expires_at))
+                ok = cur.rowcount == 1
+            if ok:
+                self._recent_nonces[nonce] = expires_at
+            return ok
+
+    def cached_agent_grants_canon(self, agent: dict[str, Any]) -> str:
+        """Return canonical JSON for agent grants, cached per data_version + agent_id."""
+        aid = str(agent["id"])
+        with self._lock:
+            self._refresh_caches_if_db_changed_locked()
+            cached = self._agent_grants_canon_cache.get(aid)
+            if cached is not None:
+                return cached
+        canon = json.dumps(agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        with self._lock:
+            self._agent_grants_canon_cache[aid] = canon
+        return canon
 
     def authenticate_agent(self, raw_token: str) -> dict[str, Any] | None:
         if not raw_token:
@@ -772,6 +904,9 @@ class SignetStore:
                 return None
             agent = self._row_to_agent(row)
             self._agent_auth_cache[t_hash] = agent
+            self._agent_grants_canon_cache[agent["id"]] = json.dumps(
+                agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
             return dict(agent)
 
     def list_agents(self) -> list[dict[str, Any]]:

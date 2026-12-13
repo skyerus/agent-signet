@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import threading
 import time
 from collections import deque
@@ -32,6 +33,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+
+class _FastGuardHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
 from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
@@ -275,12 +282,14 @@ def _extract_paths(tool_args: dict[str, Any]) -> list[str]:
     return paths
 
 
+_HOME_STR = str(Path.home())
+_HOME_RESOLVED = Path.home().resolve()
+
+
 def _is_protected_path(path_str: str) -> bool:
     expanded = os.path.expanduser(path_str)
-    home = str(Path.home())
-    candidates = {path_str, expanded}
-    if expanded.startswith(home):
-        candidates.add("~" + expanded[len(home) :])
+    home = _HOME_STR
+    candidates = (path_str, expanded, "~" + expanded[len(home) :]) if expanded.startswith(home) else (path_str, expanded)
     for cand in candidates:
         norm = cand.replace("\\", "/")
         for pat in PROTECTED_PATH_PATTERNS:
@@ -291,10 +300,8 @@ def _is_protected_path(path_str: str) -> bool:
 
 def _is_protected_write_path(path_str: str) -> bool:
     expanded = os.path.expanduser(path_str)
-    home = str(Path.home())
-    candidates = {path_str, expanded}
-    if expanded.startswith(home):
-        candidates.add("~" + expanded[len(home) :])
+    home = _HOME_STR
+    candidates = (path_str, expanded, "~" + expanded[len(home) :]) if expanded.startswith(home) else (path_str, expanded)
     for cand in candidates:
         norm = cand.replace("\\", "/").lower()
         for pat in PROTECTED_WRITE_PATH_PATTERNS:
@@ -332,12 +339,28 @@ FULL_ACCESS_MODES = frozenset(
 
 
 def _inside_any_workspace(path_str: str, workspace_roots: list[str]) -> bool:
-    return any(_inside_workspace(path_str, ws) for ws in workspace_roots if ws)
+    if not workspace_roots:
+        return False
+    try:
+        target = Path(os.path.expanduser(path_str)).resolve()
+    except Exception:
+        return False
+    for ws_str in workspace_roots:
+        if not ws_str:
+            continue
+        try:
+            ws = Path(os.path.expanduser(ws_str)).resolve()
+            if target == ws or ws in target.parents:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _is_dotfile_in_home(path_str: str) -> bool:
     try:
         target = Path(os.path.expanduser(path_str)).resolve()
-        home = Path.home().resolve()
-        if target.parent == home and target.name.startswith("."):
+        if target.parent == _HOME_RESOLVED and target.name.startswith("."):
             return True
     except Exception:
         pass
@@ -800,10 +823,13 @@ class LocalGuardEngine:
         roots = [str(r).strip() for r in (workspace_roots or []) if str(r).strip()]
         if workspace_root and workspace_root not in roots:
             roots.insert(0, workspace_root)
-        merged_rules = merge_trusted_rules(
-            normalize_trusted_rules(trusted_user_rules),
-            load_server_trusted_rules(self.config_path.parent),
-        )
+
+        def _load_merged_rules() -> list[str] | None:
+            merged = merge_trusted_rules(
+                normalize_trusted_rules(trusted_user_rules),
+                load_server_trusted_rules(self.config_path.parent),
+            )
+            return merged or None
 
         # Unified Browser & Computer-Use Engine (shared identically with Hub!)
         if is_browser_tool(tool_name):
@@ -821,13 +847,13 @@ class LocalGuardEngine:
                 user_messages=user_messages,
                 scope_key=conversation_id or "default",
                 prior_denials=prior,
-                trusted_user_rules=merged_rules or None,
+                trusted_user_rules=_load_merged_rules(),
             )
             if verdict["decision"] in ("deny", "ask") and conversation_id:
                 self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
             return verdict
 
-        prior = self.denials.recent(conversation_id)
+        # Run Stage A deterministic fast-path BEFORE loading trusted rules or prior denials!
         fast = self._stage_a_fast_path(
             tool_name,
             tool_args,
@@ -837,6 +863,7 @@ class LocalGuardEngine:
         )
         if fast is not None:
             if fast.get("stage") == "hard_rail" and self.escalation_action == "deny":
+                prior = self.denials.recent(conversation_id)
                 # Conversational hard rail: block with clear explanation so the agent asks the user in chat
                 # instead of popping a blind approval widget; on retry after explicit confirmation, verify in Stage B.
                 has_prior_hard_rail = any(d.get("tool_name") == tool_name for d in prior)
@@ -874,6 +901,7 @@ class LocalGuardEngine:
             fast["latency_ms"] = int((time.monotonic() - t0) * 1000)
             return fast
 
+        prior = self.denials.recent(conversation_id)
         verdict = self._stage_b_judge(
             tool_name,
             tool_args,
@@ -883,7 +911,7 @@ class LocalGuardEngine:
             conversation_id=conversation_id,
             user_images=user_images,
             preceding_assistant_proposal=preceding_assistant_proposal,
-            trusted_user_rules=merged_rules or None,
+            trusted_user_rules=_load_merged_rules(),
         )
         if verdict["decision"] in ("deny", "ask") and conversation_id:
             self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
@@ -894,6 +922,8 @@ class LocalGuardEngine:
 def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> ThreadingHTTPServer:
     class GuardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+        timeout = 60.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             if os.environ.get("SIGNET_QUIET") == "1":
@@ -901,7 +931,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
             super().log_message(format, *args)
 
         def _send_json(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -953,6 +983,31 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
 
             if path == "/v1/guard/evaluate":
                 tool_name = str(body.get("tool_name") or "")
+                tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+                ws_root = str(body.get("workspace_root") or "")
+                ws_roots = body.get("workspace_roots") if isinstance(body.get("workspace_roots"), list) else None
+                perm_mode = str(body.get("permission_mode") or "")
+                art_dir = str(body.get("artifact_dir") or "")
+
+                # Fast-return Stage A non-hard-rail allows directly before touching image_cache or rules
+                if not is_browser_tool(tool_name):
+                    t_req = time.monotonic()
+                    tmp_roots = [str(r).strip() for r in (ws_roots or []) if str(r).strip()]
+                    if ws_root and ws_root not in tmp_roots:
+                        tmp_roots.insert(0, ws_root)
+                    stage_a_probe = engine._stage_a_fast_path(
+                        tool_name, tool_args, tmp_roots, permission_mode=perm_mode, artifact_dir=art_dir
+                    )
+                    if stage_a_probe is not None and stage_a_probe.get("stage") != "hard_rail":
+                        stage_a_probe["latency_ms"] = int((time.monotonic() - t_req) * 1000)
+                        print(
+                            f"[guard] tool={tool_name} stage={stage_a_probe.get('stage')} decision={stage_a_probe.get('decision')} "
+                            f"latency={stage_a_probe.get('latency_ms')}ms reason={str(stage_a_probe.get('reason') or '')[:140]}",
+                            flush=True,
+                        )
+                        self._send_json(200, stage_a_probe)
+                        return
+
                 raw_imgs = body.get("user_images")
                 inline_imgs = [i for i in raw_imgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_imgs, list) else []
                 raw_refs = body.get("user_image_refs")
@@ -978,16 +1033,16 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     user_images = None
                 result = engine.evaluate(
                     tool_name=tool_name,
-                    tool_args=body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {},
+                    tool_args=tool_args,
                     user_messages=[str(m) for m in (body.get("user_messages") or []) if str(m).strip()],
                     conversation_id=str(body.get("conversation_id") or ""),
-                    workspace_root=str(body.get("workspace_root") or ""),
-                    workspace_roots=body.get("workspace_roots") if isinstance(body.get("workspace_roots"), list) else None,
-                    permission_mode=str(body.get("permission_mode") or ""),
+                    workspace_root=ws_root,
+                    workspace_roots=ws_roots,
+                    permission_mode=perm_mode,
                     user_images=user_images,
-                    artifact_dir=str(body.get("artifact_dir") or ""),
+                    artifact_dir=art_dir,
                     preceding_assistant_proposal=str(body.get("preceding_assistant_proposal") or ""),
-                    trusted_user_rules=normalize_trusted_rules(body.get("trusted_user_rules")) or None,
+                    trusted_user_rules=body.get("trusted_user_rules") if isinstance(body.get("trusted_user_rules"), list) else None,
                 )
                 if cached_hashes:
                     result["cached_image_hashes"] = cached_hashes
@@ -1079,4 +1134,4 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
 
             self._send_json(404, {"error": "Not found"})
 
-    return ThreadingHTTPServer((host, port), GuardHandler)
+    return _FastGuardHTTPServer((host, port), GuardHandler)

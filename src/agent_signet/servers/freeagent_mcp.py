@@ -17,6 +17,10 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from agent_signet.http_pool import HTTPConnectionPool
+
+_HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
+
 BASE = "https://api.freeagent.com/v2"
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 FREEAGENT_RESOURCE_URL_RE = re.compile(r"^https://api(?:\.sandbox)?\.freeagent\.com/v2/[A-Za-z0-9_/-]+/([A-Za-z0-9._-]+)$")
@@ -242,10 +246,9 @@ def _fa_request(
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw.strip() else {"status": resp.status}
+    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=30)
+    raw = resp.body.decode("utf-8")
+    return json.loads(raw) if raw.strip() else {"status": resp.status}
 
 
 def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:

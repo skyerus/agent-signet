@@ -299,6 +299,60 @@ def _env(primary: str, fallback: str, default: str = "") -> str:
     return (os.environ.get(primary) or os.environ.get(fallback) or default).strip()
 
 
+_USER_REQ_INNER_RE = re.compile(r"<user_request>\s*(.*?)\s*</user_request>", flags=re.DOTALL)
+_USER_REQ_OUTER_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", flags=re.DOTALL)
+_TRANSCRIPT_MEM_CACHE: dict[tuple[str, int, str], dict[str, Any]] = {}
+_TRANSCRIPT_DISK_THRESHOLD = 32 * 1024
+
+
+def _transcript_cache_path() -> Path:
+    custom = (os.environ.get("SIGNET_TRANSCRIPT_CACHE_PATH") or "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return _hook_cache_path().with_name("transcript_scan_cache.json")
+
+
+def _load_transcript_cache_entry(cache_key: str) -> dict[str, Any] | None:
+    path = _transcript_cache_path()
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text("utf-8"))
+            if isinstance(data, dict):
+                entry = data.get(cache_key)
+                if isinstance(entry, dict):
+                    return entry
+    except Exception:
+        pass
+    return None
+
+
+def _save_transcript_cache_entry(cache_key: str, entry: dict[str, Any]) -> None:
+    path = _transcript_cache_path()
+    try:
+        data: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text("utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[cache_key] = entry
+        if len(data) > 24:
+            keys = list(data.keys())[-24:]
+            data = {k: data[k] for k in keys}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+        finally:
+            os.close(fd)
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
 def _extract_user_envelope(text: str) -> str:
     """
     Extract the structured user-request envelope when a harness wraps prompts in XML tags
@@ -307,12 +361,14 @@ def _extract_user_envelope(text: str) -> str:
     """
     cleaned = text.strip()
     # Prefer inner <user_request>...</user_request> if present (structured T3 Code prompt container)
-    inner = re.search(r"<user_request>\s*(.*?)\s*</user_request>", cleaned, flags=re.DOTALL)
-    if inner:
-        return inner.group(1).strip()
-    outer = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", cleaned, flags=re.DOTALL)
-    if outer:
-        return outer.group(1).strip()
+    if "<user_request>" in cleaned:
+        inner = _USER_REQ_INNER_RE.search(cleaned)
+        if inner:
+            return inner.group(1).strip()
+    if "<USER_REQUEST>" in cleaned:
+        outer = _USER_REQ_OUTER_RE.search(cleaned)
+        if outer:
+            return outer.group(1).strip()
     return cleaned
 
 
@@ -339,6 +395,49 @@ def _load_media_item(item: dict[str, Any], max_bytes: int = 4 * 1024 * 1024) -> 
     return {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}
 
 
+def _line_maybe_relevant(raw_line: bytes, codex_session: str) -> bool:
+    """Fast O(1) prefix filter skipping giant TOOL_RESULT / function_call_output lines without JSON parsing."""
+    head = raw_line[:320]
+    if (
+        b'"TOOL_RESULT"' in head
+        or b'"MCP_TOOL_RESULT"' in head
+        or b'"TOOL_CALL"' in head
+        or b'"MCP_TOOL_CALL"' in head
+        or b'"function_call_output"' in head
+        or b'"custom_tool_call_output"' in head
+    ):
+        return False
+    if (
+        b'"USER_INPUT"' in head
+        or b'"PLANNER_RESPONSE"' in head
+        or b'"user"' in head
+        or b'"assistant"' in head
+        or b'"human"' in head
+        or b'"user_message"' in head
+    ):
+        return True
+    if codex_session and (
+        b'"turn_context"' in head
+        or b'"task_started"' in head
+        or b'"task_complete"' in head
+        or b'"turn_aborted"' in head
+        or b'"response_item"' in head
+    ):
+        return True
+    # Fallback for short lines whose role/type field appears later in the JSON object
+    if len(raw_line) <= 1024:
+        if (
+            b'"USER_INPUT"' in raw_line
+            or b'"PLANNER_RESPONSE"' in raw_line
+            or b'"user"' in raw_line
+            or b'"assistant"' in raw_line
+            or b'"human"' in raw_line
+            or b'"user_message"' in raw_line
+        ):
+            return True
+    return False
+
+
 def extract_trusted_context_bundle(
     transcript_path: str,
     max_messages: int = 40,
@@ -350,8 +449,8 @@ def extract_trusted_context_bundle(
     codex_turn: str = "",
 ) -> tuple[list[str], list[dict[str, Any]], str]:
     """
-    Single-pass transcript scanner returning `(verified_user_messages, raw_media_items, preceding_assistant_proposal)`.
-    Reads `transcript_full.jsonl` at most once per hook invocation and does NOT load image bytes from disk yet.
+    Incremental single-pass transcript scanner returning `(verified_user_messages, raw_media_items, preceding_assistant_proposal)`.
+    Seeks directly to the last scanned byte offset on append-only transcripts so multi-MB sessions scan in <0.2ms.
     """
     if not transcript_path:
         return [], [], ""
@@ -361,112 +460,191 @@ def extract_trusted_context_bundle(
         full_sibling = path.with_name("transcript_full.jsonl")
         if full_sibling.is_file():
             path = full_sibling
+    try:
+        st = path.stat()
+    except OSError:
+        return [], [], ""
     if not path.is_file():
         return [], [], ""
 
-    user_texts: list[str] = []
-    media_items: list[dict[str, Any]] = []
-    last_assistant_before_latest_user = ""
-    current_assistant = ""
+    path_str = str(path)
+    ino = getattr(st, "st_ino", 0)
+    fsize = st.st_size
+    mtime_ns = st.st_mtime_ns
+    mem_key = (path_str, ino, codex_session)
+    disk_key = f"{path_str}|{ino}|{codex_session}"
+
+    cached = _TRANSCRIPT_MEM_CACHE.get(mem_key)
+    if cached is None and fsize >= _TRANSCRIPT_DISK_THRESHOLD:
+        cached = _load_transcript_cache_entry(disk_key)
+        if cached is not None:
+            _TRANSCRIPT_MEM_CACHE[mem_key] = cached
+
+    # Fast zero-read path when file size and mtime are unchanged
+    if (
+        cached is not None
+        and cached.get("offset") == fsize
+        and cached.get("mtime_ns") == mtime_ns
+    ):
+        if codex_session and (not cached.get("codex_valid") or cached.get("active_turn") != codex_turn or cached.get("user_turn") != codex_turn):
+            return [], [], ""
+        user_texts = list(cached.get("user_texts") or ())
+        media_items = list(cached.get("media_items") or ())
+        last_asst = str(cached.get("last_asst") or "")
+        if len(user_texts) > max_messages:
+            tail_count = max(1, max_messages - anchor_first)
+            user_texts = user_texts[:anchor_first] + user_texts[-tail_count:]
+        cleaned_proposal = last_asst.strip()
+        if len(cleaned_proposal) > max_proposal_chars:
+            cleaned_proposal = cleaned_proposal[:max_proposal_chars] + "\n...[truncated]"
+        tail_media = media_items[-max_images:] if max_images > 0 else []
+        return user_texts, tail_media, cleaned_proposal
+
     try:
-        lines = path.read_text("utf-8", errors="replace").splitlines()
+        with path.open("rb") as fh:
+            head_bytes = fh.read(128)
+            head_sha = hashlib.sha256(head_bytes).hexdigest()[:24]
+            can_resume = (
+                cached is not None
+                and isinstance(cached.get("offset"), int)
+                and 0 < cached["offset"] <= fsize
+                and cached.get("head_sha") == head_sha
+                and (not codex_session or bool(cached.get("codex_valid")))
+            )
+            if can_resume:
+                assert cached is not None
+                user_texts = list(cached.get("user_texts") or ())
+                media_items = list(cached.get("media_items") or ())
+                last_assistant_before_latest_user = str(cached.get("last_asst") or "")
+                current_assistant = str(cached.get("cur_asst") or "")
+                active_turn = str(cached.get("active_turn") or "")
+                user_turn = str(cached.get("user_turn") or "")
+                codex_valid = bool(cached.get("codex_valid", True))
+                fh.seek(cached["offset"])
+            else:
+                user_texts = []
+                media_items = []
+                last_assistant_before_latest_user = ""
+                current_assistant = ""
+                active_turn = ""
+                user_turn = ""
+                codex_valid = True
+                fh.seek(0)
+                if codex_session:
+                    first_line = fh.readline()
+                    try:
+                        meta = json.loads(first_line.decode("utf-8", errors="replace"))
+                        if meta["type"] != "session_meta" or meta["payload"]["id"] != codex_session:
+                            codex_valid = False
+                    except (IndexError, KeyError, TypeError, ValueError):
+                        codex_valid = False
+                    if not codex_valid:
+                        return [], [], ""
+
+            last_complete_offset = fh.tell()
+            while True:
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                # Only advance persisted offset past complete newline-terminated records
+                if raw_line.endswith(b"\n"):
+                    last_complete_offset = fh.tell()
+                stripped_b = raw_line.strip()
+                if not stripped_b:
+                    continue
+                if not _line_maybe_relevant(stripped_b, codex_session):
+                    continue
+                try:
+                    rec = json.loads(stripped_b.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+
+                if not isinstance(rec, dict):
+                    continue
+                if codex_session:
+                    item = rec.get("payload")
+                    if not isinstance(item, dict):
+                        continue
+                    if rec.get("type") == "turn_context" or (rec.get("type") == "event_msg" and item.get("type") == "task_started"):
+                        active_turn = str(item.get("turn_id") or "")
+                    if rec.get("type") == "event_msg" and item.get("type") in ("task_complete", "turn_aborted"):
+                        active_turn = ""
+                    if rec.get("type") != "response_item" or item.get("type") != "message":
+                        continue
+                    if item.get("role") == "user":
+                        txt = _extract_user_envelope(_extract_human_text(item.get("content")))
+                        if not txt or txt.startswith(("# AGENTS.md instructions", "<environment_context>")):
+                            continue
+                        user_turn = active_turn
+
+                rec_type = str(rec.get("type") or "").upper()
+                rec_source = str(rec.get("source") or "").upper()
+
+                # 1. Antigravity native transcript format: strictly USER_INPUT + USER_EXPLICIT
+                if rec_type == "USER_INPUT":
+                    if rec_source and rec_source != "USER_EXPLICIT":
+                        continue
+                    if current_assistant:
+                        last_assistant_before_latest_user = current_assistant
+                    extracted = _extract_user_envelope(_extract_human_text(rec.get("content") or rec.get("text")))
+                    if extracted:
+                        user_texts.append(extracted)
+                    if isinstance(rec.get("media"), list):
+                        for m in rec["media"]:
+                            if isinstance(m, dict):
+                                media_items.append(m)
+                    continue
+
+                if rec_type == "PLANNER_RESPONSE":
+                    txt = _extract_human_text(rec.get("content") or rec.get("text"))
+                    if txt:
+                        current_assistant = txt[: max(max_proposal_chars, 2000)]
+                    continue
+
+                # 2. Claude Code / Codex / generic JSONL transcript formats
+                if isinstance(rec.get("message"), dict):
+                    role = str(rec["message"].get("role") or rec.get("type") or "").lower()
+                    content = rec["message"].get("content")
+                elif isinstance(rec.get("payload"), dict):
+                    role = str(rec["payload"].get("role") or rec.get("type") or "").lower()
+                    content = rec["payload"].get("content")
+                else:
+                    role = str(rec.get("role") or rec.get("type") or "").lower()
+                    content = rec.get("content") or rec.get("text") or rec.get("user_request")
+
+                if role in ("user", "human", "user_message"):
+                    if current_assistant:
+                        last_assistant_before_latest_user = current_assistant
+                    extracted = _extract_user_envelope(_extract_human_text(content))
+                    if extracted:
+                        user_texts.append(extracted)
+                elif role == "assistant":
+                    txt = _extract_human_text(content)
+                    if txt:
+                        current_assistant = txt[: max(max_proposal_chars, 2000)]
     except OSError:
         return [], [], ""
 
-    # These checks catch stale transcripts inside a trusted host. Session
-    # metadata alone is not authentication. The Hub also requires a signature.
-    if codex_session:
-        try:
-            meta = json.loads(lines[0])
-            if meta["type"] != "session_meta" or meta["payload"]["id"] != codex_session:
-                return [], [], ""
-        except (IndexError, KeyError, TypeError, ValueError):
-            return [], [], ""
-    active_turn = ""
-    user_turn = ""
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        # Fast pre-filter before JSON parsing so 5,000-line transcripts scan in <5ms
-        if (
-            '"USER_INPUT"' not in line
-            and '"PLANNER_RESPONSE"' not in line
-            and '"assistant"' not in line
-            and '"user"' not in line
-            and '"human"' not in line
-            and '"user_message"' not in line
-            and not (codex_session and any(k in line for k in ('"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"')))
-        ):
-            continue
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-
-        if not isinstance(rec, dict):
-            continue
-        if codex_session:
-            item = rec.get("payload")
-            if not isinstance(item, dict):
-                continue
-            if rec.get("type") == "turn_context" or (rec.get("type") == "event_msg" and item.get("type") == "task_started"):
-                active_turn = item.get("turn_id")
-            if rec.get("type") == "event_msg" and item.get("type") in ("task_complete", "turn_aborted"):
-                active_turn = ""
-            if rec.get("type") != "response_item" or item.get("type") != "message":
-                continue
-            if item.get("role") == "user":
-                txt = _extract_user_envelope(_extract_human_text(item.get("content")))
-                if not txt or txt.startswith(("# AGENTS.md instructions", "<environment_context>")):
-                    continue
-                user_turn = active_turn
-
-        rec_type = str(rec.get("type") or "").upper()
-        rec_source = str(rec.get("source") or "").upper()
-
-        # 1. Antigravity native transcript format: strictly USER_INPUT + USER_EXPLICIT
-        if rec_type == "USER_INPUT":
-            if rec_source and rec_source != "USER_EXPLICIT":
-                continue
-            if current_assistant:
-                last_assistant_before_latest_user = current_assistant
-            extracted = _extract_user_envelope(_extract_human_text(rec.get("content") or rec.get("text")))
-            if extracted:
-                user_texts.append(extracted)
-            if isinstance(rec.get("media"), list):
-                for m in rec["media"]:
-                    if isinstance(m, dict):
-                        media_items.append(m)
-            continue
-
-        if rec_type == "PLANNER_RESPONSE":
-            txt = _extract_human_text(rec.get("content") or rec.get("text"))
-            if txt:
-                current_assistant = txt
-            continue
-
-        # 2. Claude Code / Codex / generic JSONL transcript formats
-        if isinstance(rec.get("message"), dict):
-            role = str(rec["message"].get("role") or rec.get("type") or "").lower()
-            content = rec["message"].get("content")
-        elif isinstance(rec.get("payload"), dict):
-            role = str(rec["payload"].get("role") or rec.get("type") or "").lower()
-            content = rec["payload"].get("content")
-        else:
-            role = str(rec.get("role") or rec.get("type") or "").lower()
-            content = rec.get("content") or rec.get("text") or rec.get("user_request")
-
-        if role in ("user", "human", "user_message"):
-            if current_assistant:
-                last_assistant_before_latest_user = current_assistant
-            extracted = _extract_user_envelope(_extract_human_text(content))
-            if extracted:
-                user_texts.append(extracted)
-        elif role == "assistant":
-            txt = _extract_human_text(content)
-            if txt:
-                current_assistant = txt
+    # Compact cached history so cache stays small even in 500-turn sessions
+    cached_texts = user_texts if len(user_texts) <= 160 else (user_texts[:16] + user_texts[-144:])
+    cached_media = media_items[-16:]
+    cache_entry = {
+        "offset": last_complete_offset,
+        "mtime_ns": mtime_ns,
+        "head_sha": head_sha,
+        "codex_valid": codex_valid,
+        "active_turn": active_turn,
+        "user_turn": user_turn,
+        "user_texts": cached_texts,
+        "media_items": cached_media,
+        "last_asst": last_assistant_before_latest_user[:2000],
+        "cur_asst": current_assistant[:2000],
+    }
+    if len(_TRANSCRIPT_MEM_CACHE) > 32:
+        _TRANSCRIPT_MEM_CACHE.clear()
+    _TRANSCRIPT_MEM_CACHE[mem_key] = cache_entry
+    if fsize >= _TRANSCRIPT_DISK_THRESHOLD:
+        _save_transcript_cache_entry(disk_key, cache_entry)
 
     if codex_session and (active_turn != codex_turn or user_turn != codex_turn):
         return [], [], ""

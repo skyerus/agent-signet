@@ -22,6 +22,7 @@ from .drive_downloads import (
     get_drive_download_tool_spec,
     is_google_drive_upstream,
 )
+from .http_pool import HTTPConnectionPool, default_http_pool
 from .storage import SignetStore
 from .supabase_tools import (
     SupabaseStorageManager,
@@ -149,6 +150,7 @@ class UpstreamManager:
         self._tool_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._supabase_storage = SupabaseStorageManager()
         self.drive_downloads = DriveDownloadManager(secret_box or store._box)
+        self._http_pool = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=45.0)
         self._lock = threading.Lock()
         self._id_lock = threading.Lock()
         self._rpc_id = 1
@@ -304,20 +306,19 @@ class UpstreamManager:
     def _discover_token_url(issuer: str) -> str:
         base = issuer.rstrip("/")
         ua = {"User-Agent": "Agent-Signet/0.1", "Accept": "application/json"}
+        pool = default_http_pool()
         for suffix in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration", "/.well-known/oauth-protected-resource"):
             try:
-                req = urllib.request.Request(base + suffix, headers=ua, method="GET")
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    meta = json.loads(resp.read().decode("utf-8"))
+                resp = pool.request(base + suffix, method="GET", headers=ua, timeout=10)
+                meta = json.loads(resp.body.decode("utf-8"))
                 if meta.get("token_endpoint"):
                     return str(meta["token_endpoint"])
                 auth_servers = meta.get("authorization_servers")
                 if isinstance(auth_servers, list) and auth_servers:
                     nested = str(auth_servers[0]).rstrip("/")
                     if nested != base:
-                        req2 = urllib.request.Request(nested + "/.well-known/oauth-authorization-server", headers=ua, method="GET")
-                        with urllib.request.urlopen(req2, timeout=10) as resp2:
-                            meta2 = json.loads(resp2.read().decode("utf-8"))
+                        resp2 = pool.request(nested + "/.well-known/oauth-authorization-server", method="GET", headers=ua, timeout=10)
+                        meta2 = json.loads(resp2.body.decode("utf-8"))
                         if meta2.get("token_endpoint"):
                             return str(meta2["token_endpoint"])
             except Exception:
@@ -344,9 +345,8 @@ class UpstreamManager:
                 form_fields["client_secret"] = client_secret
 
         form = urllib.parse.urlencode(form_fields).encode("utf-8")
-        req = urllib.request.Request(secrets_data["token_url"], data=form, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            refreshed = json.loads(resp.read().decode("utf-8"))
+        resp = self._http_pool.request(secrets_data["token_url"], method="POST", headers=headers, body=form, timeout=15)
+        refreshed = json.loads(resp.body.decode("utf-8"))
         if refreshed.get("access_token"):
             secrets_data["access_token"] = refreshed["access_token"]
             if refreshed.get("refresh_token"):
@@ -556,9 +556,14 @@ class UpstreamManager:
         vault_headers, _ = self._resolve_account_auth(upstream.get("account_id"), fallback_url=url)
         headers.update(vault_headers)
         body = {"method": method, "params": params}
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
+        resp = self._http_pool.request(
+            url,
+            method="POST",
+            headers=headers,
+            body=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+            timeout=timeout,
+        )
+        raw = resp.body.decode("utf-8", errors="replace").strip()
         if not raw:
             return {}
         parsed = json.loads(raw)
@@ -587,14 +592,13 @@ class UpstreamManager:
             vault_headers, _ = self._resolve_account_auth(peer.get("account_id"), fallback_url=health_url)
             headers.update(vault_headers)
             try:
-                req = urllib.request.Request(health_url, headers=headers, method="GET")
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace").strip()
-                    health_ok = 200 <= resp.status < 300
-                    try:
-                        health_data = json.loads(raw) if raw else {}
-                    except Exception:
-                        health_data = raw[:200]
+                resp = self._http_pool.request(health_url, method="GET", headers=headers, timeout=timeout, raise_for_status=False)
+                raw = resp.body.decode("utf-8", errors="replace").strip()
+                health_ok = 200 <= resp.status < 300
+                try:
+                    health_data = json.loads(raw) if raw else {}
+                except Exception:
+                    health_data = raw[:200]
             except Exception as exc:
                 health_ok = False
                 health_err = str(exc)
@@ -626,11 +630,16 @@ class UpstreamManager:
         }
 
     def _http_post_raw(self, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float) -> tuple[dict[str, Any], str]:
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8").strip()
-            ctype = resp.headers.get("Content-Type", "")
-            sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
+        resp = self._http_pool.request(
+            url,
+            method="POST",
+            headers=headers,
+            body=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+            timeout=timeout,
+        )
+        raw = resp.body.decode("utf-8").strip()
+        ctype = resp.headers.get("Content-Type", "")
+        sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
         if not raw:
             return {}, sid
         if "text/event-stream" in ctype or raw.startswith("data:"):
@@ -855,6 +864,7 @@ class UpstreamManager:
 
     def shutdown(self) -> None:
         self._stop_reaper.set()
+        self._http_pool.close_all()
         with self._lock:
             entries = list(self._stdio_procs.values())
             self._stdio_procs.clear()

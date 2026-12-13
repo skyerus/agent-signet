@@ -122,10 +122,25 @@ class LedgerSession:
     entries: list[LedgerEntry] = field(default_factory=list)
     updated_at: float = field(default_factory=time.monotonic)
     max_client_seq: int = -1
+    client_seq_index: dict[int, LedgerEntry] = field(default_factory=dict)
+    cached_texts: tuple[str, ...] = ()
+    cached_media_refs: tuple[str, ...] = ()
 
     @property
     def chain_head(self) -> str:
         return self.entries[-1].entry_hash if self.entries else GENESIS_HASH
+
+    def rebuild_projections(self) -> None:
+        self.cached_texts = tuple(e.text for e in self.entries)
+        media: list[str] = []
+        seen: set[str] = set()
+        for e in self.entries:
+            for ref in e.media_refs:
+                if ref not in seen:
+                    seen.add(ref)
+                    media.append(ref)
+        self.cached_media_refs = tuple(media)
+        self.client_seq_index = {e.client_seq: e for e in self.entries if e.client_seq is not None}
 
 
 class ConversationLedger:
@@ -145,9 +160,13 @@ class ConversationLedger:
         self._sessions: OrderedDict[tuple[str, str], LedgerSession] = OrderedDict()
 
     def _prune_locked(self, now: float) -> None:
-        dead = [k for k, s in self._sessions.items() if (now - s.updated_at) > self._ttl]
-        for k in dead:
-            self._sessions.pop(k, None)
+        # Sessions are kept in recency order via move_to_end, so expired entries sit at the head.
+        while self._sessions:
+            first_key, sess = next(iter(self._sessions.items()))
+            if (now - sess.updated_at) > self._ttl:
+                self._sessions.pop(first_key, None)
+            else:
+                break
         while len(self._sessions) > self._max_sessions:
             self._sessions.popitem(last=False)
 
@@ -199,73 +218,166 @@ class ConversationLedger:
             raise ValueError("session_id is required.")
         if not cleaned:
             raise ValueError("Prompt text must be non-empty.")
-        if not is_human_prompt_source(source):
-            raise PermissionError(f"Prompt source '{normalize_prompt_source(source)}' is not human-authored.")
-        norm_source = normalize_prompt_source(source) or "user_explicit"
+        norm_source = normalize_prompt_source(source)
+        if norm_source and (norm_source in REJECTED_NONHUMAN_SOURCES or norm_source.startswith("subagent") or norm_source not in ALLOWED_HUMAN_SOURCES):
+            raise PermissionError(f"Prompt source '{norm_source}' is not human-authored.")
+        norm_source = norm_source or "user_explicit"
         norm_turn = str(turn_id or "").strip()
         norm_media = tuple(str(r).strip().lower() for r in (media_refs or ()) if str(r or "").strip())
 
         now = time.monotonic()
         wall_now = time.time()
         with self._lock:
-            self._prune_locked(now)
-            key = (agent_id, sid)
-            sess = self._sessions.get(key)
-            if sess is None:
-                sess = LedgerSession(agent_id=agent_id, session_id=sid, harness=harness.strip().lower(), updated_at=now)
-                self._sessions[key] = sess
-            else:
-                if sess.root_session_id:
-                    raise PermissionError("Subagent sessions cannot append new human prompts; only root sessions can.")
-                sess.updated_at = now
-                if harness and not sess.harness:
-                    sess.harness = harness.strip().lower()
-                self._sessions.move_to_end(key)
-
-            # Idempotent deduplication for hooks that fire multiple times per turn (e.g., PreInvocation)
-            if client_seq is not None and client_seq <= sess.max_client_seq and sess.entries:
-                for existing in reversed(sess.entries):
-                    if existing.client_seq == client_seq and existing.text == cleaned:
-                        if norm_turn:
-                            sess.active_turn_id = norm_turn
-                        sess.turn_open = True
-                        return existing, False
-                raise ValueError(f"Non-monotonic client_seq {client_seq} <= {sess.max_client_seq}.")
-
-            if sess.entries:
-                last = sess.entries[-1]
-                if last.text == cleaned and (
-                    (norm_turn and last.turn_id == norm_turn)
-                    or (client_seq is not None and last.client_seq == client_seq)
-                ):
-                    sess.turn_open = True
-                    return last, False
-
-            seq = (sess.entries[-1].seq + 1) if sess.entries else 1
-            prev_hash = sess.chain_head
-            entry_hash = _compute_entry_hash(prev_hash, seq, norm_turn, norm_source, cleaned)
-            entry = LedgerEntry(
-                seq=seq,
-                turn_id=norm_turn,
-                text=cleaned,
-                source=norm_source,
-                harness=sess.harness or harness.strip().lower(),
-                created_at=wall_now,
-                prev_hash=prev_hash,
-                entry_hash=entry_hash,
-                media_refs=norm_media,
+            return self._append_locked(
+                agent_id,
+                sid,
+                cleaned,
+                norm_turn=norm_turn,
+                norm_source=norm_source,
+                harness=harness,
+                norm_media=norm_media,
                 client_seq=client_seq,
+                now=now,
+                wall_now=wall_now,
             )
-            sess.entries.append(entry)
-            if len(sess.entries) > self._max_entries:
-                # Preserve the opening anchor entries plus the newest window; chain remains intact via stored prev_hash.
-                sess.entries = sess.entries[:4] + sess.entries[-(self._max_entries - 4) :]
+
+    def append_batch(
+        self,
+        agent_id: str,
+        session_id: str,
+        texts: list[str],
+        *,
+        turn_id: str = "",
+        source: str = "user_explicit",
+        harness: str = "",
+        media_refs: list[str] | tuple[str, ...] | None = None,
+        client_seq: int | None = None,
+    ) -> tuple[LedgerEntry, int]:
+        """Append a batch of verified human prompts under a single lock acquisition."""
+        sid = session_id.strip()
+        if not sid or not texts:
+            raise ValueError("session_id and non-empty prompts are required.")
+        norm_source = normalize_prompt_source(source)
+        if norm_source and (norm_source in REJECTED_NONHUMAN_SOURCES or norm_source.startswith("subagent") or norm_source not in ALLOWED_HUMAN_SOURCES):
+            raise PermissionError(f"Prompt source '{norm_source}' is not human-authored.")
+        norm_source = norm_source or "user_explicit"
+        norm_turn = str(turn_id or "").strip()
+        norm_media = tuple(str(r).strip().lower() for r in (media_refs or ()) if str(r or "").strip())
+        now = time.monotonic()
+        wall_now = time.time()
+        appended = 0
+        last_entry: LedgerEntry | None = None
+        last_idx = len(texts) - 1
+        with self._lock:
+            self._prune_locked(now)
+            for idx, txt in enumerate(texts):
+                cleaned = str(txt or "").strip()
+                if not cleaned:
+                    raise ValueError("Prompt text must be non-empty.")
+                seq_arg = (client_seq + idx) if client_seq is not None else None
+                entry, is_new = self._append_locked(
+                    agent_id,
+                    sid,
+                    cleaned,
+                    norm_turn=norm_turn,
+                    norm_source=norm_source,
+                    harness=harness,
+                    norm_media=norm_media if idx == last_idx else (),
+                    client_seq=seq_arg,
+                    now=now,
+                    wall_now=wall_now,
+                    skip_prune=True,
+                )
+                last_entry = entry
+                if is_new:
+                    appended += 1
+        assert last_entry is not None
+        return last_entry, appended
+
+    def _append_locked(
+        self,
+        agent_id: str,
+        sid: str,
+        cleaned: str,
+        *,
+        norm_turn: str,
+        norm_source: str,
+        harness: str,
+        norm_media: tuple[str, ...],
+        client_seq: int | None,
+        now: float,
+        wall_now: float,
+        skip_prune: bool = False,
+    ) -> tuple[LedgerEntry, bool]:
+        if not skip_prune:
+            self._prune_locked(now)
+        key = (agent_id, sid)
+        sess = self._sessions.get(key)
+        if sess is None:
+            sess = LedgerSession(agent_id=agent_id, session_id=sid, harness=harness.strip().lower(), updated_at=now)
+            self._sessions[key] = sess
+        else:
+            if sess.root_session_id:
+                raise PermissionError("Subagent sessions cannot append new human prompts; only root sessions can.")
+            sess.updated_at = now
+            if harness and not sess.harness:
+                sess.harness = harness.strip().lower()
+            self._sessions.move_to_end(key)
+
+        # Idempotent deduplication for hooks that fire multiple times per turn (e.g., PreInvocation)
+        if client_seq is not None and client_seq <= sess.max_client_seq and sess.entries:
+            existing = sess.client_seq_index.get(client_seq)
+            if existing is not None and existing.text == cleaned:
+                if norm_turn:
+                    sess.active_turn_id = norm_turn
+                sess.turn_open = True
+                return existing, False
+            raise ValueError(f"Non-monotonic client_seq {client_seq} <= {sess.max_client_seq}.")
+
+        if sess.entries:
+            last = sess.entries[-1]
+            if last.text == cleaned and (
+                (norm_turn and last.turn_id == norm_turn)
+                or (client_seq is not None and last.client_seq == client_seq)
+            ):
+                sess.turn_open = True
+                return last, False
+
+        seq = (sess.entries[-1].seq + 1) if sess.entries else 1
+        prev_hash = sess.chain_head
+        entry_hash = _compute_entry_hash(prev_hash, seq, norm_turn, norm_source, cleaned)
+        entry = LedgerEntry(
+            seq=seq,
+            turn_id=norm_turn,
+            text=cleaned,
+            source=norm_source,
+            harness=sess.harness or harness.strip().lower(),
+            created_at=wall_now,
+            prev_hash=prev_hash,
+            entry_hash=entry_hash,
+            media_refs=norm_media,
+            client_seq=client_seq,
+        )
+        sess.entries.append(entry)
+        if len(sess.entries) > self._max_entries:
+            # Preserve the opening anchor entries plus the newest window; chain remains intact via stored prev_hash.
+            sess.entries = sess.entries[:4] + sess.entries[-(self._max_entries - 4) :]
+            sess.rebuild_projections()
+        else:
+            sess.cached_texts = sess.cached_texts + (cleaned,)
+            if norm_media:
+                existing_refs = set(sess.cached_media_refs)
+                added = tuple(r for r in norm_media if r not in existing_refs)
+                if added:
+                    sess.cached_media_refs = sess.cached_media_refs + added
             if client_seq is not None:
-                sess.max_client_seq = client_seq
-            if norm_turn:
-                sess.active_turn_id = norm_turn
-            sess.turn_open = True
-            return entry, True
+                sess.client_seq_index[client_seq] = entry
+        if client_seq is not None:
+            sess.max_client_seq = client_seq
+        if norm_turn:
+            sess.active_turn_id = norm_turn
+        sess.turn_open = True
+        return entry, True
 
     def close_turn(self, agent_id: str, session_id: str, *, turn_id: str = "") -> bool:
         """Close the active turn window so post-turn calls cannot piggyback on finished prompts."""
@@ -275,13 +387,15 @@ class ConversationLedger:
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
-            sess = self._sessions.get((agent_id, sid))
+            key = (agent_id, sid)
+            sess = self._sessions.get(key)
             if sess is None:
                 return False
             if turn_id and sess.active_turn_id and sess.active_turn_id != turn_id.strip():
                 return False
             sess.turn_open = False
             sess.updated_at = now
+            self._sessions.move_to_end(key)
             return True
 
     def get_session_context(
@@ -319,14 +433,6 @@ class ConversationLedger:
             if require_open_turn and not resolved.turn_open:
                 return None
 
-            media_refs: list[str] = []
-            seen_refs: set[str] = set()
-            for e in resolved.entries:
-                for ref in e.media_refs:
-                    if ref not in seen_refs:
-                        seen_refs.add(ref)
-                        media_refs.append(ref)
-
             return {
                 "session_id": resolved.session_id,
                 "requested_session_id": sid,
@@ -336,8 +442,8 @@ class ConversationLedger:
                 "turn_open": resolved.turn_open,
                 "chain_head": resolved.chain_head,
                 "entry_count": len(resolved.entries),
-                "user_messages": [e.text for e in resolved.entries],
-                "media_refs": media_refs,
+                "user_messages": list(resolved.cached_texts),
+                "media_refs": list(resolved.cached_media_refs),
             }
 
     def verify_chain(self, agent_id: str, session_id: str) -> bool:

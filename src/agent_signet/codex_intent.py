@@ -11,12 +11,16 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 from collections import deque
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID
+
+_ROLLOUT_CACHE_LOCK = threading.Lock()
+_ROLLOUT_CACHE: dict[tuple[str, str], tuple[str, int, Path]] = {}
 
 
 def _rollout(root: Path, session: str) -> Path | None:
@@ -33,6 +37,15 @@ def _rollout(root: Path, session: str) -> Path | None:
         try:
             if index.is_symlink() or not index.is_file():
                 return None
+            idx_mtime = index.stat().st_mtime_ns
+            wal_path = Path(str(index) + "-wal")
+            if wal_path.is_file():
+                idx_mtime ^= wal_path.stat().st_mtime_ns
+            cache_key = (str(root), session)
+            with _ROLLOUT_CACHE_LOCK:
+                hit = _ROLLOUT_CACHE.get(cache_key)
+                if hit is not None and hit[0] == str(index) and hit[1] == idx_mtime and hit[2].is_file():
+                    return hit[2]
             with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
                 db.execute("PRAGMA trusted_schema = OFF")
                 row = db.execute("SELECT rollout_path FROM threads WHERE id = ?", (session,)).fetchone()
@@ -48,6 +61,10 @@ def _rollout(root: Path, session: str) -> Path | None:
                 part = UUID(suffix)
                 if not prefix.endswith("-" + session) or part.version != 7 or str(part) != suffix:
                     return None
+            with _ROLLOUT_CACHE_LOCK:
+                if len(_ROLLOUT_CACHE) > 64:
+                    _ROLLOUT_CACHE.clear()
+                _ROLLOUT_CACHE[cache_key] = (str(index), idx_mtime, path)
             return path
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
             return None
@@ -100,9 +117,25 @@ def _messages(
         for line in stream:
             # Long sessions contain large binary tool outputs. Never read these
             # as instructions. Only the harness's user event is prompt evidence.
-            if not any(tag in line[:160] for tag in (b'"event_msg"', b'"turn_context"', b'"response_item"')):
-                continue
-            if b'"response_item"' in line[:160] and b"_call" not in line[:260]:
+            head = line[:260]
+            if b'"turn_context"' in head:
+                pass
+            elif b'"event_msg"' in head:
+                if (
+                    b'"task_started"' not in head
+                    and b'"task_complete"' not in head
+                    and b'"turn_aborted"' not in head
+                    and b'"item_completed"' not in head
+                ):
+                    continue
+            elif b'"response_item"' in head:
+                # Skip all response_items outside the target turn, and skip giant tool outputs unless awaiting pending call
+                if active != turn:
+                    continue
+                if b'"function_call"' not in head and b'"custom_tool_call"' not in head:
+                    if not (pending and (b'"function_call_output"' in head or b'"custom_tool_call_output"' in head)):
+                        continue
+            else:
                 continue
             rec = json.loads(line)
             kind, data = rec["type"], rec["payload"]

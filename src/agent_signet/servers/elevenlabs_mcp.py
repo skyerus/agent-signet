@@ -28,6 +28,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from agent_signet.http_pool import HTTPConnectionPool
+
+_HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
+
 BASE = "https://api.elevenlabs.io/v1"
 DEFAULT_MODEL = "eleven_multilingual_v2"
 DEFAULT_OUTPUT_FORMAT = "mp3_44100_192"
@@ -134,11 +138,9 @@ def _api_request(
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-        return raw, resp_headers
+    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=timeout)
+    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+    return resp.body, resp_headers
 
 
 def _api_json(method: str, path: str, body: dict[str, Any] | None = None, timeout: int = 60) -> Any:

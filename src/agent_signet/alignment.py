@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .http_pool import HTTPConnectionPool
 from .trusted_rules import hash_trusted_rules, normalize_trusted_rules
 
 
@@ -524,6 +525,17 @@ class _WarmAgyAcpWorker:
             env=env,
             bufsize=1,
         )
+        # Continuously drain stderr so the warm ACP worker can never deadlock on a full 64KB OS pipe buffer
+        def _drain_stderr(stream: Any) -> None:
+            if stream is None:
+                return
+            try:
+                for _ in stream:
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain_stderr, args=(self._proc.stderr,), name="signet-agy-stderr", daemon=True).start()
         self._rpc_locked(
             "initialize",
             {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "agent-signet-judge"}},
@@ -1003,9 +1015,11 @@ class AlignmentJudge:
         self._lock = threading.Lock()
         self._config = config
         self._agy_worker = _WarmAgyAcpWorker()
+        self._http_pool = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
 
     def close(self) -> None:
         self._agy_worker.close()
+        self._http_pool.close_all()
 
     @property
     def config(self) -> JudgeConfig:
@@ -1378,9 +1392,14 @@ class AlignmentJudge:
         headers = {"Content-Type": "application/json"}
         if cfg.api_key:
             headers["Authorization"] = f"Bearer {cfg.api_key}"
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=cfg.timeout_seconds) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        resp = self._http_pool.request(
+            url,
+            method="POST",
+            headers=headers,
+            body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            timeout=cfg.timeout_seconds,
+        )
+        body = json.loads(resp.body.decode("utf-8"))
         return _parse_judge_json(body["choices"][0]["message"]["content"], cfg.provider, cfg.model)
 
     def _call_anthropic(
@@ -1427,9 +1446,14 @@ class AlignmentJudge:
             "x-api-key": cfg.api_key,
             "anthropic-version": "2023-06-01",
         }
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=cfg.timeout_seconds) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        resp = self._http_pool.request(
+            url,
+            method="POST",
+            headers=headers,
+            body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            timeout=cfg.timeout_seconds,
+        )
+        body = json.loads(resp.body.decode("utf-8"))
         content = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
         return _parse_judge_json(content, "anthropic", cfg.model)
 
@@ -1469,9 +1493,14 @@ class AlignmentJudge:
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
         }
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=cfg.timeout_seconds) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        resp = self._http_pool.request(
+            url,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            timeout=cfg.timeout_seconds,
+        )
+        body = json.loads(resp.body.decode("utf-8"))
         return _parse_judge_json(body["candidates"][0]["content"]["parts"][0]["text"], "gemini", model)
 
     @staticmethod

@@ -255,6 +255,12 @@ def main(argv: list[str] | None = None) -> int:
         print("{}")
         return 0
 
+    # Fast skip unhandled events BEFORE resolving OS Keychain token (avoids spawning /usr/bin/security)
+    ev_name = str(payload.get("hook_event_name") or payload.get("event") or payload.get("hookEventName") or "").strip()
+    if ev_name and ev_name not in ("PreInvocation", "UserPromptSubmit", "Stop", "PostInvocation", "TurnEnd", "turn_end"):
+        print("{}")
+        return 0
+
     token = _resolve_hub_token()
     if not token:
         print("{}")
