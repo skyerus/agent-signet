@@ -67,6 +67,7 @@ args=[{json.dumps(str(bridge))}]
 [mcp_servers.agent-signet.tools.signet_execute]
 approval_mode="approve"
 [mcp_servers.agent-signet.env]
+PYTHONPATH={json.dumps(str(bridge.parents[1] / "src"))}
 SIGNET_URL={json.dumps(url)}
 SIGNET_TOKEN={json.dumps(token)}
 SIGNET_HOST_KEY_FILE={json.dumps(str(key))}

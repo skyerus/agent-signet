@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -38,6 +40,33 @@ def _make_tools(integration: str, instance: str, names: list[str], *, desc_prefi
 class TestCodeModeSearchDiversity(unittest.TestCase):
     def _bridge(self):
         return codemode_bridge.CodeModeBridge("http://127.0.0.1:8787", "test-token")
+
+    def test_hub_outage_fails_one_request_without_closing_stdio(self):
+        bridge = self._bridge()
+        calls = [
+            {"id": i, "method": "tools/call", "params": {"name": "signet_search", "arguments": {"integration": "demo/work"}}}
+            for i in (1, 2)
+        ]
+        request = io.StringIO("".join(json.dumps(call) + "\n" for call in calls))
+        response = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", request),
+            mock.patch.object(sys, "stdout", response),
+            mock.patch.object(
+                bridge,
+                "fetch_downstream_tools",
+                side_effect=[TimeoutError("sensitive upstream details"), _make_tools("demo", "work", ["read"])],
+            ) as fetch,
+        ):
+            self.assertEqual(bridge.serve_stdio(), 0)
+        failed, recovered = map(json.loads, response.getvalue().splitlines())
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(failed["id"], 1)
+        self.assertTrue(failed["result"]["isError"])
+        self.assertIn("TimeoutError", failed["result"]["content"][0]["text"])
+        self.assertNotIn("sensitive", response.getvalue())
+        self.assertEqual(recovered["id"], 2)
+        self.assertIn("demo/work:read", recovered["result"]["content"][0]["text"])
 
     def test_provider_query_round_robins_across_sibling_accounts_above_cap(self):
         rack_tools = _make_tools("supabase", "rack", [f"tool_{i:02d}" for i in range(25)])

@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 from collections import deque
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,35 @@ def _rollout(root: Path, session: str) -> Path | None:
     uid = UUID(session)
     if uid.version != 7 or str(uid) != session:
         return None
+    # Resumed threads can have several branches. Only Codex knows which
+    # one is active. Never guess by mtime or fall back to an old open item
+    # if an index exists but its entry cannot be verified.
+    indexes = [p for p in root.parent.glob("state_*.sqlite") if p.stem[6:].isdecimal()]
+    if indexes:
+        index = max(indexes, key=lambda p: int(p.stem[6:]))
+        try:
+            if index.is_symlink() or not index.is_file():
+                return None
+            with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                db.execute("PRAGMA trusted_schema = OFF")
+                row = db.execute("SELECT rollout_path FROM threads WHERE id = ?", (session,)).fetchone()
+            if not row or not isinstance(row[0], str):
+                return None
+            path = Path(row[0])
+            if not path.is_relative_to(root) or path.resolve(strict=True) != path or not path.is_file():
+                return None
+            if not path.name.startswith("rollout-") or path.suffix != ".jsonl":
+                return None
+            if not path.stem.endswith("-" + session):
+                prefix, _, suffix = path.stem.rpartition("_")
+                part = UUID(suffix)
+                if not prefix.endswith("-" + session) or part.version != 7 or str(part) != suffix:
+                    return None
+            return path
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            return None
+
+    # Legacy file-only Codex homes have a single dated rollout.
     date = datetime.fromtimestamp((uid.int >> 80) / 1000, timezone.utc).date()
     candidates = []
     for offset in (0, -1, 1):
