@@ -233,3 +233,170 @@ class TouchIdChallengeManager:
                 return False, "Invalid Touch ID Secure Enclave signature.", None
             self._challenges.pop(challenge_id, None)
             return True, "Touch ID Secure Enclave approval verified.", ch
+
+
+def canonical_agent_policy_payload(
+    *,
+    agent_id: str,
+    assurance_tier: str,
+    enforce_lease: bool,
+    grants: list[dict[str, Any]],
+    nonce: str,
+) -> bytes:
+    """
+    Deterministic payload signed by an enrolled Owner Secure Enclave key.
+    One signature simultaneously authorizes the live admin mutation (bound by `nonce`)
+    and cryptographically seals the agent's persisted policy row against direct DB tampering.
+    """
+    grants_canon = json.dumps(grants, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    grants_sha = hashlib.sha256(grants_canon.encode("utf-8")).hexdigest()
+    return (
+        f"signet-policy-v1\n"
+        f"agent={agent_id}\n"
+        f"tier={assurance_tier}\n"
+        f"enforce_lease={1 if enforce_lease else 0}\n"
+        f"grants_sha256={grants_sha}\n"
+        f"nonce={nonce}"
+    ).encode("utf-8")
+
+
+def canonical_owner_admin_payload(
+    *,
+    action: str,
+    target_id: str,
+    body_sha256: str,
+    nonce: str,
+) -> bytes:
+    """Deterministic payload signed by an Owner Secure Enclave key for non-policy admin actions (e.g. key registration)."""
+    return (
+        f"signet-admin-v1\n"
+        f"action={action}\n"
+        f"target={target_id}\n"
+        f"body_sha256={body_sha256}\n"
+        f"nonce={nonce}"
+    ).encode("utf-8")
+
+
+def verify_sealed_agent_policy(
+    agent: dict[str, Any],
+    owner_keys: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Verify an agent row's persisted `policy_sig_hex` against active enrolled Owner Touch ID keys."""
+    sig_hex = str(agent.get("policy_sig_hex") or "").strip()
+    nonce = str(agent.get("policy_sig_nonce") or "").strip()
+    if not sig_hex or not nonce:
+        return False, "Agent policy row is missing an Owner Touch ID seal."
+    payload = canonical_agent_policy_payload(
+        agent_id=str(agent["id"]),
+        assurance_tier=str(agent.get("assurance_tier") or "isolated"),
+        enforce_lease=bool(agent.get("enforce_lease", True)),
+        grants=list(agent.get("grants") or []),
+        nonce=nonce,
+    )
+    for k in owner_keys:
+        if not k.get("active", True):
+            continue
+        pk = str(k.get("pubkey_hex") or "")
+        if pk and verify_p256_ecdsa_sha256(pk, payload, sig_hex):
+            return True, f"Verified against owner key {k.get('id', '')}"
+    return False, "Persisted agent policy signature does not match current grants/tier/lease fields (possible DB tampering)."
+
+
+@dataclass(frozen=True)
+class OwnerPolicyChallenge:
+    challenge_id: str
+    action: str
+    target_id: str
+    nonce: str
+    payload_to_sign: bytes
+    reason: str
+    expires_at: int
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "challenge_id": self.challenge_id,
+            "action": self.action,
+            "target_id": self.target_id,
+            "nonce": self.nonce,
+            "reason": self.reason,
+            "expires_at": self.expires_at,
+            "payload_to_sign": self.payload_to_sign.decode("utf-8"),
+        }
+
+
+class OwnerPolicyChallengeManager:
+    """Thread-safe ephemeral store of single-use Owner Touch ID admin/policy challenges."""
+
+    def __init__(self, default_ttl_seconds: float = 90.0) -> None:
+        self._ttl = default_ttl_seconds
+        self._lock = threading.Lock()
+        self._challenges: dict[str, OwnerPolicyChallenge] = {}
+
+    def _prune_locked(self, now: int) -> None:
+        dead = [cid for cid, c in self._challenges.items() if c.expires_at <= now]
+        for cid in dead:
+            self._challenges.pop(cid, None)
+
+    def create(
+        self,
+        *,
+        action: str,
+        target_id: str,
+        payload_fn: Any,
+        reason: str,
+        ttl_seconds: float | None = None,
+    ) -> OwnerPolicyChallenge:
+        now = int(time.time())
+        ttl = int(ttl_seconds if ttl_seconds is not None else self._ttl)
+        nonce = secrets.token_hex(16)
+        payload = payload_fn(nonce)
+        ch = OwnerPolicyChallenge(
+            challenge_id="oadm_" + secrets.token_hex(12),
+            action=action,
+            target_id=target_id,
+            nonce=nonce,
+            payload_to_sign=payload,
+            reason=reason,
+            expires_at=now + max(15, min(ttl, 300)),
+        )
+        with self._lock:
+            self._prune_locked(now)
+            self._challenges[ch.challenge_id] = ch
+        return ch
+
+    def verify_and_consume(
+        self,
+        *,
+        challenge_id: str,
+        action: str,
+        target_id: str,
+        expected_payload_fn: Any,
+        signature_der_hex: str,
+        owner_keys: list[dict[str, Any]],
+    ) -> tuple[bool, str, OwnerPolicyChallenge | None, str]:
+        now = int(time.time())
+        with self._lock:
+            self._prune_locked(now)
+            ch = self._challenges.get(challenge_id)
+            if ch is None:
+                return False, "Unknown, already consumed, or expired Owner Touch ID challenge.", None, ""
+            if ch.action != action or ch.target_id != target_id:
+                return False, "Owner challenge does not match this action or target.", None, ""
+            if ch.expires_at <= now:
+                self._challenges.pop(challenge_id, None)
+                return False, "Owner Touch ID challenge expired.", None, ""
+            expected = expected_payload_fn(ch.nonce)
+            if expected != ch.payload_to_sign:
+                return False, "Request payload changed after Owner Touch ID challenge was issued.", None, ""
+            matched_key_id = ""
+            for k in owner_keys:
+                if not k.get("active", True):
+                    continue
+                pk = str(k.get("pubkey_hex") or "")
+                if pk and verify_p256_ecdsa_sha256(pk, ch.payload_to_sign, signature_der_hex):
+                    matched_key_id = str(k.get("id") or "")
+                    break
+            if not matched_key_id:
+                return False, "Invalid Owner Touch ID Secure Enclave signature.", None, ""
+            self._challenges.pop(challenge_id, None)
+            return True, "Owner Touch ID Secure Enclave approval verified.", ch, matched_key_id

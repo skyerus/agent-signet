@@ -150,6 +150,21 @@ class TestVpsIsolation(unittest.TestCase):
             self.assertIn("LoadCredentialEncrypted=signet-host-key-hermes-main:", dropin)
             self.assertIn("LoadCredentialEncrypted=signet-host-key-riptide-vps:", dropin)
 
+    def test_vps_split_ops_script_syntax_and_no_docker_escalation(self):
+        script = ROOT / "deploy" / "vps-split-ops.sh"
+        self.assertTrue(script.is_file())
+        subprocess.run(["bash", "-n", str(script)], check=True)
+        res = subprocess.run(
+            ["bash", str(script)],
+            env={**os.environ, "DRY_RUN": "1", "OPS_SSH_PUBKEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ops@test"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Provisioning 'ops' user", res.stdout)
+        self.assertNotIn("usermod -aG docker", res.stdout)
+        self.assertNotIn("agent-signet.service", script.read_text("utf-8").split("Cmnd_Alias OPS_APP_SYSTEMCTL")[1])
+
 
 if __name__ == "__main__":
     unittest.main()
