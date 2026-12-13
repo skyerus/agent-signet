@@ -915,12 +915,19 @@ class CodeModeBridge:
             elif method == "tools/call":
                 name = str(params.get("name") or "")
                 cargs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-                if name == "signet_search":
-                    result = self.handle_search(cargs)
-                elif name == "signet_execute":
-                    result = self.handle_execute(cargs, meta=params.get("_meta"))
-                else:
-                    result = {"isError": True, "content": [{"type": "text", "text": f"Unknown Code Mode tool: {name}"}]}
+                try:
+                    if name == "signet_search":
+                        result = self.handle_search(cargs)
+                    elif name == "signet_execute":
+                        result = self.handle_execute(cargs, meta=params.get("_meta"))
+                    else:
+                        result = {"isError": True, "content": [{"type": "text", "text": f"Unknown Code Mode tool: {name}"}]}
+                except Exception as exc:
+                    # A failed Hub lookup must not tear down the stdio session.
+                    # Never echo upstream data or replay a possibly submitted write.
+                    self._http.close()
+                    message = f"Agent Signet request failed ({type(exc).__name__})."
+                    result = {"isError": True, "content": [{"type": "text", "text": message}]}
                 resp = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
             else:
                 resp = {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}

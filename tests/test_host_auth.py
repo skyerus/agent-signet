@@ -5,12 +5,14 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,7 +35,7 @@ class TestHostAuth(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.ctx = SignetContext(self.root, judge_config=JudgeConfig(provider="heuristic"))
         self.addCleanup(self.ctx.close)
         self.ctx.store.upsert_upstream("demo-mail", "work", "builtin_demo", {})
@@ -184,6 +186,56 @@ class TestHostAuth(unittest.TestCase):
             self.assertTrue(self.bridge(args, meta=meta)["isError"])
             self.assertEqual(judge.call_count, 2)
         self.assertEqual(self.ctx.store.list_escalations(), [])
+
+    def test_codex_uses_only_the_indexed_continuation(self):
+        old, original = self.codex_call(intent="Old request", turn="old", item="old-item")
+        first = original.read_bytes()
+        meta, _ = self.codex_call()
+        part = original.with_name(original.stem + "_01a26af1-52d6-7163-bac9-e3170243ff3c.jsonl")
+        original.rename(part)
+        # An earlier branch may still look open. Neither that nor a newer
+        # unindexed segment can be selected by the caller's MCP metadata.
+        original.write_bytes(first)
+        decoy = original.with_name(original.stem + "_01a26af1-52d6-7163-bac9-e3170243ff3d.jsonl")
+        decoy.write_bytes(first)
+        with closing(sqlite3.connect(self.root / ".codex" / "state_5.sqlite")) as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, ?)", (meta["threadId"], str(part)))
+            db.commit()
+        with patch.object(self.ctx.judge, "evaluate", wraps=self.ctx.judge.evaluate) as judge:
+            self.assertTrue(self.bridge({"code": CODE}, meta=old)["isError"])
+            judge.assert_not_called()
+            result = self.bridge({"code": CODE}, meta=meta)
+            self.assertFalse(result.get("isError"), result)
+            self.assertEqual(judge.call_args.kwargs["user_messages"], [INTENT])
+            self.assertTrue(self.bridge({"code": CODE}, meta=meta)["isError"])
+            judge.assert_called_once()
+
+    def test_invalid_codex_index_never_falls_back_to_the_original(self):
+        from agent_signet.codex_intent import _rollout
+
+        meta, original = self.codex_call()
+        session = meta["threadId"]
+        home = self.root / ".codex"
+        outside = self.root / original.name
+        outside.write_bytes(original.read_bytes())
+        symlink = original.with_name(original.stem + "_01a26af1-52d6-7163-bac9-e3170243ff3c.jsonl")
+        symlink.symlink_to(outside)
+        other = original.with_name(original.name.replace(session, "01a26af1-52d6-7163-bac9-e3170243ff3c"))
+        other.write_bytes(original.read_bytes())
+        store = home / "state_5.sqlite"
+        with closing(sqlite3.connect(store)) as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, ?)", (session, str(original)))
+            db.commit()
+            self.assertEqual(_rollout(home / "sessions", session), original)
+            for bad in (outside, symlink, other, original.with_name("missing.jsonl"), None):
+                db.execute("INSERT OR REPLACE INTO threads VALUES (?, ?)", (session, str(bad) if bad else None))
+                db.commit()
+                with self.subTest(path=bad):
+                    self.assertIsNone(_rollout(home / "sessions", session))
+        store.write_bytes(b"unavailable")
+        self.assertIsNone(_rollout(home / "sessions", session))
 
     def test_direct_mcp_must_match_recorded_arguments_and_call(self):
         meta, path = self.codex_call()
