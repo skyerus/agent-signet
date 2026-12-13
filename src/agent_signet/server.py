@@ -37,7 +37,7 @@ from .drive_downloads import (
     is_google_drive_upstream,
 )
 from .escalations import EscalationManager
-from .guard import PriorDenialMemory
+from .guard import PriorDenialMemory, format_prior_denials_for_prompt
 from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
 from .ledger import ConversationLedger
@@ -818,6 +818,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             },
                             "judge": {
                                 "judge": jcfg.to_public_dict(),
+                                "cache_stats": ctx.judge.cache_stats(),
                                 "available_providers": detect_available_providers(),
                             },
                             "escalations": {"escalations": pending_escs},
@@ -852,6 +853,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         200,
                         {
                             "judge": ctx.judge.config.to_public_dict(),
+                            "cache_stats": ctx.judge.cache_stats(),
                             "available_providers": detect_available_providers(),
                         },
                     )
@@ -1958,7 +1960,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     parts.append(
                         "Trusted prior blocks YOU previously issued in this same conversation "
                         "(if the user subsequently replied 'yes' / 'go ahead' / 'approve' to confirm this exact action, return 'allow'): "
-                        + json.dumps(prior_denials, ensure_ascii=True)
+                        + format_prior_denials_for_prompt(prior_denials)
                     )
                 return "\n".join(parts)
 

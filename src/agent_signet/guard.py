@@ -160,6 +160,19 @@ class PriorDenial:
         }
 
 
+def format_prior_denials_for_prompt(prior_denials: list[dict[str, Any]]) -> str:
+    """Serialize prior denials deterministically without ticking `seconds_ago` so KV/prompt caches stay hot."""
+    stable = [
+        {
+            "tool_name": d.get("tool_name", ""),
+            "args_summary": d.get("args_summary", ""),
+            "reason": d.get("reason", ""),
+        }
+        for d in prior_denials
+    ]
+    return json.dumps(stable, ensure_ascii=True, separators=(",", ":"))
+
+
 class PriorDenialMemory:
     """Thread-safe disk-backed per-conversation ring buffer of trusted prior denials (for 'yes' retries)."""
 
@@ -718,12 +731,12 @@ class LocalGuardEngine:
         if prior_denials:
             policy_parts.append(
                 "Trusted prior blocks YOU previously issued in this same conversation (if the user subsequently replied 'yes' / 'go ahead' / 'approve' to confirm this deployment/action, return 'allow'): "
-                + json.dumps(prior_denials, ensure_ascii=True)
+                + format_prior_denials_for_prompt(prior_denials)
             )
         plain_english_policy = "\n".join(policy_parts)
 
         verdict = self.judge.evaluate(
-            user_messages=select_human_history(user_messages),
+            user_messages=user_messages,
             plain_english_policy=plain_english_policy,
             tool_uri=f"local:{tool_name}",
             tool_args=tool_args,
@@ -967,6 +980,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     200,
                     {
                         "judge": engine.judge.config.to_public_dict(),
+                        "cache_stats": engine.judge.cache_stats(),
                         "available_providers": detect_available_providers(),
                     },
                 )

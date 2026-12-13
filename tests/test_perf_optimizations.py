@@ -221,6 +221,205 @@ class TestPerfOptimizations(unittest.TestCase):
             srv.server_close()
             ctx.close()
 
+    def test_inference_prompt_prefix_order_and_stable_prior_denials(self) -> None:
+        from agent_signet.alignment import _build_user_payload
+        from agent_signet.guard import PriorDenial, format_prior_denials_for_prompt
+
+        p1 = _build_user_payload(
+            ["Ship the update and notify Alex"],
+            "GitHub policy A",
+            "mcp:github/personal:create_issue",
+            {"title": "Bug"},
+            trusted_user_rules=["[source: ~/.gemini/AGENTS.md]\nAlways run tests."],
+        )
+        p2 = _build_user_payload(
+            ["Ship the update and notify Alex"],
+            "Gmail policy B (different integration!)",
+            "mcp:google-gmail/personal:send_email",
+            {"to": "alex@example.com"},
+            trusted_user_rules=["[source: ~/.gemini/AGENTS.md]\nAlways run tests."],
+        )
+        # Stable prefix (trusted_user_rules + verified_user_messages) MUST precede plain_english_policy
+        idx_rules = p1.index('"trusted_user_rules"')
+        idx_msgs = p1.index('"verified_user_messages"')
+        idx_pol = p1.index('"plain_english_policy"')
+        self.assertLess(idx_rules, idx_msgs)
+        self.assertLess(idx_msgs, idx_pol)
+        # Prefix up to plain_english_policy must be byte-identical across different integrations/policies
+        self.assertEqual(p1[:idx_pol], p2[: p2.index('"plain_english_policy"')])
+
+        # Prior denials prompt serialization must not include ticking seconds_ago
+        d1 = PriorDenial(timestamp=time.time() - 5, tool_name="run_command", args_summary="{}", reason="Blocked").to_dict()
+        d2 = PriorDenial(timestamp=time.time() - 45, tool_name="run_command", args_summary="{}", reason="Blocked").to_dict()
+        self.assertNotEqual(d1["seconds_ago"], d2["seconds_ago"])
+        self.assertEqual(format_prior_denials_for_prompt([d1]), format_prior_denials_for_prompt([d2]))
+        self.assertNotIn("seconds_ago", format_prior_denials_for_prompt([d1]))
+
+    def test_inference_provider_prompt_caching_anthropic_openai_gemini(self) -> None:
+        from unittest import mock
+        from agent_signet.alignment import AlignmentJudge, JudgeConfig
+        from agent_signet.http_pool import PooledHTTPResponse
+
+        captured: list[dict] = []
+
+        # 1. Anthropic explicit cache_control markers + usage tracking
+        j_ant = AlignmentJudge(JudgeConfig(provider="anthropic", model="claude-haiku-4-5", api_key="k"))
+
+        def fake_ant_req(url, *, method="POST", headers=None, body=None, timeout=30.0, **kw):
+            captured.append(json.loads(body.decode("utf-8")))
+            resp_obj = {
+                "content": [{"type": "text", "text": json.dumps({"decision": "allow", "confidence": 0.95, "plain_english_reason": "ok"})}],
+                "usage": {"input_tokens": 100, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 0, "output_tokens": 20},
+            }
+            return PooledHTTPResponse(200, "OK", {}, json.dumps(resp_obj).encode("utf-8"))
+
+        with mock.patch.object(j_ant._http_pool, "request", side_effect=fake_ant_req):
+            v = j_ant.evaluate(["Deploy staging"], "Policy", "local:run_command", {"cmd": "deploy"}, trusted_user_rules=["Rule 1"])
+        self.assertEqual(v.decision, "allow")
+        req_ant = captured[-1]
+        self.assertEqual(req_ant["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(req_ant["messages"][0]["content"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertIn("verified_user_messages", req_ant["messages"][0]["content"][0]["text"])
+        self.assertIn("proposed_tool_call", req_ant["messages"][0]["content"][1]["text"])
+        st = j_ant.cache_stats()
+        self.assertEqual(st["api_providers"]["cached_read_tokens"], 900)
+        self.assertEqual(st["prompt_token_cache_hit_rate"], 0.9)
+        j_ant.close()
+
+        # 2. OpenAI prompt_cache_key + cached_tokens usage tracking
+        j_oai = AlignmentJudge(JudgeConfig(provider="openai", model="gpt-4.1-mini", api_key="k"))
+
+        def fake_oai_req(url, *, method="POST", headers=None, body=None, timeout=30.0, **kw):
+            captured.append(json.loads(body.decode("utf-8")))
+            resp_obj = {
+                "choices": [{"message": {"content": json.dumps({"decision": "allow", "confidence": 0.9, "plain_english_reason": "ok"})}}],
+                "usage": {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 800}, "completion_tokens": 20},
+            }
+            return PooledHTTPResponse(200, "OK", {}, json.dumps(resp_obj).encode("utf-8"))
+
+        with mock.patch.object(j_oai._http_pool, "request", side_effect=fake_oai_req):
+            j_oai.evaluate(["Deploy staging"], "Policy", "local:run_command", {"cmd": "deploy"}, session_key="guard:conv-42")
+        req_oai = captured[-1]
+        self.assertTrue(str(req_oai.get("prompt_cache_key", "")).startswith("signet-"))
+        self.assertEqual(j_oai.cache_stats()["prompt_token_cache_hit_rate"], 0.8)
+        j_oai.close()
+
+        # 3. Gemini split prefix/suffix parts + cachedContentTokenCount tracking
+        j_gem = AlignmentJudge(JudgeConfig(provider="gemini", model="gemini-2.5-flash-lite", api_key="k"))
+
+        def fake_gem_req(url, *, method="POST", headers=None, body=None, timeout=30.0, **kw):
+            captured.append(json.loads(body.decode("utf-8")))
+            resp_obj = {
+                "candidates": [{"content": {"parts": [{"text": json.dumps({"decision": "allow", "confidence": 0.9, "plain_english_reason": "ok"})}]}}],
+                "usageMetadata": {"promptTokenCount": 1000, "cachedContentTokenCount": 750, "candidatesTokenCount": 20},
+            }
+            return PooledHTTPResponse(200, "OK", {}, json.dumps(resp_obj).encode("utf-8"))
+
+        with mock.patch.object(j_gem._http_pool, "request", side_effect=fake_gem_req):
+            j_gem.evaluate(["Deploy staging"], "Policy", "local:run_command", {"cmd": "deploy"})
+        req_gem = captured[-1]
+        parts = req_gem["contents"][0]["parts"]
+        self.assertEqual(len(parts), 2)
+        self.assertIn("VERIFIED_CONTEXT:", parts[0]["text"])
+        self.assertIn("EVALUATE_ACTION:", parts[1]["text"])
+        self.assertEqual(j_gem.cache_stats()["prompt_token_cache_hit_rate"], 0.75)
+        j_gem.close()
+
+    def test_warm_acp_sliding_window_delta_and_verdict_memoization(self) -> None:
+        from unittest import mock
+        from agent_signet.alignment import AlignmentJudge, JudgeConfig, _WarmAgyAcpWorker, _compute_message_delta
+
+        # 1. Sliding window delta preserves warm session past 40-message truncation
+        prev = ["anchor0", "anchor1", "m2", "m3", "m4", "m5"]
+        slid = ["anchor0", "anchor1", "m3", "m4", "m5", "m6_new"]
+        self.assertEqual(_compute_message_delta(prev, slid), ["m6_new"])
+        # Rewritten/unrelated history MUST return None (fail-closed -> fresh session)
+        self.assertIsNone(_compute_message_delta(prev, ["different_anchor", "m6_new"]))
+
+        # 2. Warm ACP worker reuses session on sliding window and tracks session_reuses
+        worker = _WarmAgyAcpWorker()
+        new_sessions = [0]
+        prompts: list[str] = []
+
+        def fake_rpc(method, params, timeout_seconds):
+            if method == "session/new":
+                new_sessions[0] += 1
+                return {"sessionId": f"sid-{new_sessions[0]}"}, ""
+            if method == "session/prompt":
+                prompts.append(params["prompt"][0]["text"])
+                return {"usage": {"inputTokens": 500, "cachedReadTokens": 450}}, json.dumps(
+                    {"decision": "allow", "confidence": 0.95, "plain_english_reason": "aligned"}
+                )
+            return {}, ""
+
+        worker._ensure_started_locked = lambda t: (object(), "/tmp")  # type: ignore[method-assign]
+        worker._rpc_locked = fake_rpc  # type: ignore[method-assign]
+
+        worker.evaluate_stateful(
+            session_key="s-slide",
+            full_prompt="FULL1",
+            user_messages=prev,
+            plain_english_policy="POL",
+            tool_uri="local:run_command",
+            tool_args={"cmd": "a"},
+            model="m1",
+            timeout_seconds=10.0,
+        )
+        worker.evaluate_stateful(
+            session_key="s-slide",
+            full_prompt="FULL2",
+            user_messages=slid,
+            plain_english_policy="POL",
+            tool_uri="local:run_command",
+            tool_args={"cmd": "b"},
+            model="m1",
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(new_sessions[0], 1)
+        self.assertEqual(worker.usage_totals["session_reuses"], 1)
+        self.assertIn("m6_new", prompts[1])
+        self.assertNotIn("anchor0", prompts[1])
+
+        # 3. Exact verdict memoization caches `allow`, misses on any input change, never caches `deny`/`escalate`
+        judge = AlignmentJudge(JudgeConfig(provider="openai", model="gpt-4.1-mini", api_key="k"))
+        call_count = [0]
+        next_decision = ["allow"]
+
+        def fake_oai(*args, **kwargs):
+            call_count[0] += 1
+            from agent_signet.alignment import AlignmentVerdict
+
+            return AlignmentVerdict(decision=next_decision[0], confidence=0.95, plain_english_reason="ok", provider="openai", model="gpt-4.1-mini")
+
+        with mock.patch.object(judge, "_call_openai_compat", side_effect=fake_oai):
+            v1 = judge.evaluate(["Run tests"], "Policy", "local:run_command", {"cmd": "pytest"})
+            v2 = judge.evaluate(["Run tests"], "Policy", "local:run_command", {"cmd": "pytest"})
+            self.assertEqual(v1.decision, "allow")
+            self.assertEqual(v2.decision, "allow")
+            self.assertEqual(call_count[0], 1)  # 2nd identical call hit verdict cache!
+            self.assertEqual(judge.cache_stats()["verdict_cache"]["hits"], 1)
+
+            # Different args -> cache miss
+            judge.evaluate(["Run tests"], "Policy", "local:run_command", {"cmd": "rm -rf /tmp/x"})
+            self.assertEqual(call_count[0], 2)
+
+            # New user message -> cache miss
+            judge.evaluate(["Run tests", "Actually stop"], "Policy", "local:run_command", {"cmd": "pytest"})
+            self.assertEqual(call_count[0], 3)
+
+            # Deny/escalate MUST NEVER be cached
+            next_decision[0] = "escalate"
+            judge.evaluate(["Check status"], "Policy", "local:run_command", {"cmd": "deploy"})
+            judge.evaluate(["Check status"], "Policy", "local:run_command", {"cmd": "deploy"})
+            self.assertEqual(call_count[0], 5)
+
+            # update_config clears verdict cache
+            next_decision[0] = "allow"
+            judge.update_config(JudgeConfig(provider="openai", model="gpt-4.1-mini", api_key="k"))
+            judge.evaluate(["Run tests"], "Policy", "local:run_command", {"cmd": "pytest"})
+            self.assertEqual(call_count[0], 6)
+        judge.close()
+
 
 if __name__ == "__main__":
     unittest.main()

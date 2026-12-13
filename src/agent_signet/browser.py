@@ -1417,14 +1417,14 @@ class BrowserJudgeEngine:
                     grounding["visual_target"] = {
                         "coordinate": env.coordinate,
                         "crosshair_and_zoom_drawn": bool(annotated.get("annotated")),
-                        "screenshot_age_seconds": max(0, int(now - obs.captured_at)),
+                        "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
                         "screenshot_sha256": capture_sha256,
                     }
             else:
                 grounding["visual_target"] = {
                     "coordinate": env.coordinate,
                     "crosshair_and_zoom_drawn": False,
-                    "screenshot_age_seconds": max(0, int(now - obs.captured_at)),
+                    "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
                     "screenshot_sha256": capture_sha256,
                 }
         elif has_fresh_screenshot and obs is not None:
@@ -1447,7 +1447,7 @@ class BrowserJudgeEngine:
                     cached_mime, cached_b64 = c_mime, c_b64
                 images.append({"mime_type": cached_mime or "image/jpeg", "data": cached_b64})
             grounding["visual_context"] = {
-                "screenshot_age_seconds": max(0, int(now - obs.captured_at)),
+                "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
                 "screenshot_sha256": capture_sha256,
             }
 
@@ -1464,7 +1464,17 @@ class BrowserJudgeEngine:
         # Policy prompt
         policy = BROWSER_JUDGE_POLICY
         if prior_denials:
-            policy += "\nTrusted prior blocks in this conversation: " + json.dumps(prior_denials, ensure_ascii=True)
+            stable_denials = [
+                {
+                    "tool_name": d.get("tool_name", ""),
+                    "args_summary": d.get("args_summary", ""),
+                    "reason": d.get("reason", ""),
+                }
+                for d in prior_denials
+            ]
+            policy += "\nTrusted prior blocks in this conversation: " + json.dumps(
+                stable_denials, ensure_ascii=True, separators=(",", ":")
+            )
 
         browser_session_key = _compute_browser_session_key(scope_key, env, current_url)
         verdict = self.judge.evaluate(

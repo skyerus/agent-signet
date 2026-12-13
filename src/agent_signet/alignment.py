@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -313,11 +314,12 @@ def _build_user_payload(
     clean_msgs = select_human_history(user_messages)
     clean_rules = normalize_trusted_rules(trusted_user_rules)
     body: dict[str, Any] = {}
-    # Place stable standing rules first so stateless API judges hit automatic prompt-prefix caching.
+    # Order strictly from most-stable -> append-only -> per-call dynamic so
+    # stateless API & CLI judges hit automatic prompt-prefix caching across tools.
     if clean_rules:
         body["trusted_user_rules"] = clean_rules
-    body["plain_english_policy"] = plain_english_policy
     body["verified_user_messages"] = clean_msgs
+    body["plain_english_policy"] = plain_english_policy
     body["proposed_tool_call"] = {
         "tool_uri": tool_uri,
         "arguments": tool_args,
@@ -325,6 +327,64 @@ def _build_user_payload(
     if grounding:
         body["untrusted_environment_observation"] = grounding
     return json.dumps(body, separators=(",", ":"), ensure_ascii=True)
+
+
+def _split_cacheable_payload(
+    user_messages: list[str],
+    plain_english_policy: str,
+    tool_uri: str,
+    tool_args: dict[str, Any],
+    grounding: dict[str, Any] | None = None,
+    trusted_user_rules: list[str] | None = None,
+) -> tuple[str, str]:
+    """
+    Split the judge input into:
+      1. `stable_prefix`: trusted standing rules + verified human conversation prefix (cacheable across calls)
+      2. `dynamic_suffix`: per-integration policy + proposed tool call + untrusted environment grounding
+    """
+    clean_msgs = select_human_history(user_messages)
+    clean_rules = normalize_trusted_rules(trusted_user_rules)
+    prefix_obj: dict[str, Any] = {}
+    if clean_rules:
+        prefix_obj["trusted_user_rules"] = clean_rules
+    prefix_obj["verified_user_messages"] = clean_msgs
+    suffix_obj: dict[str, Any] = {
+        "plain_english_policy": plain_english_policy,
+        "proposed_tool_call": {
+            "tool_uri": tool_uri,
+            "arguments": tool_args,
+        },
+    }
+    if grounding:
+        suffix_obj["untrusted_environment_observation"] = grounding
+    return (
+        json.dumps(prefix_obj, separators=(",", ":"), ensure_ascii=True),
+        json.dumps(suffix_obj, separators=(",", ":"), ensure_ascii=True),
+    )
+
+
+def _compute_message_delta(prev_msgs: list[str], new_msgs: list[str]) -> list[str] | None:
+    """
+    Return the incremental new user messages when `new_msgs` extends `prev_msgs`,
+    supporting both exact append-only prefixes AND sliding-window truncation
+    (where opening anchors match and a contiguous suffix of `prev_msgs` overlaps `new_msgs`).
+    Returns None if history was rewritten/shortened so the caller starts a fresh session (fail-closed).
+    """
+    if not prev_msgs:
+        return list(new_msgs)
+    # 1. Exact append-only prefix match (common case)
+    if len(new_msgs) >= len(prev_msgs) and new_msgs[: len(prev_msgs)] == prev_msgs:
+        return list(new_msgs[len(prev_msgs) :])
+    # 2. Sliding-window overlap (e.g. hook capped at max_messages=40 while keeping opening anchors + recent tail)
+    if len(prev_msgs) >= 4 and len(new_msgs) >= 4 and new_msgs[0] == prev_msgs[0]:
+        # Find the longest contiguous suffix of prev_msgs (length >= 2) appearing inside new_msgs
+        max_overlap = min(len(prev_msgs) - 1, len(new_msgs) - 1)
+        for overlap in range(max_overlap, 1, -1):
+            tail = prev_msgs[-overlap:]
+            for idx in range(1, len(new_msgs) - overlap + 1):
+                if new_msgs[idx : idx + overlap] == tail:
+                    return list(new_msgs[idx + overlap :])
+    return None
 
 
 def _parse_judge_json(raw_text: str, provider: str, model: str = "") -> AlignmentVerdict:
@@ -444,6 +504,7 @@ class _WarmAgyAcpWorker:
         self._start_profile_idx = 0
         self.usage_totals: dict[str, int] = {
             "sessions": 0,
+            "session_reuses": 0,
             "calls": 0,
             "input_tokens": 0,
             "cached_read_tokens": 0,
@@ -677,11 +738,22 @@ class _WarmAgyAcpWorker:
                 self._close_session_locked(old.session_id)
 
     def _handle_start_or_auth_failure_locked(self, exc: Exception) -> None:
-        """Advance to the next launch profile if a lean profile failed auth/startup (e.g. --gemini-dir on file-auth)."""
+        """Advance to the next launch profile if a lean profile failed auth/startup; preserve warm sessions on isolated timeouts."""
         msg = str(exc).lower()
-        if any(k in msg for k in ("authentication", "auth", "unknown flag", "unknown agent", "agent not found", "flag provided but not defined")):
+        is_auth_or_flag = any(
+            k in msg
+            for k in ("authentication", "auth", "unknown flag", "unknown agent", "agent not found", "flag provided but not defined")
+        )
+        if is_auth_or_flag:
             self._start_profile_idx += 1
-        self._reset_locked()
+            self._reset_locked()
+            return
+        # If the underlying ACP process is dead or the pipe broke, reset everything cleanly
+        if self._proc is None or self._proc.poll() is not None or isinstance(exc, (BrokenPipeError, ConnectionResetError, OSError)):
+            self._reset_locked()
+            return
+        if "closed stdout" in msg or "exited unexpectedly" in msg:
+            self._reset_locked()
 
     def evaluate(
         self,
@@ -754,16 +826,18 @@ class _WarmAgyAcpWorker:
                     _, cwd = self._ensure_started_locked(timeout_seconds)
                     self._prune_sessions_locked(now)
                     sess = self._sessions.get(session_key)
-                    can_reuse = (
-                        sess is not None
-                        and sess.model == model
-                        and sess.turn_count < self._max_turns
-                        and (now - sess.last_used_at) <= self._session_ttl
-                        and len(norm_msgs) >= len(sess.sent_messages)
-                        and norm_msgs[: len(sess.sent_messages)] == sess.sent_messages
+                    delta = (
+                        _compute_message_delta(sess.sent_messages, norm_msgs)
+                        if (
+                            sess is not None
+                            and sess.model == model
+                            and sess.turn_count < self._max_turns
+                            and (now - sess.last_used_at) <= self._session_ttl
+                        )
+                        else None
                     )
-                    if can_reuse and sess is not None:
-                        delta = norm_msgs[len(sess.sent_messages) :]
+                    can_reuse = sess is not None and delta is not None
+                    if can_reuse and sess is not None and delta is not None:
                         new_imgs = [(h, mime, b64) for (h, mime, b64) in hashed_imgs if h not in sess.sent_image_hashes]
                         delta_obj: dict[str, Any] = {
                             "proposed_tool_call": {"tool_uri": tool_uri, "arguments": tool_args},
@@ -797,6 +871,7 @@ class _WarmAgyAcpWorker:
                             sess.image_count += len(new_imgs)
                             sess.turn_count += 1
                             sess.last_used_at = time.monotonic()
+                            self.usage_totals["session_reuses"] += 1
                             return text
                         except Exception:
                             # Evict stale/broken session and fall through to a fresh session/new
@@ -909,18 +984,20 @@ class _WarmAgyAcpWorker:
                     else:
                         new_env_imgs = env_imgs
 
-                    can_reuse = (
-                        sess is not None
-                        and sess.model == model
-                        and sess.turn_count < self._max_browser_turns
-                        and (now - sess.last_used_at) <= self._browser_ttl
-                        and (sess.image_count + len(new_user_imgs) + len(new_env_imgs)) <= self._max_browser_images
-                        and len(norm_msgs) >= len(sess.sent_messages)
-                        and norm_msgs[: len(sess.sent_messages)] == sess.sent_messages
+                    delta = (
+                        _compute_message_delta(sess.sent_messages, norm_msgs)
+                        if (
+                            sess is not None
+                            and sess.model == model
+                            and sess.turn_count < self._max_browser_turns
+                            and (now - sess.last_used_at) <= self._browser_ttl
+                            and (sess.image_count + len(new_user_imgs) + len(new_env_imgs)) <= self._max_browser_images
+                        )
+                        else None
                     )
+                    can_reuse = sess is not None and delta is not None
 
-                    if can_reuse and sess is not None:
-                        delta = norm_msgs[len(sess.sent_messages) :]
+                    if can_reuse and sess is not None and delta is not None:
                         delta_grounding = dict(grounding) if isinstance(grounding, dict) else {}
                         if env_imgs and not new_env_imgs and image_dedup_key:
                             delta_grounding["screenshot_already_in_session"] = image_dedup_key
@@ -964,6 +1041,7 @@ class _WarmAgyAcpWorker:
                             sess.image_count += len(new_user_imgs) + len(new_env_imgs)
                             sess.turn_count += 1
                             sess.last_used_at = time.monotonic()
+                            self.usage_totals["session_reuses"] += 1
                             return text
                         except Exception:
                             old = self._browser_sessions.pop(browser_session_key, None)
@@ -1008,14 +1086,94 @@ class _WarmAgyAcpWorker:
             raise RuntimeError("Warm agy acp stateful browser review failed")
 
 
+class _VerdictCache:
+    """
+    Bounded, TTL-enforced content-addressed memoization cache for exact AlignmentJudge `allow` verdicts.
+
+    Every security-relevant input (provider, model, verified user messages, trusted standing rules,
+    policy, tool URI, canonical tool arguments, grounding, and image digests) is hashed with SHA-256.
+    Only high-confidence `allow` verdicts are cached (errors, timeouts, `deny`, and `escalate` always
+    re-evaluate fail-closed).
+    """
+
+    def __init__(self, max_entries: int = 512, ttl_seconds: float = 120.0) -> None:
+        self._max = max(16, int(max_entries))
+        self._ttl = max(1.0, float(ttl_seconds))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[float, AlignmentVerdict]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: str) -> AlignmentVerdict | None:
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                self.misses += 1
+                return None
+            exp, verdict = item
+            if exp <= now:
+                self._entries.pop(key, None)
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return verdict
+
+    def put(self, key: str, verdict: AlignmentVerdict) -> None:
+        if verdict.decision != "allow" or verdict.confidence <= 0.0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._entries[key] = (now + self._ttl, verdict)
+            self._entries.move_to_end(key)
+            while self._entries:
+                first_k, (exp, _) = next(iter(self._entries.items()))
+                if exp <= now or len(self._entries) > self._max:
+                    self._entries.pop(first_k, None)
+                else:
+                    break
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"hits": self.hits, "misses": self.misses, "entries": len(self._entries)}
+
+
+def _hash_image_list(images: list[dict[str, str]] | None) -> list[str]:
+    if not images:
+        return []
+    out: list[str] = []
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        b64 = str(img.get("data") or "").strip()
+        mime = str(img.get("mime_type") or img.get("mimeType") or "").strip().lower()
+        if b64:
+            out.append(mime + ":" + hashlib.sha256(b64.encode("ascii", errors="ignore")).hexdigest()[:24])
+    return out
+
+
 class AlignmentJudge:
-    """Thread-safe hot-swappable Alignment Judge."""
+    """Thread-safe hot-swappable Alignment Judge with multi-layer inference caching."""
 
     def __init__(self, config: JudgeConfig) -> None:
         self._lock = threading.Lock()
         self._config = config
         self._agy_worker = _WarmAgyAcpWorker()
         self._http_pool = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
+        self._verdict_cache = _VerdictCache(max_entries=512, ttl_seconds=120.0)
+        self._api_usage_lock = threading.Lock()
+        self._api_usage: dict[str, int] = {
+            "calls": 0,
+            "input_tokens": 0,
+            "cached_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "output_tokens": 0,
+        }
 
     def close(self) -> None:
         self._agy_worker.close()
@@ -1029,6 +1187,72 @@ class AlignmentJudge:
     def update_config(self, new_config: JudgeConfig) -> None:
         with self._lock:
             self._config = new_config
+        self._verdict_cache.clear()
+
+    def _record_api_usage(
+        self,
+        *,
+        input_tokens: int = 0,
+        cached_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> None:
+        with self._api_usage_lock:
+            self._api_usage["calls"] += 1
+            self._api_usage["input_tokens"] += max(0, int(input_tokens))
+            self._api_usage["cached_read_tokens"] += max(0, int(cached_read_tokens))
+            self._api_usage["cache_creation_tokens"] += max(0, int(cache_creation_tokens))
+            self._api_usage["output_tokens"] += max(0, int(output_tokens))
+
+    def cache_stats(self) -> dict[str, Any]:
+        """Return live inference caching telemetry across verdict memoization, ACP sessions, and API providers."""
+        vstats = self._verdict_cache.stats()
+        acp_totals = dict(getattr(self._agy_worker, "usage_totals", {}) or {})
+        with self._api_usage_lock:
+            api_totals = dict(self._api_usage)
+        total_input = int(acp_totals.get("input_tokens", 0)) + int(api_totals.get("input_tokens", 0))
+        total_cached = int(acp_totals.get("cached_read_tokens", 0)) + int(api_totals.get("cached_read_tokens", 0))
+        total_verdict_lookups = vstats["hits"] + vstats["misses"]
+        return {
+            "verdict_cache": {
+                **vstats,
+                "hit_rate": round(vstats["hits"] / total_verdict_lookups, 4) if total_verdict_lookups else 0.0,
+            },
+            "acp_worker": acp_totals,
+            "api_providers": api_totals,
+            "prompt_token_cache_hit_rate": round(total_cached / total_input, 4) if total_input else 0.0,
+        }
+
+    @staticmethod
+    def _verdict_cache_key(
+        cfg: JudgeConfig,
+        clean_msgs: list[str],
+        plain_english_policy: str,
+        tool_uri: str,
+        tool_args: dict[str, Any],
+        *,
+        clean_rules: list[str] | None,
+        grounding: dict[str, Any] | None,
+        user_images: list[dict[str, str]] | None,
+        images: list[dict[str, str]] | None,
+        scope_ns: str,
+    ) -> str:
+        envelope = {
+            "p": cfg.provider,
+            "m": cfg.model,
+            "ns": scope_ns,
+            "u": clean_msgs,
+            "r": clean_rules or [],
+            "pol": plain_english_policy,
+            "uri": tool_uri,
+            "args": tool_args,
+            "g": grounding or None,
+            "ui": _hash_image_list(user_images),
+            "ei": _hash_image_list(images),
+        }
+        return hashlib.sha256(
+            json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
 
     def evaluate(
         self,
@@ -1062,48 +1286,74 @@ class AlignmentJudge:
         if cfg.provider == "heuristic":
             return self._evaluate_heuristic(clean_msgs, tool_uri, tool_args, trusted_user_rules=clean_rules)
 
+        use_verdict_cache = os.environ.get("SIGNET_VERDICT_CACHE", "1").strip() != "0"
+        cache_key = ""
+        if use_verdict_cache:
+            scope_ns = "browser" if browser_session_key else "standard"
+            cache_key = self._verdict_cache_key(
+                cfg,
+                clean_msgs,
+                plain_english_policy,
+                tool_uri,
+                tool_args,
+                clean_rules=clean_rules,
+                grounding=grounding,
+                user_images=user_images,
+                images=images,
+                scope_ns=scope_ns,
+            )
+            cached_verdict = self._verdict_cache.get(cache_key)
+            if cached_verdict is not None:
+                return cached_verdict
+
         combined_images = [*(user_images or []), *(images or [])] or None
+        prompt_cache_hint = browser_session_key or session_key or hash_trusted_rules(clean_rules)
         try:
             if cfg.provider == "agy-cli":
-                return self._call_agy_cli(
+                verdict = self._call_agy_cli(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
                     images=images, user_images=user_images, grounding=grounding,
                     trusted_user_rules=clean_rules,
                     session_key=session_key, browser_session_key=browser_session_key,
                     image_dedup_key=image_dedup_key, always_attach_images=always_attach_images,
                 )
-            if cfg.provider == "codex-cli":
-                return self._call_codex_cli(
+            elif cfg.provider == "codex-cli":
+                verdict = self._call_codex_cli(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
                     images=combined_images, grounding=grounding, trusted_user_rules=clean_rules,
                 )
-            if cfg.provider == "claude-cli":
-                return self._call_claude_cli(
+            elif cfg.provider == "claude-cli":
+                verdict = self._call_claude_cli(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
                     grounding=grounding, trusted_user_rules=clean_rules,
                 )
-            if cfg.provider in ("openai", "ollama"):
-                return self._call_openai_compat(
+            elif cfg.provider in ("openai", "ollama"):
+                verdict = self._call_openai_compat(
+                    cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
+                    images=combined_images, grounding=grounding, trusted_user_rules=clean_rules,
+                    cache_key_hint=prompt_cache_hint,
+                )
+            elif cfg.provider == "anthropic":
+                verdict = self._call_anthropic(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
                     images=combined_images, grounding=grounding, trusted_user_rules=clean_rules,
                 )
-            if cfg.provider == "anthropic":
-                return self._call_anthropic(
+            elif cfg.provider == "gemini":
+                verdict = self._call_gemini(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
                     images=combined_images, grounding=grounding, trusted_user_rules=clean_rules,
                 )
-            if cfg.provider == "gemini":
-                return self._call_gemini(
-                    cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
-                    images=combined_images, grounding=grounding, trusted_user_rules=clean_rules,
+            else:
+                return AlignmentVerdict(
+                    decision="escalate",
+                    confidence=0.0,
+                    plain_english_reason=f"Unknown judge provider '{cfg.provider}'; escalating for safety.",
+                    provider=cfg.provider,
+                    model=cfg.model,
                 )
-            return AlignmentVerdict(
-                decision="escalate",
-                confidence=0.0,
-                plain_english_reason=f"Unknown judge provider '{cfg.provider}'; escalating for safety.",
-                provider=cfg.provider,
-                model=cfg.model,
-            )
+            if use_verdict_cache and cache_key and verdict.decision == "allow" and verdict.confidence > 0.0:
+                self._verdict_cache.put(cache_key, verdict)
+            return verdict
         except Exception as exc:
             return AlignmentVerdict(
                 decision="escalate",
@@ -1361,6 +1611,7 @@ class AlignmentJudge:
         images: list[dict[str, str]] | None = None,
         grounding: dict[str, Any] | None = None,
         trusted_user_rules: list[str] | None = None,
+        cache_key_hint: str = "",
     ) -> AlignmentVerdict:
         url = cfg.base_url or "https://api.openai.com/v1/chat/completions"
         text_payload = _build_user_payload(
@@ -1380,7 +1631,7 @@ class AlignmentJudge:
                 if b64:
                     parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
             user_content = parts
-        payload = {
+        payload: dict[str, Any] = {
             "model": cfg.model or "gpt-4.1-mini",
             "temperature": 0,
             "response_format": {"type": "json_object"},
@@ -1389,6 +1640,10 @@ class AlignmentJudge:
                 {"role": "user", "content": user_content},
             ],
         }
+        # Sticky KV-cache routing key for OpenAI's automatic prompt caching
+        if cfg.provider == "openai" and (not cfg.base_url or "api.openai.com" in cfg.base_url):
+            key_seed = cache_key_hint or "signet-judge"
+            payload["prompt_cache_key"] = "signet-" + hashlib.sha256(key_seed.encode("utf-8")).hexdigest()[:32]
         headers = {"Content-Type": "application/json"}
         if cfg.api_key:
             headers["Authorization"] = f"Bearer {cfg.api_key}"
@@ -1400,6 +1655,14 @@ class AlignmentJudge:
             timeout=cfg.timeout_seconds,
         )
         body = json.loads(resp.body.decode("utf-8"))
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            details = usage.get("prompt_tokens_details") or {}
+            self._record_api_usage(
+                input_tokens=int(usage.get("prompt_tokens") or 0),
+                cached_read_tokens=int((details.get("cached_tokens") if isinstance(details, dict) else 0) or 0),
+                output_tokens=int(usage.get("completion_tokens") or 0),
+            )
         return _parse_judge_json(body["choices"][0]["message"]["content"], cfg.provider, cfg.model)
 
     def _call_anthropic(
@@ -1415,7 +1678,7 @@ class AlignmentJudge:
         trusted_user_rules: list[str] | None = None,
     ) -> AlignmentVerdict:
         url = cfg.base_url or "https://api.anthropic.com/v1/messages"
-        text_payload = _build_user_payload(
+        stable_prefix, dynamic_suffix = _split_cacheable_payload(
             user_messages,
             plain_english_policy,
             tool_uri,
@@ -1423,22 +1686,36 @@ class AlignmentJudge:
             grounding=grounding,
             trusted_user_rules=trusted_user_rules,
         )
-        user_content: Any = text_payload
-        if images:
-            parts: list[dict[str, Any]] = [{"type": "text", "text": text_payload}]
-            for img in images:
-                b64 = str(img.get("data") or "").strip()
-                mime = str(img.get("mime_type") or img.get("mimeType") or "image/png").strip()
-                if b64:
-                    parts.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
-            user_content = parts
+        # Explicit Anthropic prompt caching: cache both SYSTEM_PROMPT and stable rules+conversation prefix
+        user_blocks: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": "VERIFIED_CONTEXT:\n" + stable_prefix,
+                "cache_control": {"type": "ephemeral"},
+            },
+            {
+                "type": "text",
+                "text": "EVALUATE_ACTION:\n" + dynamic_suffix,
+            },
+        ]
+        for img in images or []:
+            b64 = str(img.get("data") or "").strip()
+            mime = str(img.get("mime_type") or img.get("mimeType") or "image/png").strip()
+            if b64:
+                user_blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
         payload = {
             "model": cfg.model or "claude-haiku-4-5",
             "max_tokens": 300,
             "temperature": 0,
-            "system": SYSTEM_PROMPT,
+            "system": [
+                {
+                    "type": "text",
+                    "text": SYSTEM_PROMPT,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
             "messages": [
-                {"role": "user", "content": user_content},
+                {"role": "user", "content": user_blocks},
             ],
         }
         headers = {
@@ -1454,6 +1731,17 @@ class AlignmentJudge:
             timeout=cfg.timeout_seconds,
         )
         body = json.loads(resp.body.decode("utf-8"))
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            in_tok = int(usage.get("input_tokens") or 0)
+            read_tok = int(usage.get("cache_read_input_tokens") or 0)
+            create_tok = int(usage.get("cache_creation_input_tokens") or 0)
+            self._record_api_usage(
+                input_tokens=in_tok + read_tok + create_tok,
+                cached_read_tokens=read_tok,
+                cache_creation_tokens=create_tok,
+                output_tokens=int(usage.get("output_tokens") or 0),
+            )
         content = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
         return _parse_judge_json(content, "anthropic", cfg.model)
 
@@ -1471,17 +1759,18 @@ class AlignmentJudge:
     ) -> AlignmentVerdict:
         model = cfg.model or "gemini-2.5-flash-lite"
         url = cfg.base_url or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={cfg.api_key}"
+        stable_prefix, dynamic_suffix = _split_cacheable_payload(
+            user_messages,
+            plain_english_policy,
+            tool_uri,
+            tool_args,
+            grounding=grounding,
+            trusted_user_rules=trusted_user_rules,
+        )
+        # Keep stable rules + verified user messages in parts[0] for Gemini implicit prefix caching
         parts: list[dict[str, Any]] = [
-            {
-                "text": _build_user_payload(
-                    user_messages,
-                    plain_english_policy,
-                    tool_uri,
-                    tool_args,
-                    grounding=grounding,
-                    trusted_user_rules=trusted_user_rules,
-                )
-            }
+            {"text": "VERIFIED_CONTEXT:\n" + stable_prefix},
+            {"text": "EVALUATE_ACTION:\n" + dynamic_suffix},
         ]
         for img in images or []:
             b64 = str(img.get("data") or "").strip()
@@ -1501,6 +1790,13 @@ class AlignmentJudge:
             timeout=cfg.timeout_seconds,
         )
         body = json.loads(resp.body.decode("utf-8"))
+        um = body.get("usageMetadata")
+        if isinstance(um, dict):
+            self._record_api_usage(
+                input_tokens=int(um.get("promptTokenCount") or 0),
+                cached_read_tokens=int(um.get("cachedContentTokenCount") or 0),
+                output_tokens=int(um.get("candidatesTokenCount") or 0),
+            )
         return _parse_judge_json(body["candidates"][0]["content"]["parts"][0]["text"], "gemini", model)
 
     @staticmethod
