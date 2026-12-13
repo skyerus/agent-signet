@@ -1200,7 +1200,8 @@ async function enrollOwnerPasskey() {
         authenticatorSelection: {
           authenticatorAttachment: 'platform',
           userVerification: 'required',
-          residentKey: 'preferred',
+          residentKey: 'discouraged',
+          requireResidentKey: false,
         },
         challenge: randChallenge,
         timeout: 60000,
