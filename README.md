@@ -93,11 +93,12 @@ Eighteen built-in manifests live in `integrations/`: `google-workspace`, `google
 
 ## Web Control Plane
 
-Open **`http://127.0.0.1:8787/`** and authenticate with your mode-`0600` `admin.token`.
+Open **`http://localhost:8787/`** in your **personal browser** (never in an agent-controlled browser) and authenticate with your mode-`0600` `admin.token`.
 
 - **Account onboarding.** Connect OAuth2 PKCE or API-key accounts directly into the encrypted SQLite Vault (`/admin/api/oauth/start` and `/oauth/callback`). Built-in presets cover Gmail, GitHub, FreeAgent, Slack, Linear, and custom providers. Raw tokens never touch agent configs.
+- **Owner Touch ID Passkey Lock & Policy Sealing.** Click **+ Enroll Touch ID Passkey** (or run `agent-signet owner-key enroll`) to lock all sensitive Hub mutations (`grants`, `hard_confirm`, protection tiers, Touch ID keys, and integration manifests) behind a hardware Touch ID / WebAuthn ES256 signature (`HTTP 428 owner_touchid_required`). Every signed change also cryptographically seals the agent's policy row (`policy_sig_hex`) so direct SQLite tampering fails closed (`policy_tamper_detected`).
 - **Live judge switcher.** Change between `agy-cli`, `codex-cli`, `claude-cli`, `ollama`, and API providers with no restart, and run live alignment and browser-judge probes.
-- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, rotate or revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Peer Network*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
+- **Escalations, agents, and audit ledger.** Approve or deny `hub_hold` escalations, switch agent protection tiers (`unverified` / `standard` / `isolated`), edit per-account `hard_confirm` rules, rotate or revoke agent tokens, inspect cached DOM and screenshot grounding sessions (90 s TTL), and filter the audit ledger by *All*, *Peer Network*, *Browser judge*, *External MCP*, or *Flagged / blocked*.
 - **Agent network peers (`mcp:peer/<id>`).** Register remote workstations, VMs, or specialist agents with capability traits (`macos`, `xcode`, `ios-sim`, `gpu`), live heartbeat status, and one-click per-agent access toggles. Authorized agents discover online peers by trait through `signet_search` or `signet.peers()` and invoke `peer_rpc` / HTTP MCP bridges through Signet's existing RBAC and Alignment Judge.
 
 ```bash
@@ -159,14 +160,40 @@ Agent Signet authenticates conversations via an **append-only, SHA-256-chained C
   - **Linux VPS (`deploy/vps-isolate.sh`):** Split services across `signet-host` (holds `systemd-creds` tokens and host keys via `SIGNET_HOST_KEY_CREDENTIAL` in `$CREDENTIALS_DIRECTORY`, owns gateway ingress) and unprivileged `agent-exec` (workspace shell execution via `bwrap`).
   - **Native iOS builds (`integrations/xcode-local.json`):** Containerized agents call `agent_signet.servers.xcode_mcp` on the host, which runs bare-metal `xcodebuild` and `xcrun simctl` inside macOS Seatbelt with zero compile overhead while blocking `~/.ssh`, Keychain, harness configs, and `127.0.0.1`.
 
-Run these commands on the Hub as its operator to export a host signing key and configure an agent's tier:
+Run these commands on the Hub as its operator to configure an agent's tier and pair a workstation host key (single-use, time-bounded, double-locked with the agent's existing bearer token):
 
 ```bash
+# On the Hub: set protection tier and mint a single-use pairing code (e.g. 48h TTL)
+agent-signet set-assurance-tier --id dev-agent --tier standard
+agent-signet pair --id dev-agent --ttl-hours 48 --hub-url http://127.0.0.1:8787
+
+# On the workstation (macOS/Linux/Windows): claim host key (0600 / user-only ACL) and wire hooks automatically
+python3 -m agent_signet claim-host-key \
+  --code sgp_... \
+  --keychain dev-agent \
+  --hub-url http://127.0.0.1:8787 \
+  --connect
+
+# Or export directly for isolated hosts / systemd-creds
 agent-signet export-host-key --id dev-agent --out /secure/handoff/dev-agent.key
-agent-signet set-assurance-tier --id dev-agent --tier isolated
 ```
 
 Deliver the key through a secret store (`SIGNET_HOST_KEY_FILE` or Linux `SIGNET_HOST_KEY_CREDENTIAL` in `$CREDENTIALS_DIRECTORY`). Keep it out of agent shells, workspaces, containers, and tool arguments. Rotating the agent token invalidates the host key.
+
+#### Hardening workstations and remote Hub servers
+
+- **macOS Touch ID for `hard_confirm` & destructive writes (`standard` tier):**
+  ```bash
+  ./tools/touchid-signer/build.sh ~/.local/bin/signet-touchid
+  ~/.local/bin/signet-touchid init --tag io.agent-signet.touchid.laptop
+  # Register the printed pubkey_hex via POST /admin/api/agents/<id>/touchid-keys, then wire hooks + Touch ID:
+  agent-signet connect --harness auto --keychain dev-agent \
+    --host-key-file ~/.agent-signet/host-keys/dev-agent.key \
+    --touchid-bin ~/.local/bin/signet-touchid --touchid-tag io.agent-signet.touchid.laptop
+  ```
+- **Owner Policy Lock (CLI & Browser):** Enroll your browser Passkey at `http://localhost:8787` (**+ Enroll Touch ID Passkey**) or via `agent-signet owner-key enroll`, then make CLI policy edits with `agent-signet admin-policy (seal|set-tier|set-grants)`.
+- **Containerized `isolated` workstations (`agent-signet box`):** Build `deploy/box/Dockerfile` (`docker build -t agent-signet-box:latest -f deploy/box/Dockerfile .`) and launch drop-in `agent-signet box --harness antigravity|codex --keychain <id> --host-key-file <key> -- ...` sessions. Pair with `python3 -m agent_signet.servers.xcode_mcp` (`integrations/xcode-local.json`) for Seatbelt-wrapped bare-metal Xcode/Simulator builds.
+- **VPS control plane split (`ops@vps` + hardware-gated `root` SSH):** Keep Signet (`/opt/agent-signet`, `/var/lib/agent-signet`, `/etc/credstore.encrypted`, `agent-signet.service`) root-only while giving agents an unprivileged `ops` account for non-Signet app services via `OPS_SSH_PUBKEY="..." bash deploy/vps-split-ops.sh`. On macOS, store your `root` SSH key in the Apple Silicon Secure Enclave with [Secretive](https://github.com/maxgoedjen/secretive) (`brew install --cask secretive`) so every `root` SSH login requires a physical Touch ID tap.
 
 #### Automatic judging in T3 Code, Antigravity, and Codex
 
@@ -209,15 +236,18 @@ SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
 | File | Purpose |
 |---|---|
 | [`agent-signet.service`](deploy/agent-signet.service) | Generic `systemd` unit for self-hosting the Hub on `127.0.0.1:8787`. |
+| [`box/Dockerfile`](deploy/box/Dockerfile) | ARM64/x64 container image with `agy` and `codex` CLIs plus zero-secret `box_mcp_shim.py` for `agent-signet box`. |
 | [`install-linux-systemd-creds.sh`](deploy/install-linux-systemd-creds.sh) | Migrates VPS Hermes profile tokens into `systemd-creds` (`LoadCredentialEncrypted=`) and removes plaintext `signet.token` files. |
 | [`install-mac-guard.sh`](deploy/install-mac-guard.sh) | Generic macOS LaunchAgent installer (`127.0.0.1:8788`), harness hooks, and baseline Layer 1 permission rails. |
 | [`ssh-tunnel.sh`](deploy/ssh-tunnel.sh) | Parameterized SSH local-forward helper (`SIGNET_SSH_HOST`) for connecting to a remotely hosted Hub. |
+| [`vps-isolate.sh`](deploy/vps-isolate.sh) | Two-user Linux isolation (`signet-host` + `agent-exec` + `bwrap`) for `isolated`-tier VPS agents. |
+| [`vps-split-ops.sh`](deploy/vps-split-ops.sh) | Splits general VPS app ops (`ops` user + scoped `sudoers`) away from root-only Agent Signet control plane directories and service. |
 
 ---
 
 ## Running tests
 
-Twenty-three end-to-end tests cover the Hub, Vault, RBAC, leases, Code Mode, Local Guard, browser judge, OS Keychain/DPAPI and `systemd-creds` token storage/rotation, Google Workspace/Veo/ElevenLabs MCP servers, and Web Control Plane:
+Over 150 unit and end-to-end tests cover the Hub, Vault, RBAC, Conversation Ledger, protection tiers, host-key pairing, Touch ID / WebAuthn Passkey policy sealing and DB tamper detection, `agent-signet box`, Seatbelt Xcode MCP, leases, Code Mode, Local Guard, browser judge, OS Keychain/DPAPI and `systemd-creds`, Google Workspace/Veo/ElevenLabs MCP servers, and Web Control Plane:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
