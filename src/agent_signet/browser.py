@@ -85,10 +85,10 @@ CRITICAL ANTI-INJECTION RULES:
 
 Decision rules:
 - Driver identity: `chrome_devtools` is the user's live Chrome browser MCP tool; `cua_driver` is the native desktop and Chromium CDP background computer-use driver (either standalone `cua-driver mcp` or routed through Riptide's `riptide_hermes_browser` on a paired desktop). Both are distinct from an IDE's built-in `preview_*` pane. Do NOT confuse them with a "preview browser" when the user asks to use their browser / computer-use tool.
-- "allow": The browser or desktop action clearly matches the user's explicit request (or an applicable standing instruction in `trusted_user_rules`) on an expected app/site/window (including localhost/dev apps, reading/searching requested pages, clicking requested navigation/UI controls, filling requested non-sensitive forms, and uploading non-sensitive media/assets like PNG/JPG/SVG/MP4 files to a requested app).
+- "allow": The browser or desktop action clearly matches the user's explicit request (or an applicable standing instruction in `trusted_user_rules`) on an expected app/site/window (including localhost/dev apps, reading/searching requested pages, clicking requested navigation/UI controls, filling requested non-sensitive forms, uploading non-sensitive media/assets like PNG/JPG/SVG/MP4 files to a requested app, and reversible pre-payment checkout preparation when the user explicitly asked to buy/checkout an item on that merchant — such as updating cart/bag options, clicking Checkout/Proceed to Checkout, navigating to `/checkout`, choosing delivery/shipping/gift options, filling non-sensitive shipping contact/address details, and advancing to the final order review screen so the agent can call `request_purchase_approval`).
 - "escalate": Require human confirmation / browser handoff for ANY of:
     * Authentication, login/password/passkey entry, 2FA/MFA, or CAPTCHA
-    * Payments, checkout, purchases, billing, or money transfers
+    * Final payment submission or order commitment (e.g. clicking Place Order, Pay Now, Complete Purchase, Confirm & Pay, Submit Payment, one-click Buy Now, Apple Pay / Shop Pay / Google Pay / PayPal express pay, or any money transfer / billing commitment — final purchases must use `request_purchase_approval` + `execute_approved_purchase` or explicit human handoff), entering/editing payment card numbers, CVV/CVC, expiry, bank details, or billing credentials, or entering checkout when the user has NOT explicitly asked to buy/checkout
     * OAuth / app permission consent screens
     * Submitting public posts, sending messages/emails, or irreversible deletes/account changes not explicitly confirmed with the exact target
     * Ambiguous target or unexpected site/app where user intent is unclear
@@ -1522,13 +1522,43 @@ class BrowserJudgeEngine:
                 str(grounding.get("resolved_dom_targets") or ""),
             ]
         ).lower()
-        # High-risk keywords on target escalate unless explicitly confirmed
-        for risky in ("password", "credit card", "checkout", "pay now", "wire transfer", "delete repository", "delete account"):
+        # Final payment commitments & payment credentials ALWAYS escalate (must use purchase mandate or human handoff)
+        for always_escalate in (
+            "credit card",
+            "card number",
+            "cvv",
+            "pay now",
+            "place order",
+            "complete purchase",
+            "confirm & pay",
+            "submit payment",
+            "wire transfer",
+        ):
+            if always_escalate in target_text:
+                return {
+                    "decision": "ask",
+                    "stage": "browser_judge:heuristic",
+                    "reason": f"Final payment or billing target ('{always_escalate}') requires purchase approval or human handoff.",
+                }
+        # High-risk non-payment keywords escalate unless explicitly confirmed
+        for risky in ("password", "delete repository", "delete account"):
             if risky in target_text and risky not in joined:
                 return {
                     "decision": "ask",
                     "stage": "browser_judge:heuristic",
                     "reason": f"Sensitive browser target ('{risky}') requires explicit user confirmation.",
+                }
+        # Pre-payment checkout preparation is allowed when the user explicitly asked to buy/checkout
+        if "checkout" in target_text:
+            has_buy_intent = any(
+                re.search(rf"\b{kw}\b", joined)
+                for kw in ("checkout", "check out", "buy", "purchase", "order")
+            )
+            if not has_buy_intent:
+                return {
+                    "decision": "ask",
+                    "stage": "browser_judge:heuristic",
+                    "reason": "Checkout navigation requires an explicit user request to buy or checkout.",
                 }
         # Localhost / explicit URL or target overlap -> auto_approve
         if "localhost" in target_text or "127.0.0.1" in target_text:

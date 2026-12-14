@@ -1677,12 +1677,22 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             reason = str(result.get("reason") or "Evaluated by Agent Signet browser judge.")
             capture_sha256 = str(result.get("capture_sha256") or "")
             lease_ttl = 30.0
+            lease_payload = {"tool_args": tool_args, "capture_sha256": capture_sha256}
             if decision == "allow":
-                lease_payload = {"tool_args": tool_args, "capture_sha256": capture_sha256}
                 ctx.leases.mint(
                     agent["id"],
                     f"browser:{tool_name}",
                     lease_payload,
+                    stage,
+                    reason,
+                    ttl_seconds=lease_ttl,
+                )
+            else:
+                ctx.leases.record_rejection(
+                    agent["id"],
+                    f"browser:{tool_name}",
+                    lease_payload,
+                    decision,
                     stage,
                     reason,
                     ttl_seconds=lease_ttl,
@@ -1733,27 +1743,47 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 {"tool_args": tool_args, "capture_sha256": capture_sha256},
             )
             if lease is None:
-                reason = (
-                    "No active Signet browser alignment lease for this action and capture "
-                    f"(capture_sha256={'present' if capture_sha256 else 'empty'})."
+                rej = ctx.leases.consume_rejection_any(
+                    agent["id"],
+                    candidate_uris,
+                    {"tool_args": tool_args, "capture_sha256": capture_sha256},
                 )
+                if rej is None and capture_sha256:
+                    rej = ctx.leases.consume_rejection_any(
+                        agent["id"],
+                        candidate_uris,
+                        {"tool_args": tool_args, "capture_sha256": ""},
+                    )
+                if rej is not None:
+                    reason = (
+                        f"Agent Signet browser judge returned '{rej.decision}' ({rej.stage}): {rej.reason}"
+                    )
+                    audit_stage = f"lease_rejected:{rej.decision}"
+                else:
+                    reason = (
+                        "No active Signet browser alignment lease for this action and capture "
+                        f"(capture_sha256={'present' if capture_sha256 else 'empty'})."
+                    )
+                    audit_stage = "lease_mismatch"
                 ctx.store.record_audit(
                     agent["id"],
                     "browser_verify_lease",
                     f"browser:{tool_name}",
                     "deny",
                     reason,
-                    "lease_mismatch",
+                    audit_stage,
                     0,
                     tool_args,
                 )
-                self._send_json(
-                    200,
-                    {
-                        "valid": False,
-                        "reason": reason,
-                    },
-                )
+                resp_payload: dict[str, Any] = {
+                    "valid": False,
+                    "reason": reason,
+                }
+                if rej is not None:
+                    resp_payload["decision"] = rej.decision
+                    resp_payload["stage"] = rej.stage
+                    resp_payload["judge_reason"] = rej.reason
+                self._send_json(200, resp_payload)
                 return
             self._send_json(
                 200,
