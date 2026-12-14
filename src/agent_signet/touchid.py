@@ -470,6 +470,36 @@ def canonical_owner_admin_payload(
     ).encode("utf-8")
 
 
+def canonical_cron_mandate_payload(
+    *,
+    agent_id: str,
+    job_id: str,
+    instruction: str,
+    allowed_tools: list[str],
+    max_writes_per_run: int,
+    expires_at: int | None,
+    enabled: bool,
+    nonce: str,
+) -> bytes:
+    """Deterministic payload signed by an Owner Touch ID / Passkey to seal a standing cron mandate."""
+    tools_norm = sorted({str(t).strip() for t in allowed_tools if str(t).strip()})
+    tools_canon = json.dumps(tools_norm, separators=(",", ":"), ensure_ascii=True)
+    instr_sha = hashlib.sha256(instruction.strip().encode("utf-8")).hexdigest()
+    tools_sha = hashlib.sha256(tools_canon.encode("utf-8")).hexdigest()
+    exp_int = int(expires_at) if expires_at is not None else 0
+    return (
+        f"signet-cron-mandate-v1\n"
+        f"agent={agent_id}\n"
+        f"job_id={job_id}\n"
+        f"instruction_sha256={instr_sha}\n"
+        f"allowed_tools_sha256={tools_sha}\n"
+        f"max_writes_per_run={int(max_writes_per_run)}\n"
+        f"expires_at={exp_int}\n"
+        f"enabled={1 if enabled else 0}\n"
+        f"nonce={nonce}"
+    ).encode("utf-8")
+
+
 def _b64url_decode(raw: str) -> bytes:
     s = (raw or "").strip().replace("-", "+").replace("_", "/")
     pad = (-len(s)) % 4
@@ -625,6 +655,54 @@ def verify_sealed_agent_policy(
                 return True, f"Verified WebAuthn Passkey seal against owner key {k.get('id', '')}"
             return True, f"Verified against owner key {k.get('id', '')}"
     return False, "Persisted agent policy signature does not match current grants/tier/lease fields (possible DB tampering)."
+
+
+def verify_sealed_cron_mandate(
+    mandate: dict[str, Any],
+    owner_keys: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Verify a cron mandate row's persisted Owner Touch ID / Passkey seal."""
+    sig_hex = str(mandate.get("seal_sig_hex") or "").strip()
+    raw_nonce = str(mandate.get("seal_nonce") or "").strip()
+    if not sig_hex or not raw_nonce:
+        return False, "Cron mandate is missing an Owner Touch ID / Passkey seal."
+
+    webauthn_parts = decode_webauthn_seal_nonce(raw_nonce)
+    effective_nonce = webauthn_parts[2] if webauthn_parts is not None else raw_nonce
+    payload = canonical_cron_mandate_payload(
+        agent_id=str(mandate["agent_id"]),
+        job_id=str(mandate["job_id"]),
+        instruction=str(mandate.get("instruction") or ""),
+        allowed_tools=list(mandate.get("allowed_tools") or []),
+        max_writes_per_run=int(mandate.get("max_writes_per_run") or 25),
+        expires_at=mandate.get("expires_at"),
+        enabled=bool(mandate.get("enabled", True)),
+        nonce=effective_nonce,
+    )
+    if webauthn_parts is not None:
+        auth_b64, client_b64, _ = webauthn_parts
+        signed_msg, _ = _validate_webauthn_envelope(
+            payload,
+            authenticator_data_b64=auth_b64,
+            client_data_json_b64=client_b64,
+        )
+        if signed_msg is None:
+            return False, "Persisted cron mandate seal does not match current mandate fields (possible DB tampering)."
+    else:
+        signed_msg = payload
+
+    hint_key_id = str(mandate.get("seal_key_id") or "").strip()
+    active_keys = [k for k in owner_keys if k.get("active", True) and k.get("pubkey_hex")]
+    if hint_key_id:
+        active_keys.sort(key=lambda k: 0 if str(k.get("id") or "") == hint_key_id else 1)
+
+    for k in active_keys:
+        pk = str(k.get("pubkey_hex") or "")
+        if verify_p256_ecdsa_sha256(pk, signed_msg, sig_hex):
+            if webauthn_parts is not None:
+                return True, f"Verified WebAuthn Passkey seal against owner key {k.get('id', '')}"
+            return True, f"Verified against owner key {k.get('id', '')}"
+    return False, "Persisted cron mandate seal does not match current mandate fields (possible DB tampering)."
 
 
 @dataclass(frozen=True)

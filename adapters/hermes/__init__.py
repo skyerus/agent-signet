@@ -331,6 +331,9 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
         }
         if trusted_user_rules:
             payload["trusted_user_rules"] = trusted_user_rules
+        mandate_id = (os.environ.get("SIGNET_MANDATE_ID") or "").strip()
+        if mandate_id:
+            payload["mandate_id"] = mandate_id
         endpoint = f"{hub_url}/v1/evaluate"
 
     try:
