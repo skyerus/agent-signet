@@ -1028,6 +1028,50 @@ class CodeModeBridge:
         finally:
             self._close_proc(proc)
 
+    @staticmethod
+    def _extract_mcp_error_text(result: Any) -> str:
+        if isinstance(result, dict):
+            content = result.get("content")
+            if isinstance(content, list):
+                parts: list[str] = []
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
+                    btype = item.get("type")
+                    if btype == "text" and item.get("text"):
+                        parts.append(str(item["text"]))
+                    elif btype == "resource" and isinstance(item.get("resource"), dict):
+                        res_obj = item["resource"]
+                        if res_obj.get("text"):
+                            parts.append(str(res_obj["text"]))
+                        elif res_obj.get("uri"):
+                            parts.append(str(res_obj["uri"]))
+                if parts:
+                    return "\n".join(parts)
+        return str(result)
+
+    @staticmethod
+    def _unpack_mcp_result(result: Any) -> Any:
+        """Unpack an MCP tools/call result without dropping multi-block or resource payloads."""
+        if not isinstance(result, dict):
+            return result
+        content = result.get("content")
+        has_structured = "structuredContent" in result and result["structuredContent"] is not None
+        if not isinstance(content, list) or not content:
+            return result["structuredContent"] if has_structured else result
+        if len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == "text":
+            raw_text = str(content[0].get("text") or "")
+            try:
+                parsed = json.loads(raw_text)
+            except Exception:
+                if has_structured:
+                    return result
+                return raw_text
+            if has_structured and parsed != result["structuredContent"]:
+                return result
+            return parsed
+        return result
+
     def _execute_nested_call(
         self,
         tool_ref: str,
@@ -1126,8 +1170,7 @@ class CodeModeBridge:
 
         result = res.get("result") or {}
         if result.get("isError"):
-            content = result.get("content") or []
-            msg = content[0].get("text") if content and isinstance(content[0], dict) else str(result)
+            msg = self._extract_mcp_error_text(result)
             if any(tok in msg.lower() for tok in ("unknown tool", "not found", "not registered", "removed")):
                 self._invalidate_cache(scope)
             self._emit_telemetry(
@@ -1135,14 +1178,7 @@ class CodeModeBridge:
             )
             return {"ok": False, "error": msg}
 
-        content = result.get("content") or []
-        if content and isinstance(content[0], dict) and content[0].get("type") == "text":
-            raw_text = str(content[0].get("text") or "")
-            try:
-                return {"ok": True, "data": json.loads(raw_text)}
-            except Exception:
-                return {"ok": True, "data": raw_text}
-        return {"ok": True, "data": result}
+        return {"ok": True, "data": self._unpack_mcp_result(result)}
 
     def serve_stdio(self) -> int:
         self._schedule_prewarm()
