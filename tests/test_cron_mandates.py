@@ -440,6 +440,83 @@ class TestOwnerSealedCronMandates(unittest.TestCase):
         self.assertEqual(v_gone["decision"], "deny")
         self.assertEqual(v_gone["tier"], "cron_mandate_missing")
 
+    def test_agent_self_inspection_mobile_overview_and_ios_owner_key_enrollment(self):
+        # 1. Enroll a brand-new iOS Secure Enclave P-256 key via the Passkey-gated /ssh-approve/owner-key flow
+        ios_priv, ios_pub = _openssl_generate_p256_keypair(self.root, "ios_se")
+        st_req, req_body = self._request(
+            "POST",
+            "/admin/api/owner-keys/enroll-request",
+            {"pubkey_hex": ios_pub, "label": "Skye iPhone 16 Pro", "key_type": "ios_secure_enclave"},
+            admin=True,
+        )
+        self.assertEqual(st_req, 200, req_body)
+        self.assertFalse(req_body["enrolled"])
+        req_id = req_body["request_id"]
+        approve_path = req_body["approve_path"]
+        view_tok = approve_path.split("t=", 1)[1]
+
+        # Approval HTML page serves cleanly
+        with urllib.request.urlopen(f"{self.url}{approve_path}", timeout=10) as page_resp:
+            html_body = page_resp.read().decode("utf-8")
+            self.assertIn("Authorize iPhone Face ID", html_body)
+
+        # Fetch approval challenge JSON (public + view_token)
+        with urllib.request.urlopen(f"{self.url}/api/ssh-cert/owner-key/{req_id}?t={view_tok}", timeout=10) as api_resp:
+            ap_data = json.loads(api_resp.read().decode("utf-8"))
+        self.assertEqual(ap_data["status"], "pending")
+        self.assertEqual(ap_data["passkey_credential_ids"], ["cred_owner_1"])
+
+        # Approve with existing Owner Passkey WebAuthn assertion
+        wa = _make_webauthn_assertion(self.owner_priv, ap_data["payload_to_sign"].encode("utf-8"))
+        st_ap, ap_res = self._request(
+            "POST",
+            f"/api/ssh-cert/owner-key/{req_id}/approve",
+            {"view_token": view_tok, "owner_webauthn": wa},
+            sign=False,
+        )
+        self.assertEqual(st_ap, 200, ap_res)
+        self.assertTrue(ap_res["ok"])
+
+        # Poll admin status endpoint -> enrolled=True
+        st_poll, poll_body = self._request("GET", f"/admin/api/owner-keys/enroll-request/{req_id}", admin=True)
+        self.assertEqual(st_poll, 200)
+        self.assertTrue(poll_body["enrolled"])
+
+        # 2. Now the newly enrolled iOS Secure Enclave key can directly sign & seal a Cron Mandate!
+        mandate_payload = {
+            "job_id": "ios-cron-1",
+            "name": "iOS Sealed Job",
+            "instruction": "Draft summaries only.",
+            "allowed_tools": ["demo-mail/work:draft_email"],
+            "max_writes_per_run": 10,
+        }
+        st_428, body_428 = self._request("POST", "/admin/api/agents/vps-accountant/cron-mandates", mandate_payload, admin=True)
+        self.assertEqual(st_428, 428)
+        ch = body_428["challenge"]
+        retry = dict(mandate_payload)
+        retry["owner_challenge_id"] = ch["challenge_id"]
+        retry["owner_signature_hex"] = _openssl_sign_sha256(ios_priv, ch["payload_to_sign"].encode("utf-8"))
+        st_ok, sealed_res = self._request("POST", "/admin/api/agents/vps-accountant/cron-mandates", retry, admin=True)
+        self.assertEqual(st_ok, 200, sealed_res)
+        self.assertTrue(sealed_res["mandate"]["seal_valid"])
+
+        # 3. Agent can self-inspect its own mandates via GET /v1/cron-mandates (and other agents see 0)
+        st_self, self_body = self._request("GET", "/v1/cron-mandates")
+        self.assertEqual(st_self, 200)
+        self.assertEqual(self_body["agent_id"], "vps-accountant")
+        self.assertEqual([m["job_id"] for m in self_body["mandates"]], ["ios-cron-1"])
+
+        st_other, other_body = self._request("GET", "/v1/cron-mandates", token=self.other_token)
+        self.assertEqual(st_other, 200)
+        self.assertEqual(other_body["mandates"], [])
+
+        # 4. Mobile overview exposes cron_mandates and owner_keys for Riptide iOS
+        st_mob, mob = self._request("GET", "/admin/api/mobile/overview", admin=True)
+        self.assertEqual(st_mob, 200)
+        self.assertEqual([m["job_id"] for m in mob["cron_mandates"]], ["ios-cron-1"])
+        self.assertTrue(mob["owner_keys"]["owner_policy_lock_active"])
+        self.assertIn(ios_pub, [k["pubkey_hex"] for k in mob["owner_keys"]["keys"]])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,8 +58,10 @@ from .policy import _grant_matches_address, evaluate_rbac_and_tier, filter_tools
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .ssh_cert import (
+    OwnerKeyEnrollManager,
     SSHCertManager,
     SSHRootCA,
+    render_owner_key_approve_page,
     render_ssh_approve_page,
     render_ssh_enroll_page,
 )
@@ -214,6 +216,7 @@ class SignetContext:
         self.owner_challenges = OwnerPolicyChallengeManager()
         self.ssh_ca = SSHRootCA(data_dir)
         self.ssh_certs = SSHCertManager(self.ssh_ca)
+        self.owner_enrolls = OwnerKeyEnrollManager()
         self._policy_sig_lock = threading.Lock()
         self._policy_sig_cache: dict[tuple[Any, ...], bool] = {}
         self._host_key_lock = threading.Lock()
@@ -752,6 +755,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._handle_drive_download(raw_token)
                 return
 
+            if path.startswith("/ssh-approve/owner-key/"):
+                req_id = urllib.parse.unquote(path[len("/ssh-approve/owner-key/") :]).strip("/")
+                view_tok = (qs.get("t") or [""])[0].strip()
+                if not req_id or not view_tok or ctx.owner_enrolls.get_for_approval(req_id, view_tok) is None:
+                    self._send_html(404, "<!doctype html><meta charset=utf-8><title>Not found</title><p>Invalid or expired device authorization link.</p>", no_store=True)
+                    return
+                self._send_html(200, render_owner_key_approve_page(req_id, view_tok), no_store=True)
+                return
+
             if path.startswith("/ssh-approve/"):
                 req_id = urllib.parse.unquote(path[len("/ssh-approve/") :]).strip("/")
                 view_tok = (qs.get("t") or [""])[0].strip()
@@ -768,6 +780,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     self._send_html(404, "<!doctype html><meta charset=utf-8><title>Expired</title><p>Invalid or expired Passkey enrollment link.</p>", no_store=True)
                     return
                 self._send_html(200, render_ssh_enroll_page(enroll_tok, rec.label), no_store=True)
+                return
+
+            if path.startswith("/api/ssh-cert/owner-key/"):
+                req_id = urllib.parse.unquote(path[len("/api/ssh-cert/owner-key/") :]).strip("/")
+                view_tok = (qs.get("t") or [""])[0].strip()
+                req = ctx.owner_enrolls.get_for_approval(req_id, view_tok) if req_id and view_tok else None
+                if req is None:
+                    self._send_json(404, {"ok": False, "error": "Invalid or expired device authorization request."})
+                    return
+                owner_keys = ctx.store.list_owner_touchid_keys(active_only=True)
+                payload = req.to_approval_dict()
+                payload["passkey_credential_ids"] = [k["credential_id"] for k in owner_keys if k.get("credential_id")]
+                self._send_json(200, payload)
                 return
 
             if path.startswith("/api/ssh-cert/"):
@@ -830,6 +855,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         "browser_observations": len(ctx.browser.observations.list_summaries()),
                     },
                 )
+                return
+
+            if path == "/v1/cron-mandates":
+                agent = self._require_agent()
+                if not agent:
+                    return
+                mandates = [
+                    ctx.format_cron_mandate_for_admin(m)
+                    for m in ctx.store.list_cron_mandates(agent_id=agent["id"])
+                ]
+                self._send_json(200, {"ok": True, "agent_id": agent["id"], "mandates": mandates})
                 return
 
             if path == "/v1/toc":
@@ -1012,6 +1048,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if path.startswith("/admin/api/agents/") and path.endswith("/touchid-keys"):
                     agent_id = urllib.parse.unquote(path[len("/admin/api/agents/") : -len("/touchid-keys")]).strip("/")
                     self._send_json(200, {"keys": ctx.store.list_touchid_keys(agent_id, active_only=False)})
+                    return
+                if path.startswith("/admin/api/owner-keys/enroll-request/"):
+                    req_id = urllib.parse.unquote(path[len("/admin/api/owner-keys/enroll-request/") :]).strip("/")
+                    req = ctx.owner_enrolls.get(req_id) if req_id else None
+                    if req is None:
+                        self._send_json(404, {"ok": False, "error": "Unknown or expired enrollment request."})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "request_id": req.request_id,
+                            "status": req.status,
+                            "enrolled": req.status == "approved" and req.enrolled_key is not None,
+                            "key": req.enrolled_key,
+                        },
+                    )
                     return
                 if path == "/admin/api/owner-keys":
                     keys = ctx.store.list_owner_touchid_keys(active_only=False)
@@ -1208,6 +1261,55 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx.store.record_audit("admin", "owner_key_enrolled", key_rec["id"], "allow", f"Enrolled remote Face ID Passkey {key_rec['id']} ({rec.label})", "ssh_enroll_link", 0)
                 self._send_json(200, {"ok": True, "key": key_rec})
                 return
+            if path.startswith("/api/ssh-cert/owner-key/") and path.endswith("/approve"):
+                req_id = urllib.parse.unquote(path[len("/api/ssh-cert/owner-key/") : -len("/approve")]).strip("/")
+                try:
+                    body = self._read_json()
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                view_tok = str(body.get("view_token") or "").strip()
+                wa = body.get("owner_webauthn") if isinstance(body.get("owner_webauthn"), dict) else None
+                sig_hex = str(body.get("owner_signature_hex") or "").strip()
+                owner_keys = ctx.store.list_owner_touchid_keys(active_only=True)
+                ok, msg, approved_req = ctx.owner_enrolls.approve(
+                    req_id,
+                    view_token=view_tok,
+                    owner_keys=owner_keys,
+                    webauthn=wa,
+                    signature_der_hex=sig_hex,
+                )
+                if not ok or approved_req is None:
+                    ctx.store.record_audit("owner", "owner_key_enroll_denied", f"okreq:{req_id}", "deny", msg, "owner_passkey_rejected", 0)
+                    self._send_json(403, {"ok": False, "error": msg})
+                    return
+                try:
+                    key_rec = ctx.store.register_owner_touchid_key(
+                        approved_req.pubkey_hex,
+                        label=approved_req.label,
+                        key_type=approved_req.key_type,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                approved_req.enrolled_key = key_rec
+                ctx.store.record_audit("owner", "owner_key_enrolled", key_rec["id"], "allow", f"Authorized device owner key {key_rec['id']} ({approved_req.label})", "owner_passkey", 0)
+                self._send_json(200, {"ok": True, "key": key_rec})
+                return
+            if path.startswith("/api/ssh-cert/owner-key/") and path.endswith("/deny"):
+                req_id = urllib.parse.unquote(path[len("/api/ssh-cert/owner-key/") : -len("/deny")]).strip("/")
+                try:
+                    body = self._read_json()
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON body."})
+                    return
+                view_tok = str(body.get("view_token") or "").strip()
+                ok, msg = ctx.owner_enrolls.deny(req_id, view_token=view_tok, note=str(body.get("note") or ""))
+                if not ok:
+                    self._send_json(404, {"ok": False, "error": msg})
+                    return
+                self._send_json(200, {"ok": True, "message": msg})
+                return
             if path.startswith("/api/ssh-cert/") and path.endswith("/approve"):
                 req_id = urllib.parse.unquote(path[len("/api/ssh-cert/") : -len("/approve")]).strip("/")
                 try:
@@ -1256,6 +1358,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if path == "/mcp":
                 self._handle_mcp()
                 return
+            if path == "/v1/cron-mandates":
+                agent = self._require_agent()
+                if not agent:
+                    return
+                mandates = [
+                    ctx.format_cron_mandate_for_admin(m)
+                    for m in ctx.store.list_cron_mandates(agent_id=agent["id"])
+                ]
+                self._send_json(200, {"ok": True, "agent_id": agent["id"], "mandates": mandates})
+                return
+
             if path == "/v1/toc":
                 agent = self._require_agent()
                 if not agent:
@@ -3042,6 +3155,46 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     self._send_json(403, {"ok": False, "error": msg})
                     return False, "", "", ""
                 return True, key_id, verified_sig, seal_nonce
+
+            if path == "/admin/api/owner-keys/enroll-request":
+                pubkey_hex = str(body.get("pubkey_hex") or "").strip().lower()
+                label = str(body.get("label") or "Riptide iPhone Face ID").strip()[:80]
+                key_type = str(body.get("key_type") or "ios_secure_enclave").strip()[:40]
+                active_keys = ctx.store.list_owner_touchid_keys(active_only=True)
+                existing_match = next((k for k in active_keys if str(k.get("pubkey_hex") or "").lower() == pubkey_hex), None)
+                if existing_match is not None:
+                    self._send_json(200, {"ok": True, "enrolled": True, "already_enrolled": True, "key": existing_match})
+                    return
+                if not active_keys:
+                    try:
+                        rec = ctx.store.register_owner_touchid_key(pubkey_hex, label=label, key_type=key_type)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    ctx.store.record_audit("admin", "owner_key_enrolled", rec["id"], "allow", f"Enrolled first owner device key {rec['id']} ({label})", "admin", 0)
+                    self._send_json(200, {"ok": True, "enrolled": True, "key": rec})
+                    return
+                try:
+                    req = ctx.owner_enrolls.create(pubkey_hex=pubkey_hex, label=label, key_type=key_type)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                pub_override = str(body.get("public_base_url") or "").strip().rstrip("/")
+                base = pub_override if pub_override.startswith("https://") else self._request_base_url()
+                approve_path = f"/ssh-approve/owner-key/{req.request_id}?t={urllib.parse.quote(req.view_token, safe='')}"
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "enrolled": False,
+                        "request_id": req.request_id,
+                        "approve_path": approve_path,
+                        "approve_url": f"{base}{approve_path}" if base else approve_path,
+                        "expires_in_seconds": 300,
+                        "pubkey_fingerprint": req.pubkey_fingerprint,
+                    },
+                )
+                return
 
             if path == "/admin/api/owner-keys":
                 # First owner key enrolls via admin.token; subsequent owner keys require an existing Owner Touch ID signature.
