@@ -894,6 +894,9 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
 
     jcfg = ctx.judge.config
     oauth_status = list_oauth_providers_status(ctx)
+    owner_keys_all = ctx.store.list_owner_touchid_keys(active_only=False)
+    owner_keys_active = [k for k in owner_keys_all if k.get("active")]
+    cron_mandates = [ctx.format_cron_mandate_for_admin(m) for m in ctx.store.list_cron_mandates()]
 
     return {
         "ok": True,
@@ -913,6 +916,12 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
         "accounts": oauth_status["accounts"],
         "upstreams": formatted_upstreams,
         "agents": agents,
+        "cron_mandates": cron_mandates,
+        "owner_keys": {
+            "owner_policy_lock_active": bool(owner_keys_active),
+            "passkey_credential_ids": [k["credential_id"] for k in owner_keys_active if k.get("credential_id")],
+            "keys": owner_keys_all,
+        },
         "judge": {
             "judge": jcfg.to_public_dict(),
             "available_providers": detect_providers_fn(),

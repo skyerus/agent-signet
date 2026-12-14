@@ -85,6 +85,18 @@ class SignetClient:
             raise SignetBlockedError(resp.get("error") or "Tool call blocked by Agent Signet.")
         return resp.get("data")
 
+    def cron_mandates(self):
+        req = {"rpc": "cron_mandates"}
+        sys.__stdout__.write(json.dumps(req, ensure_ascii=True) + "\n")
+        sys.__stdout__.flush()
+        line = sys.__stdin__.readline()
+        if not line:
+            raise RuntimeError("Parent bridge closed pipe unexpectedly.")
+        resp = json.loads(line)
+        if not resp.get("ok"):
+            raise SignetBlockedError(resp.get("error") or "Cron mandate lookup failed.")
+        return resp.get("data")
+
     def peers(self, trait="", query="", online_only=False, exclude_self=False):
         req = {
             "rpc": "peers",
@@ -625,6 +637,7 @@ class CodeModeBridge:
                 "description": (
                     "Execute a short Python snippet inside a secretless sandbox with a pre-injected `signet` client. "
                     "Call tools via `signet.call('<integration>/<instance>:<tool>', arg=val)`, inspect network peers via `signet.peers(trait=..., query=...)`, "
+                    "inspect this agent's active/missing standing cron mandates via `signet.cron_mandates()`, "
                     "and `print(...)` only the concise result. "
                     "Prefer batching API reads/writes here in a single turn over multi-turn browser UI automation. "
                     "Every write/external call is checked by Agent Signet's Alignment Judge with concrete runtime arguments."
@@ -960,6 +973,16 @@ class CodeModeBridge:
                         tool_ref, call_args, context_for_write, run_id=run_id, intent=intent
                     )
                     # Do not charge blocking upstream RPC wait time against the local sandbox CPU budget.
+                    deadline += time.monotonic() - t_call
+                    proc.stdin.write(json.dumps(reply, ensure_ascii=True) + "\n")
+                    proc.stdin.flush()
+                elif rpc == "cron_mandates":
+                    t_call = time.monotonic()
+                    try:
+                        res = self._get("/v1/cron-mandates")
+                        reply = {"ok": True, "data": res}
+                    except Exception as exc:
+                        reply = {"ok": False, "error": str(exc)}
                     deadline += time.monotonic() - t_call
                     proc.stdin.write(json.dumps(reply, ensure_ascii=True) + "\n")
                     proc.stdin.flush()

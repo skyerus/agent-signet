@@ -815,6 +815,343 @@ load();
 </html>"""
 
 
+@dataclass
+class OwnerKeyEnrollRequest:
+    request_id: str
+    view_token: str
+    pubkey_hex: str
+    pubkey_fingerprint: str
+    label: str
+    key_type: str
+    nonce: str
+    created_at: float
+    expires_at: float
+    status: str = "pending"  # pending | approved | denied | expired
+    enrolled_key: dict[str, Any] | None = None
+    resolution_note: str = ""
+
+    @property
+    def payload_to_sign(self) -> bytes:
+        return (
+            "agent-signet-owner-enroll-v1\n"
+            f"request_id={self.request_id}\n"
+            f"pubkey_hex={self.pubkey_hex}\n"
+            f"label={self.label}\n"
+            f"key_type={self.key_type}\n"
+            f"nonce={self.nonce}\n"
+        ).encode("utf-8")
+
+    def to_approval_dict(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "request_id": self.request_id,
+            "label": self.label,
+            "key_type": self.key_type,
+            "pubkey_fingerprint": self.pubkey_fingerprint,
+            "status": self.status,
+            "expires_at": int(self.expires_at),
+            "payload_to_sign": self.payload_to_sign.decode("utf-8"),
+        }
+
+
+class OwnerKeyEnrollManager:
+    """Short-lived pending iOS/device Owner Key enrollment requests approved by an existing Owner Passkey."""
+
+    def __init__(self, ttl_seconds: float = 300.0) -> None:
+        self._ttl = float(ttl_seconds)
+        self._lock = threading.Lock()
+        self._requests: dict[str, OwnerKeyEnrollRequest] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        dead: list[str] = []
+        for rid, req in self._requests.items():
+            if req.status == "pending" and req.expires_at <= now:
+                req.status = "expired"
+            if req.expires_at + 300.0 <= now:
+                dead.append(rid)
+        for rid in dead:
+            self._requests.pop(rid, None)
+
+    def create(
+        self,
+        *,
+        pubkey_hex: str,
+        label: str = "Riptide iPhone Face ID",
+        key_type: str = "ios_secure_enclave",
+    ) -> OwnerKeyEnrollRequest:
+        clean_pk = str(pubkey_hex or "").strip().lower()
+        if len(clean_pk) != 130 or not clean_pk.startswith("04"):
+            raise ValueError("pubkey_hex must be a 65-byte uncompressed P-256 public key (130 hex chars starting with 04).")
+        try:
+            pk_bytes = bytes.fromhex(clean_pk)
+        except ValueError as exc:
+            raise ValueError("Invalid hex in pubkey_hex.") from exc
+        fp = "SHA256:" + base64.b64encode(hashlib.sha256(pk_bytes).digest()).decode("ascii").rstrip("=")[:24]
+        now = time.time()
+        req = OwnerKeyEnrollRequest(
+            request_id="okreq_" + secrets.token_hex(8),
+            view_token=secrets.token_urlsafe(18),
+            pubkey_hex=clean_pk,
+            pubkey_fingerprint=fp,
+            label=str(label or "Riptide iPhone Face ID").strip()[:80],
+            key_type=str(key_type or "ios_secure_enclave").strip()[:40],
+            nonce=secrets.token_hex(16),
+            created_at=now,
+            expires_at=now + self._ttl,
+        )
+        with self._lock:
+            self._prune_locked(now)
+            self._requests[req.request_id] = req
+        return req
+
+    def get(self, request_id: str) -> OwnerKeyEnrollRequest | None:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            return self._requests.get(request_id)
+
+    def get_for_approval(self, request_id: str, view_token: str) -> OwnerKeyEnrollRequest | None:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            req = self._requests.get(request_id)
+            if req is None or not hmac.compare_digest(req.view_token, view_token or ""):
+                return None
+            return req
+
+    def approve(
+        self,
+        request_id: str,
+        *,
+        view_token: str,
+        owner_keys: list[dict[str, Any]],
+        webauthn: dict[str, Any] | None = None,
+        signature_der_hex: str = "",
+    ) -> tuple[bool, str, OwnerKeyEnrollRequest | None]:
+        req = self.get_for_approval(request_id, view_token)
+        if req is None:
+            return False, "Invalid or expired enrollment request.", None
+        if req.status != "pending":
+            return False, f"Enrollment request is already {req.status}.", None
+        payload = req.payload_to_sign
+        verified = False
+        err = "Invalid Owner Passkey signature."
+        if isinstance(webauthn, dict) and webauthn:
+            wa_sig = str(webauthn.get("signature_hex") or "").strip().lower()
+            wa_auth = str(webauthn.get("authenticator_data_b64") or "").strip()
+            wa_client = str(webauthn.get("client_data_json_b64") or "").strip()
+            wa_cred = str(webauthn.get("credential_id") or "").strip()
+            for k in owner_keys:
+                if not k.get("active", True):
+                    continue
+                pk = str(k.get("pubkey_hex") or "")
+                k_cred = str(k.get("credential_id") or "").strip()
+                if wa_cred and k_cred and wa_cred != k_cred:
+                    continue
+                if not pk:
+                    continue
+                ok, msg = verify_webauthn_p256_assertion(
+                    pk,
+                    payload,
+                    authenticator_data_b64=wa_auth,
+                    client_data_json_b64=wa_client,
+                    signature_der_hex=wa_sig,
+                )
+                if ok:
+                    verified = True
+                    break
+                err = msg
+        elif signature_der_hex:
+            for k in owner_keys:
+                if not k.get("active", True):
+                    continue
+                pk = str(k.get("pubkey_hex") or "")
+                if pk and verify_p256_ecdsa_sha256(pk, payload, signature_der_hex):
+                    verified = True
+                    break
+        if not verified:
+            return False, err, None
+        with self._lock:
+            if req.status != "pending":
+                return False, f"Enrollment request is already {req.status}.", None
+            req.status = "approved"
+        return True, "Authorized new Owner Face ID device key.", req
+
+    def deny(self, request_id: str, *, view_token: str, note: str = "") -> tuple[bool, str]:
+        req = self.get_for_approval(request_id, view_token)
+        if req is None:
+            return False, "Invalid or expired enrollment request."
+        with self._lock:
+            if req.status != "pending":
+                return False, f"Enrollment request is already {req.status}."
+            req.status = "denied"
+            req.resolution_note = note[:200]
+        return True, "Enrollment request denied."
+
+
+def render_owner_key_approve_page(request_id: str, view_token: str) -> str:
+    """Render Passkey-gated mobile/web approval page for enrolling an iOS Secure Enclave Owner Key."""
+    rid_attr = html.escape(request_id, quote=True)
+    tok_attr = html.escape(view_token, quote=True)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>Authorize Device — Agent Signet</title>
+{FAVICON}
+<style>
+{CSS}
+.ssh-card {{
+  width: min(440px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 28px 24px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}}
+.ssh-card .brand {{ width: 150px; margin: 0 0 6px; }}
+.ssh-card h1 {{ font-size: 25px; letter-spacing: -.035em; line-height: 1.15; }}
+.ssh-meta {{ display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 13.5px; color: var(--muted); }}
+.ssh-meta strong {{ color: var(--ink); font-weight: 550; }}
+.ssh-actions {{ display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }}
+.ssh-actions button {{ width: 100%; min-height: 50px; font-size: 16px; }}
+.status-ok {{ color: var(--ok); font-weight: 550; }}
+.status-err {{ color: var(--red); font-weight: 500; }}
+</style>
+</head>
+<body>
+<main class="gate">
+  <div class="ssh-card" id="card" data-rid="{rid_attr}" data-tok="{tok_attr}">
+    <div class="brand">{lockup()}</div>
+    <h1 id="heading">Authorize iPhone Face ID</h1>
+    <p id="sub" style="color:var(--muted)">Loading device details…</p>
+    <div class="ssh-meta hidden" id="meta">
+      <span>Device</span><strong id="m-label"></strong>
+      <span>Key</span><code id="m-fp"></code>
+    </div>
+    <div class="ssh-actions hidden" id="actions">
+      <button type="button" class="primary" id="btn-approve">Authorize with Passkey</button>
+      <button type="button" id="btn-deny">Cancel</button>
+    </div>
+    <p id="msg" role="status"></p>
+  </div>
+</main>
+<script>
+const card = document.getElementById('card');
+const RID = card.dataset.rid;
+const TOK = card.dataset.tok;
+let reqData = null;
+
+function b64UrlToBuf(s) {{
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}}
+function bufToB64Url(buf) {{
+  const bytes = new Uint8Array(buf);
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+}}
+function bufToHex(buf) {{
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+}}
+function setMsg(text, cls) {{
+  const el = document.getElementById('msg');
+  el.textContent = text;
+  el.className = cls || '';
+}}
+
+async function load() {{
+  try {{
+    const res = await fetch(`/api/ssh-cert/owner-key/${{encodeURIComponent(RID)}}?t=${{encodeURIComponent(TOK)}}`);
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${{res.status}}`);
+    reqData = data;
+    document.getElementById('m-label').textContent = data.label;
+    document.getElementById('m-fp').textContent = data.pubkey_fingerprint;
+    document.getElementById('meta').classList.remove('hidden');
+    document.getElementById('sub').textContent = 'Lets Riptide seal cron mandates and agent grants on this device using native Face ID.';
+    if (data.status === 'pending') {{
+      document.getElementById('actions').classList.remove('hidden');
+    }} else {{
+      setMsg(`Already ${{data.status}}.`, data.status === 'approved' ? 'status-ok' : 'status-err');
+    }}
+  }} catch (err) {{
+    document.getElementById('sub').textContent = '';
+    setMsg(err.message || 'Invalid or expired link.', 'status-err');
+  }}
+}}
+
+document.getElementById('btn-approve').addEventListener('click', async () => {{
+  if (!reqData) return;
+  const btn = document.getElementById('btn-approve');
+  const deny = document.getElementById('btn-deny');
+  btn.disabled = true;
+  deny.disabled = true;
+  setMsg('Confirm with Passkey…', '');
+  try {{
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(reqData.payload_to_sign));
+    const allowCredentials = (reqData.passkey_credential_ids || []).filter(Boolean).map(id => ({{
+      type: 'public-key',
+      id: b64UrlToBuf(id),
+    }}));
+    const assertion = await navigator.credentials.get({{
+      publicKey: {{
+        challenge: digest,
+        rpId: window.location.hostname,
+        allowCredentials,
+        userVerification: 'required',
+        timeout: 60000,
+      }},
+    }});
+    if (!assertion || !assertion.response) throw new Error('Passkey verification cancelled.');
+    const webauthn = {{
+      credential_id: bufToB64Url(assertion.rawId),
+      authenticator_data_b64: bufToB64Url(assertion.response.authenticatorData),
+      client_data_json_b64: bufToB64Url(assertion.response.clientDataJSON),
+      signature_hex: bufToHex(assertion.response.signature),
+    }};
+    const res = await fetch(`/api/ssh-cert/owner-key/${{encodeURIComponent(RID)}}/approve`, {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ view_token: TOK, owner_webauthn: webauthn }}),
+    }});
+    const body = await res.json();
+    if (!res.ok || !body.ok) throw new Error(body.error || `HTTP ${{res.status}}`);
+    document.getElementById('actions').classList.add('hidden');
+    document.getElementById('heading').textContent = 'Device authorized';
+    setMsg('Returning to Riptide…', 'status-ok');
+    window.location.href = `riptide://signet/owner-enrolled?ok=1&request_id=${{encodeURIComponent(RID)}}`;
+  }} catch (err) {{
+    btn.disabled = false;
+    deny.disabled = false;
+    setMsg(err.message || 'Authorization failed.', 'status-err');
+  }}
+}});
+
+document.getElementById('btn-deny').addEventListener('click', async () => {{
+  await fetch(`/api/ssh-cert/owner-key/${{encodeURIComponent(RID)}}/deny`, {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{ view_token: TOK }}),
+  }}).catch(() => {{}});
+  window.location.href = `riptide://signet/owner-enrolled?error=cancelled&request_id=${{encodeURIComponent(RID)}}`;
+}});
+
+load();
+</script>
+</body>
+</html>"""
+
+
 def render_ssh_enroll_page(token: str, label: str) -> str:
     """Render one-time Face ID Passkey enrollment page for the remote approval domain."""
     tok_attr = html.escape(token, quote=True)
