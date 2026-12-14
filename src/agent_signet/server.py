@@ -567,6 +567,61 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 "allowed_agents": allowed_agents,
             }
 
+        @staticmethod
+        def _agent_has_feedback_digest_grant(agent: dict[str, Any]) -> bool:
+            """Require an explicit `signet-feedback` grant (never wildcard `*`) to read cross-agent feedback/telemetry."""
+            for g in agent.get("grants") or []:
+                integ = str(g.get("integration") or "").strip().lower()
+                inst = str(g.get("instance") or "*").strip().lower()
+                if integ == "signet-feedback" and inst in ("*", "hub"):
+                    return True
+            return False
+
+        @staticmethod
+        def _feedback_hub_tools() -> list[dict[str, Any]]:
+            return [
+                {
+                    "name": "signet-feedback__hub__get_digest",
+                    "description": "[signet-feedback/hub] Build the unified Agent Signet MCP Patterns digest (open agent feedback, zero-hit searches, tool errors, and forwarded Local Guard friction).",
+                    "annotations": {"readOnlyHint": True},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "days": {"type": "integer", "description": "Lookback window in days (default 7, e.g. 1 for a daily digest)."},
+                            "use_llm": {"type": "boolean", "description": "Use the Hub judge LLM to synthesize ranked fixes (default true)."},
+                        },
+                    },
+                },
+                {
+                    "name": "signet-feedback__hub__list_feedback",
+                    "description": "[signet-feedback/hub] List agent-submitted MCP feedback entries and recent search-miss/error/Local Guard telemetry summary.",
+                    "annotations": {"readOnlyHint": True},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "status": {"type": "string", "enum": ["open", "all", "resolved", "dismissed"], "description": "Filter by feedback status (default 'open')."},
+                            "limit": {"type": "integer", "description": "Max feedback entries to return (default 50)."},
+                        },
+                    },
+                },
+            ]
+
+        def _compute_feedback_digest(self, *, days: int = 7, use_llm: bool = True, guard_events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            eff_days = max(1, min(int(days or 7), 90))
+            since_ts = time.time() - (eff_days * 86400.0)
+            fb_rows = ctx.store.list_feedback(status="all", limit=200, since_ts=since_ts)
+            tel_rows = ctx.store.list_telemetry(limit=500, since_ts=since_ts)
+            audit_rows = [r for r in ctx.store.list_audit(limit=250) if float(r.get("ts") or 0) >= since_ts]
+            return build_patterns_digest(
+                feedback_rows=fb_rows,
+                telemetry_rows=tel_rows,
+                audit_rows=audit_rows,
+                guard_events=guard_events or [],
+                judge=ctx.judge,
+                use_llm=use_llm,
+                days=eff_days,
+            )
+
         def _build_toc_for_agent(self, agent: dict[str, Any]) -> dict[str, Any]:
             accounts: list[dict[str, Any]] = []
             seen_scopes: set[str] = set()
@@ -604,6 +659,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             entry["traits"] = list(peers_by_id[u_inst].get("traits") or [])
                         accounts.append(entry)
 
+            if self._agent_has_feedback_digest_grant(agent) and "signet-feedback/hub" not in seen_scopes:
+                accounts.append(
+                    {
+                        "scope": "signet-feedback/hub",
+                        "description": "Hub-wide MCP feedback queue & Patterns digest (read-only)",
+                    }
+                )
             visible_peers = [
                 self._format_peer_for_agent(p, agent_id=agent["id"], tool_names_map=peer_tools_map)
                 for p in peers_by_id.values()
@@ -739,6 +801,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if not agent:
                     return
                 self._send_json(200, self._build_toc_for_agent(agent))
+                return
+            if path == "/v1/feedback/digest":
+                agent = self._require_agent()
+                if not agent:
+                    return
+                if not self._agent_has_feedback_digest_grant(agent):
+                    self._send_json(403, {"error": "Agent lacks explicit 'signet-feedback/hub' grant."})
+                    return
+                days = int((qs.get("days") or ["7"])[0])
+                use_llm = (qs.get("use_llm") or ["1"])[0].lower() not in ("0", "false", "no")
+                self._send_json(200, {"digest": self._compute_feedback_digest(days=days, use_llm=use_llm)})
                 return
 
             if path == "/v1/network/peers":
@@ -1141,6 +1214,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if not agent:
                     return
                 self._send_json(200, self._build_toc_for_agent(agent))
+                return
+            if path == "/v1/feedback/digest":
+                agent = self._require_agent()
+                if not agent:
+                    return
+                if not self._agent_has_feedback_digest_grant(agent):
+                    self._send_json(403, {"error": "Agent lacks explicit 'signet-feedback/hub' grant."})
+                    return
+                days = int((qs.get("days") or ["7"])[0])
+                use_llm = (qs.get("use_llm") or ["1"])[0].lower() not in ("0", "false", "no")
+                self._send_json(200, {"digest": self._compute_feedback_digest(days=days, use_llm=use_llm)})
                 return
             if path == "/v1/network/heartbeat":
                 self._handle_peer_heartbeat()
@@ -2296,6 +2380,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 else:
                     for chunk in ctx._tools_pool.map(_fetch, granted_upstreams):
                         all_visible.extend(chunk)
+                if self._agent_has_feedback_digest_grant(agent):
+                    if not upstream_filter or upstream_filter in "signet-feedback/hub":
+                        all_visible.extend(self._feedback_hub_tools())
                 self._send_json(200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": all_visible}})
                 return
 
@@ -2304,6 +2391,71 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 vname = str(params.get("name") or "")
                 args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
                 parsed_addr = parse_tool_address(vname)
+
+                # Built-in Hub-native read-only feedback/digest tools (explicit signet-feedback/hub grant required)
+                if parsed_addr.integration == "signet-feedback" and parsed_addr.instance == "hub":
+                    uri = parsed_addr.canonical_uri
+                    if not self._agent_has_feedback_digest_grant(agent):
+                        latency = int((time.monotonic() - t0) * 1000)
+                        msg = "Agent lacks explicit 'signet-feedback/hub' grant."
+                        ctx.store.record_audit(agent["id"], "mcp_call", uri, "deny", msg, "rbac", latency, args)
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {"isError": True, "content": [{"type": "text", "text": f"[Agent Signet RBAC Denied] {msg}"}]},
+                            },
+                        )
+                        return
+                    policy_ok, tamper_reason = ctx.verify_agent_policy_integrity(agent)
+                    if not policy_ok:
+                        latency = int((time.monotonic() - t0) * 1000)
+                        ctx.store.record_audit(agent["id"], "policy_tamper_detected", uri, "deny", tamper_reason, "policy_tamper_detected", latency, args)
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {"isError": True, "content": [{"type": "text", "text": f"[Agent Signet Policy Tamper Detected] {tamper_reason}"}]},
+                            },
+                        )
+                        return
+                    if parsed_addr.tool == "get_digest":
+                        days = int(args.get("days") or 7)
+                        use_llm = bool(args.get("use_llm", True))
+                        out = self._compute_feedback_digest(days=days, use_llm=use_llm)
+                    elif parsed_addr.tool == "list_feedback":
+                        status = str(args.get("status") or "open")
+                        limit = int(args.get("limit") or 50)
+                        recent_tel = ctx.store.list_telemetry(limit=150)
+                        out = {
+                            "items": ctx.store.list_feedback(status=status, limit=limit),
+                            "open_count": ctx.store.count_open_feedback(),
+                            "telemetry_summary": summarize_telemetry(recent_tel),
+                        }
+                    else:
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {"isError": True, "content": [{"type": "text", "text": f"Unknown signet-feedback tool: {parsed_addr.tool}"}]},
+                            },
+                        )
+                        return
+                    latency = int((time.monotonic() - t0) * 1000)
+                    ctx.store.record_audit(agent["id"], "mcp_call", uri, "allow", "Read-only Hub feedback digest tool.", "silent_allow", latency, args)
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=True)}]},
+                        },
+                    )
+                    return
+
                 has_matching_grant = any(_grant_matches_address(g, parsed_addr) for g in (agent.get("grants") or ()))
                 tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool) if has_matching_grant else None
                 policy = evaluate_rbac_and_tier(
@@ -2475,19 +2627,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 days = max(1, min(int(body.get("days") or 14), 90))
                 use_llm = bool(body.get("use_llm", True))
                 guard_events = body.get("guard_events") if isinstance(body.get("guard_events"), list) else []
-                since_ts = time.time() - (days * 86400.0)
-                fb_rows = ctx.store.list_feedback(status="all", limit=200, since_ts=since_ts)
-                tel_rows = ctx.store.list_telemetry(limit=500, since_ts=since_ts)
-                audit_rows = [r for r in ctx.store.list_audit(limit=250) if float(r.get("ts") or 0) >= since_ts]
-                digest = build_patterns_digest(
-                    feedback_rows=fb_rows,
-                    telemetry_rows=tel_rows,
-                    audit_rows=audit_rows,
-                    guard_events=guard_events,
-                    judge=ctx.judge,
-                    use_llm=use_llm,
-                    days=days,
-                )
+                digest = self._compute_feedback_digest(days=days, use_llm=use_llm, guard_events=guard_events)
                 self._send_json(200, {"digest": digest})
                 return
 

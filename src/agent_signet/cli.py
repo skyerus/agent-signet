@@ -804,18 +804,32 @@ def _cmd_guard(args: argparse.Namespace) -> int:
         explicit_judge = None
         if args.judge_provider:
             explicit_judge = JudgeConfig.from_parts(provider=args.judge_provider, model=args.judge_model or "")
-        engine = LocalGuardEngine(config_path=cfg_path, judge_config=explicit_judge)
+        env = dict(os.environ)
+        if getattr(args, "keychain", ""):
+            env["SIGNET_TOKEN_KEYCHAIN"] = args.keychain
+        elif getattr(args, "token_file", ""):
+            env["SIGNET_TOKEN_FILE"] = args.token_file
+        hub_tok = ""
+        if getattr(args, "keychain", "") or getattr(args, "token_file", ""):
+            hub_tok = resolve_agent_token(env)
+        engine = LocalGuardEngine(
+            config_path=cfg_path,
+            judge_config=explicit_judge,
+            hub_url=getattr(args, "hub_url", "") or "",
+            hub_token=hub_tok,
+        )
         server = create_guard_server(args.host, args.port, engine)
         print(f"Agent Signet Local Guard listening on http://{args.host}:{args.port}", flush=True)
         print(f"Guard config: {cfg_path}", flush=True)
         print(f"Local judge: {engine.judge.config.provider} ({engine.judge.config.model or 'default'})", flush=True)
+        print(f"Hub telemetry forwarding: {'enabled' if engine.telemetry.hub_forwarding_enabled else 'local-only'}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
             server.server_close()
-            engine.judge.close()
+            engine.close()
         return 0
 
     guard_url = args.guard_url.rstrip("/")
@@ -1756,6 +1770,9 @@ def main(argv: list[str] | None = None) -> int:
     p_gserve.add_argument("--port", type=int, default=8788)
     p_gserve.add_argument("--judge-provider", default="")
     p_gserve.add_argument("--judge-model", default="")
+    p_gserve.add_argument("--hub-url", default="", help="Optional Signet Hub URL for async Local Guard telemetry forwarding")
+    p_gserve.add_argument("--keychain", default="", help="OS Keychain/DPAPI account name for Hub telemetry forwarding")
+    p_gserve.add_argument("--token-file", default="", help="0600 agent token file for Hub telemetry forwarding")
     g_sub.add_parser("status", help="Check running local guard daemon health")
     g_sub.add_parser("judge-show", help="Show active local guard judge and available providers")
     p_gjset = g_sub.add_parser("judge-set", help="Hot-swap local guard judge provider/model")

@@ -25,6 +25,8 @@ VALID_TELEMETRY_EVENTS = (
     "execute_ok",
     "execute_error",
     "call_error",
+    "guard_deny",
+    "guard_ask",
 )
 
 PATTERNS_SYSTEM_PROMPT = """You are an MCP developer-experience analyst for Agent Signet (a self-hosted MCP vault and alignment gateway).
@@ -108,8 +110,10 @@ def summarize_telemetry(events: list[dict[str, Any]]) -> dict[str, Any]:
     by_type: Counter[str] = Counter()
     miss_queries: Counter[tuple[str, str]] = Counter()
     error_tools: Counter[tuple[str, str]] = Counter()
+    guard_blocks: Counter[str] = Counter()
     sample_error_msg: dict[tuple[str, str], str] = {}
     sample_miss_intent: dict[tuple[str, str], str] = {}
+    sample_guard_reason: dict[str, str] = {}
 
     for ev in events:
         etype = str(ev.get("event_type") or "")
@@ -129,6 +133,11 @@ def summarize_telemetry(events: list[dict[str, Any]]) -> dict[str, Any]:
             error_tools[key] += 1
             if err and key not in sample_error_msg:
                 sample_error_msg[key] = err[:200]
+        elif etype in ("guard_deny", "guard_ask"):
+            tkey = tool or "unknown"
+            guard_blocks[tkey] += 1
+            if err and tkey not in sample_guard_reason:
+                sample_guard_reason[tkey] = err[:200]
 
     top_search_misses = [
         {
@@ -148,11 +157,20 @@ def summarize_telemetry(events: list[dict[str, Any]]) -> dict[str, Any]:
         }
         for (integ, tool), cnt in error_tools.most_common(10)
     ]
+    top_guard_blocks = [
+        {
+            "tool": tool,
+            "count": cnt,
+            "sample_reason": sample_guard_reason.get(tool, ""),
+        }
+        for tool, cnt in guard_blocks.most_common(10)
+    ]
     return {
         "total_events": len(events),
         "by_type": dict(by_type),
         "top_search_misses": top_search_misses,
         "top_errors": top_errors,
+        "top_guard_blocks": top_guard_blocks,
     }
 
 
@@ -320,7 +338,19 @@ def build_patterns_digest(
     """Cluster feedback, search misses, errors, and optional Local Guard friction into actionable fixes."""
     open_fb = [r for r in feedback_rows if str(r.get("status") or "open") == "open"]
     tel_summary = summarize_telemetry(telemetry_rows)
-    g_events = list(guard_events or [])
+    # Merge forwarded Local Guard telemetry stored on the Hub with any explicitly supplied guard_events
+    forwarded_guard_events = [
+        {
+            "tool_name": r.get("tool_name") or "",
+            "decision": "deny" if r.get("event_type") == "guard_deny" else "ask",
+            "stage": r.get("query") or "local_guard",
+            "reason": r.get("error_text") or "",
+            "agent_id": r.get("agent_id") or "",
+        }
+        for r in telemetry_rows
+        if r.get("event_type") in ("guard_deny", "guard_ask")
+    ]
+    g_events = list(guard_events or []) + forwarded_guard_events
     audit_issues = [
         {
             "agent_id": r.get("agent_id", ""),

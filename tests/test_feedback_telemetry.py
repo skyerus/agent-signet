@@ -433,6 +433,105 @@ class FeedbackTelemetryTests(unittest.TestCase):
         c3, _ = self._http("/v1/feedback", token=self.agent_token, payload={"issue": "three"})
         self.assertEqual((c1, c2, c3), (201, 201, 429))
 
+    def test_local_guard_forwards_telemetry_to_hub_and_hermes_reads_via_grant(self) -> None:
+        # 1. Start Local Guard configured to forward telemetry asynchronously to the Hub
+        engine = LocalGuardEngine(
+            config_path=self.data_dir / "guard_fwd.json",
+            judge_config=JudgeConfig(provider="heuristic"),
+            hub_url=self.base_url,
+            hub_token=self.agent_token,
+        )
+        self.assertTrue(engine.telemetry.hub_forwarding_enabled)
+        guard_srv = create_guard_server("127.0.0.1", 0, engine)
+        guard_port = guard_srv.server_address[1]
+        gt = threading.Thread(target=guard_srv.serve_forever, daemon=True)
+        gt.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{guard_port}/healthz", timeout=10) as resp:
+                hz = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(hz["hub_telemetry_forwarding"])
+
+            # Trigger a Local Guard denial and flush async forwarder via close()
+            blocked = engine.evaluate(
+                tool_name="run_command",
+                tool_args={"CommandLine": "ssh root@prod.example.com 'systemctl restart app'"},
+                user_messages=["Read README.md"],
+                conversation_id="conv-fwd",
+            )
+            self.assertEqual(blocked["decision"], "deny")
+        finally:
+            guard_srv.shutdown()
+            guard_srv.server_close()
+            engine.close()
+
+        # Confirm Hub stored the forwarded guard_deny event automatically
+        code, fb_admin = self._http("/admin/api/feedback", token=self.ctx.admin_token)
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(fb_admin["telemetry_summary"]["by_type"].get("guard_deny", 0), 1)
+        self.assertEqual(fb_admin["telemetry_summary"]["top_guard_blocks"][0]["tool"], "run_command")
+
+        # 2. Ordinary agent AND wildcard `*` agent are denied cross-agent feedback digest access
+        _, wildcard_token = self.ctx.store.create_agent(
+            agent_id="wild-agent",
+            name="Wildcard Agent",
+            grants=[{"integration": "*", "instance": "*"}],
+            assurance_tier="standard",
+        )
+        c_dev, _ = self._http("/v1/feedback/digest?days=1&use_llm=0", token=self.agent_token)
+        c_wild, _ = self._http("/v1/feedback/digest?days=1&use_llm=0", token=wildcard_token)
+        self.assertEqual(c_dev, 403)
+        self.assertEqual(c_wild, 403)
+
+        denied_exec = self._cm_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "signet_execute",
+                    "arguments": {"code": "print(signet.call('signet-feedback/hub:get_digest', days=1, use_llm=False))"},
+                },
+            },
+            token=wildcard_token,
+        )
+        self.assertTrue(denied_exec["result"].get("isError"))
+        self.assertIn("RBAC Denied", denied_exec["result"]["content"][0]["text"])
+
+        # 3. Hermes agent with explicit `signet-feedback/hub` grant reads unified digest silently via Code Mode
+        _, hermes_token = self.ctx.store.create_agent(
+            agent_id="vps-hermes",
+            name="VPS Hermes",
+            grants=[{"integration": "signet-feedback", "instance": "hub"}],
+            assurance_tier="isolated",
+        )
+        sr = self._cm_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "signet_search", "arguments": {"query": "digest"}},
+            },
+            token=hermes_token,
+        )
+        self.assertIn("signet-feedback/hub:get_digest", sr["result"]["content"][0]["text"])
+
+        ex = self._cm_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "signet_execute",
+                    "arguments": {"code": "print(json.dumps(signet.call('signet-feedback/hub:get_digest', days=1, use_llm=False)))"},
+                },
+            },
+            token=hermes_token,
+        )
+        self.assertFalse(ex["result"].get("isError", False))
+        digest = json.loads(ex["result"]["content"][0]["text"])
+        self.assertGreaterEqual(digest["stats"]["guard_events"], 1)
+        self.assertTrue(any(p["integration"] == "local-guard" for p in digest["patterns"]))
+
 
 if __name__ == "__main__":
     unittest.main()

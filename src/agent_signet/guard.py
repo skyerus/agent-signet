@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import socket
 import threading
 import time
+import urllib.request
 from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +45,7 @@ class _FastGuardHTTPServer(ThreadingHTTPServer):
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
 from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
 from .leases import ImageBlobCache
+from .token_store import resolve_agent_token
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 
 GUARD_SYSTEM_PROMPT = """You are a strict local security guardian for a developer's AI coding assistant (similar to Codex Guardian).
@@ -484,15 +487,85 @@ def match_allowed_mcp_server(tool_name: str, allowed_servers: list[str]) -> str 
 
 
 class GuardTelemetryLog:
-    """Thread-safe bounded ring buffer + JSONL log of Local Guard friction events (denies/asks/hard_rails)."""
+    """Thread-safe bounded ring buffer + JSONL log of Local Guard friction events, with optional async Hub forwarding."""
 
-    def __init__(self, persist_path: Path | None = None, max_events: int = 500) -> None:
+    def __init__(
+        self,
+        persist_path: Path | None = None,
+        max_events: int = 500,
+        hub_url: str = "",
+        hub_token: str = "",
+    ) -> None:
         self._persist_path = persist_path
         self._max = max(50, int(max_events))
         self._lock = threading.Lock()
         self._events: deque[dict[str, Any]] = deque(maxlen=self._max)
         self._writes_since_compact = 0
+        self._hub_url = hub_url.strip().rstrip("/")
+        self._hub_token = hub_token.strip()
+        self._forward_q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        self._forward_lock = threading.Lock()
+        self._forward_thread: threading.Thread | None = None
         self._load_locked()
+
+    @property
+    def hub_forwarding_enabled(self) -> bool:
+        return bool(self._hub_url and self._hub_token)
+
+    def _enqueue_hub_forward(self, ev: dict[str, Any]) -> None:
+        if not self.hub_forwarding_enabled:
+            return
+        with self._forward_lock:
+            if self._forward_thread is None:
+                t = threading.Thread(target=self._forward_worker, name="signet-guard-telemetry", daemon=True)
+                self._forward_thread = t
+                t.start()
+        decision = str(ev.get("decision") or "deny").lower()
+        payload = {
+            "event_type": "guard_ask" if decision == "ask" else "guard_deny",
+            "tool_name": str(ev.get("tool_name") or ""),
+            "integration": "local-guard",
+            "query": str(ev.get("stage") or "local_guard"),
+            "error_text": str(ev.get("reason") or ""),
+            "latency_ms": int(ev.get("latency_ms") or 0),
+        }
+        try:
+            self._forward_q.put_nowait(payload)
+        except queue.Full:
+            pass
+
+    def _forward_worker(self) -> None:
+        endpoint = f"{self._hub_url}/v1/telemetry"
+        headers = {
+            "Authorization": f"Bearer {self._hub_token}",
+            "Content-Type": "application/json",
+        }
+        while True:
+            item = self._forward_q.get()
+            if item is None:
+                break
+            try:
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(item, ensure_ascii=True, separators=(",", ":")).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    resp.read()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._forward_lock:
+            t = self._forward_thread
+            self._forward_thread = None
+        if t is not None and t.is_alive():
+            try:
+                self._forward_q.put_nowait(None)
+            except queue.Full:
+                pass
+            t.join(timeout=1.5)
 
     def _load_locked(self) -> None:
         if not self._persist_path or not self._persist_path.is_file():
@@ -543,6 +616,7 @@ class GuardTelemetryLog:
                             os.close(fd)
                 except OSError:
                     pass
+        self._enqueue_hub_forward(ev)
         return ev
 
     def list_recent(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -577,6 +651,8 @@ class LocalGuardEngine:
         config_path: Path,
         judge_config: JudgeConfig | None = None,
         escalation_action: str = "deny",
+        hub_url: str = "",
+        hub_token: str = "",
     ) -> None:
         self.config_path = config_path
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -592,8 +668,45 @@ class LocalGuardEngine:
         self.judge = AlignmentJudge(resolved)
         self.browser = BrowserJudgeEngine(self.judge)
         self.denials = PriorDenialMemory(persist_path=config_path.with_name("guard_denials.json"))
-        self.telemetry = GuardTelemetryLog(persist_path=config_path.with_name("guard_telemetry.jsonl"))
+        resolved_hub_url, resolved_hub_token = self._resolve_hub_telemetry_config(
+            persisted, hub_url=hub_url, hub_token=hub_token
+        )
+        self.telemetry = GuardTelemetryLog(
+            persist_path=config_path.with_name("guard_telemetry.jsonl"),
+            hub_url=resolved_hub_url,
+            hub_token=resolved_hub_token,
+        )
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
+
+    @staticmethod
+    def _resolve_hub_telemetry_config(
+        persisted: dict[str, Any], *, hub_url: str = "", hub_token: str = ""
+    ) -> tuple[str, str]:
+        url = (
+            hub_url
+            or str(persisted.get("telemetry_hub_url") or "")
+            or os.environ.get("SIGNET_URL")
+            or os.environ.get("SIGNET_HUB_URL")
+            or ""
+        ).strip()
+        tok = hub_token.strip()
+        if not tok:
+            env = dict(os.environ)
+            if persisted.get("telemetry_token_keychain") and not env.get("SIGNET_TOKEN_KEYCHAIN"):
+                env["SIGNET_TOKEN_KEYCHAIN"] = str(persisted["telemetry_token_keychain"])
+            if persisted.get("telemetry_token_file") and not env.get("SIGNET_TOKEN_FILE"):
+                env["SIGNET_TOKEN_FILE"] = str(persisted["telemetry_token_file"])
+            try:
+                tok = resolve_agent_token(env)
+            except Exception:
+                tok = ""
+        if tok and not url:
+            url = "http://127.0.0.1:8787"
+        return url, tok
+
+    def close(self) -> None:
+        self.telemetry.close()
+        self.judge.close()
 
     def _stat_config_mtime_ns(self) -> int | None:
         try:
@@ -1106,6 +1219,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                         "judge_provider": cfg.provider,
                         "judge_model": cfg.model,
                         "allowed_mcp_servers": engine.get_allowed_mcp_servers(),
+                        "hub_telemetry_forwarding": engine.telemetry.hub_forwarding_enabled,
                     },
                 )
                 return

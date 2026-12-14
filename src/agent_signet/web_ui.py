@@ -558,8 +558,9 @@ function renderFeedback() {
   if (!telEl) return;
   const misses = telemetrySummaryCache.top_search_misses || [];
   const errs = telemetrySummaryCache.top_errors || [];
-  if (!misses.length && !errs.length) {
-    telEl.innerHTML = '<div class="empty">No search misses or tool errors yet.</div>';
+  const gblocks = telemetrySummaryCache.top_guard_blocks || [];
+  if (!misses.length && !errs.length && !gblocks.length) {
+    telEl.innerHTML = '<div class="empty">No search misses, tool errors, or Local Guard blocks yet.</div>';
     return;
   }
   const parts = [];
@@ -569,8 +570,13 @@ function renderFeedback() {
       + '</div>');
   }
   if (errs.length) {
-    parts.push('<div><div style="font-size:12px;color:var(--subtle);margin-bottom:6px;">Tool &amp; execute errors</div>'
+    parts.push('<div style="margin-bottom:10px;"><div style="font-size:12px;color:var(--subtle);margin-bottom:6px;">Tool &amp; execute errors</div>'
       + errs.map(e => `<div class="meta" style="margin-bottom:4px;"><code>${escHtml(e.integration)}:${escHtml(e.tool)}</code><span class="tag deny">${e.count}x</span>${e.sample_error ? `<span style="color:var(--subtle);font-size:12px;">${escHtml(e.sample_error)}</span>` : ''}</div>`).join('')
+      + '</div>');
+  }
+  if (gblocks.length) {
+    parts.push('<div><div style="font-size:12px;color:var(--subtle);margin-bottom:6px;">Forwarded Local Guard blocks</div>'
+      + gblocks.map(g => `<div class="meta" style="margin-bottom:4px;"><code>${escHtml(g.tool)}</code><span class="tag escalate">${g.count}x</span>${g.sample_reason ? `<span style="color:var(--subtle);font-size:12px;">${escHtml(g.sample_reason)}</span>` : ''}</div>`).join('')
       + '</div>');
   }
   telEl.innerHTML = parts.join('');
