@@ -155,6 +155,7 @@ DASHBOARD_HTML = _HEAD + """
               <option value="google-calendar">Google Calendar (OAuth2)</option>
               <option value="google-colab">Google Colab (OAuth2 — Official Colab MCP)</option>
               <option value="google-gmail">Google Gmail (OAuth2)</option>
+              <option value="google-play">Google Play Developer API (OAuth2)</option>
               <option value="github">GitHub (OAuth2)</option>
               <option value="freeagent">FreeAgent (OAuth2)</option>
               <option value="slack">Slack (OAuth2)</option>
@@ -452,6 +453,13 @@ const OAUTH_PRESETS = {
     auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
     token: 'https://oauth2.googleapis.com/token',
     scopes: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.settings.basic',
+    style: 'post',
+  },
+  'google-play': {
+    integ: 'google-play',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
+    token: 'https://oauth2.googleapis.com/token',
+    scopes: 'https://www.googleapis.com/auth/androidpublisher https://www.googleapis.com/auth/userinfo.email',
     style: 'post',
   },
   'github': {

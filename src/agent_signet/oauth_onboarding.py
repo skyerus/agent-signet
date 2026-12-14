@@ -82,6 +82,20 @@ OAUTH_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "use_pkce": True,
         "env_prefix": "GOOGLE",
     },
+    "google-play": {
+        "id": "google-play",
+        "name": "Google Play Developer API",
+        "description": "Upload AABs, manage release tracks, testers, listings, subscriptions, offers, and pricing via Signet's Google Play MCP.",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "default_scopes": (
+            "https://www.googleapis.com/auth/androidpublisher "
+            "https://www.googleapis.com/auth/userinfo.email"
+        ),
+        "token_auth_style": "post",
+        "use_pkce": True,
+        "env_prefix": "GOOGLE",
+    },
     "google-colab": {
         "id": "google-colab",
         "name": "Google Colab",
@@ -731,7 +745,7 @@ def complete_oauth_flow(
     }
 
 
-_TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack"}
+_TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack", "google-play"}
 _HIDDEN_CATALOG_IDS = {"demo-mail", "peer"}
 
 
@@ -766,6 +780,8 @@ def _infer_catalog_entry(
 
     if integ_id == "github":
         token_label = "Personal Access Token"
+    elif integ_id == "google-play":
+        token_label = "Service Account JSON"
     elif effective_auth_type == "api_key":
         token_label = "API Key"
     elif effective_auth_type == "bearer":
