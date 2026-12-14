@@ -84,6 +84,26 @@ CREATE TABLE IF NOT EXISTS owner_touchid_keys (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS cron_mandates (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    instruction TEXT NOT NULL,
+    allowed_tools_json TEXT NOT NULL,
+    max_writes_per_run INTEGER NOT NULL DEFAULT 25,
+    expires_at INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    seal_sig_hex TEXT NOT NULL DEFAULT '',
+    seal_nonce TEXT NOT NULL DEFAULT '',
+    seal_key_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(agent_id, job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cron_mandates_agent ON cron_mandates(agent_id);
+
 CREATE TABLE IF NOT EXISTS host_nonces (
     nonce TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
@@ -785,6 +805,170 @@ class SignetStore:
             if cur.rowcount == 0:
                 return None
         return self.get_agent(agent_id)
+
+    # --- Owner-Sealed Standing Cron Mandates ---
+
+    @staticmethod
+    def normalize_cron_allowed_tools(raw_tools: Any) -> list[str]:
+        if isinstance(raw_tools, str):
+            parts = [p.strip() for p in re.split(r"[\n,]+", raw_tools) if p.strip()]
+        elif isinstance(raw_tools, (list, tuple)):
+            parts = [str(p or "").strip() for p in raw_tools if str(p or "").strip()]
+        else:
+            parts = []
+        cleaned = sorted(set(parts))
+        if not cleaned:
+            raise ValueError("allowed_tools must include at least one concrete tool or integration pattern.")
+        for pat in cleaned:
+            low = pat.lower()
+            stripped = low[4:] if low.startswith("mcp:") else low
+            if stripped in ("*", "*:*", "*/*", "*/*:*") or stripped.startswith("*/") or stripped.startswith("*:"):
+                raise ValueError(f"Overly broad wildcard pattern rejected in cron mandate allowed_tools: {pat!r}")
+        return cleaned
+
+    def _cron_mandate_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "agent_id": row["agent_id"],
+            "job_id": row["job_id"],
+            "name": row["name"] or "",
+            "instruction": row["instruction"],
+            "allowed_tools": json.loads(row["allowed_tools_json"] or "[]"),
+            "max_writes_per_run": int(row["max_writes_per_run"]),
+            "expires_at": int(row["expires_at"]) if row["expires_at"] is not None else None,
+            "enabled": bool(row["enabled"]),
+            "seal_sig_hex": row["seal_sig_hex"] or "",
+            "seal_nonce": row["seal_nonce"] or "",
+            "seal_key_id": row["seal_key_id"] or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_cron_mandate(
+        self,
+        agent_id: str,
+        job_id: str,
+        *,
+        name: str = "",
+        instruction: str,
+        allowed_tools: list[str] | str,
+        max_writes_per_run: int = 25,
+        expires_at: int | None = None,
+        enabled: bool = True,
+        seal_sig_hex: str = "",
+        seal_nonce: str = "",
+        seal_key_id: str = "",
+    ) -> dict[str, Any]:
+        aid = str(agent_id or "").strip()
+        jid = str(job_id or "").strip()
+        instr = str(instruction or "").strip()
+        if not aid:
+            raise ValueError("agent_id is required.")
+        if not jid or len(jid) > 128:
+            raise ValueError("job_id is required (max 128 chars).")
+        if not instr or len(instr) > 4000:
+            raise ValueError("instruction is required (max 4000 chars).")
+        tools = self.normalize_cron_allowed_tools(allowed_tools)
+        cap = int(max_writes_per_run)
+        if cap < 1 or cap > 500:
+            raise ValueError("max_writes_per_run must be between 1 and 500.")
+        exp_val = int(expires_at) if expires_at is not None and int(expires_at) > 0 else None
+        now = time.time()
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM agents WHERE id = ?", (aid,)).fetchone() is None:
+                raise ValueError(f"Unknown agent: {aid}")
+            existing = self._conn.execute(
+                "SELECT id FROM cron_mandates WHERE agent_id = ? AND job_id = ?",
+                (aid, jid),
+            ).fetchone()
+            mandate_id = existing["id"] if existing is not None else ("cmnd_" + secrets.token_hex(6))
+            if existing is not None:
+                self._conn.execute(
+                    """
+                    UPDATE cron_mandates
+                    SET name = ?, instruction = ?, allowed_tools_json = ?, max_writes_per_run = ?,
+                        expires_at = ?, enabled = ?, seal_sig_hex = ?, seal_nonce = ?, seal_key_id = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(name or "").strip()[:160],
+                        instr,
+                        json.dumps(tools),
+                        cap,
+                        exp_val,
+                        1 if enabled else 0,
+                        seal_sig_hex.strip().lower(),
+                        seal_nonce.strip(),
+                        seal_key_id.strip(),
+                        now,
+                        mandate_id,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO cron_mandates (
+                        id, agent_id, job_id, name, instruction, allowed_tools_json,
+                        max_writes_per_run, expires_at, enabled, seal_sig_hex, seal_nonce,
+                        seal_key_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mandate_id,
+                        aid,
+                        jid,
+                        str(name or "").strip()[:160],
+                        instr,
+                        json.dumps(tools),
+                        cap,
+                        exp_val,
+                        1 if enabled else 0,
+                        seal_sig_hex.strip().lower(),
+                        seal_nonce.strip(),
+                        seal_key_id.strip(),
+                        now,
+                        now,
+                    ),
+                )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM cron_mandates WHERE id = ?", (mandate_id,)).fetchone()
+            assert row is not None
+            return self._cron_mandate_from_row(row)
+
+    def get_cron_mandate(self, mandate_id_or_job_id: str, *, agent_id: str | None = None) -> dict[str, Any] | None:
+        key = str(mandate_id_or_job_id or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM cron_mandates WHERE id = ?", (key,)).fetchone()
+            if row is None and agent_id:
+                row = self._conn.execute(
+                    "SELECT * FROM cron_mandates WHERE agent_id = ? AND job_id = ?",
+                    (str(agent_id).strip(), key),
+                ).fetchone()
+            if row is None:
+                return None
+            if agent_id and row["agent_id"] != str(agent_id).strip():
+                return None
+            return self._cron_mandate_from_row(row)
+
+    def list_cron_mandates(self, *, agent_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if agent_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM cron_mandates WHERE agent_id = ? ORDER BY updated_at DESC",
+                    (str(agent_id).strip(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM cron_mandates ORDER BY agent_id, updated_at DESC").fetchall()
+            return [self._cron_mandate_from_row(r) for r in rows]
+
+    def delete_cron_mandate(self, mandate_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM cron_mandates WHERE id = ?", (str(mandate_id or "").strip(),))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def create_host_key_claim(self, agent_id: str, ttl_seconds: int = 900) -> dict[str, Any]:
         """Mint a single-use, time-bounded pairing code allowing an authenticated agent to claim its host signing key."""

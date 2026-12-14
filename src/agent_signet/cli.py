@@ -677,6 +677,55 @@ def _cmd_owner_key(args: argparse.Namespace) -> int:
 def _cmd_admin_policy(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir).expanduser()
     hub_url = (args.hub_url or "http://127.0.0.1:8787").rstrip("/")
+    if args.policy_cmd == "list-cron-mandates":
+        token = load_or_create_admin_token(data_dir / "admin.token")
+        qs = f"?agent_id={urllib.parse.quote(args.agent, safe='')}" if getattr(args, "agent", "") else ""
+        req = urllib.request.Request(
+            f"{hub_url}/admin/api/cron-mandates{qs}",
+            headers={"Authorization": f"Bearer {token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.policy_cmd == "set-cron-mandate":
+        aid = urllib.parse.quote(args.agent, safe="")
+        expires_at = None
+        if getattr(args, "expires_in_days", None):
+            expires_at = int(time.time()) + int(args.expires_in_days) * 86400
+        payload: dict[str, Any] = {
+            "job_id": args.job_id,
+            "name": args.name or args.job_id,
+            "instruction": args.instruction,
+            "allowed_tools": list(args.allowed_tool or []),
+            "max_writes_per_run": int(args.max_writes),
+            "enabled": not bool(getattr(args, "disabled", False)),
+        }
+        if expires_at is not None:
+            payload["expires_at"] = expires_at
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/cron-mandates",
+            payload,
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.policy_cmd == "delete-cron-mandate":
+        mid = urllib.parse.quote(args.mandate_id, safe="")
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/cron-mandates/{mid}/delete",
+            {},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
     aid = urllib.parse.quote(args.id, safe="")
     if args.policy_cmd == "seal":
         res = _admin_http_with_owner_touchid(
@@ -1743,6 +1792,19 @@ def main(argv: list[str] | None = None) -> int:
     p_agr = ap_sub.add_parser("set-grants", help="Replace an agent's grants JSON with Owner Touch ID approval + seal")
     p_agr.add_argument("--id", required=True)
     p_agr.add_argument("--grants-json", required=True)
+    p_cl = ap_sub.add_parser("list-cron-mandates", help="List Owner-Sealed Standing Cron Mandates")
+    p_cl.add_argument("--agent", default="")
+    p_cs = ap_sub.add_parser("set-cron-mandate", help="Create or update an Owner-Sealed Standing Cron Mandate with Touch ID")
+    p_cs.add_argument("--agent", required=True)
+    p_cs.add_argument("--job-id", required=True)
+    p_cs.add_argument("--name", default="")
+    p_cs.add_argument("--instruction", required=True)
+    p_cs.add_argument("--allowed-tool", action="append", required=True, help="Concrete tool or integration:tool pattern (repeatable)")
+    p_cs.add_argument("--max-writes", type=int, default=25)
+    p_cs.add_argument("--expires-in-days", type=int, default=0)
+    p_cs.add_argument("--disabled", action="store_true")
+    p_cd = ap_sub.add_parser("delete-cron-mandate", help="Revoke an Owner-Sealed Standing Cron Mandate with Touch ID")
+    p_cd.add_argument("--mandate-id", required=True)
     p_apol.set_defaults(func=_cmd_admin_policy)
 
     p_rot = sub.add_parser("rotate-token", help="Rotate an existing agent's bearer token (revoking the prior token immediately)")

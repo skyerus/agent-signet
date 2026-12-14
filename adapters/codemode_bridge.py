@@ -1030,6 +1030,9 @@ class CodeModeBridge:
                 conv_id = (os.environ.get("SIGNET_CONVERSATION_ID") or "").strip()
                 if conv_id and not eval_payload["execution_id"].startswith(("call:", "box:")):
                     eval_payload["conversation_id"] = conv_id
+                mandate_id = (os.environ.get("SIGNET_MANDATE_ID") or "").strip()
+                if mandate_id:
+                    eval_payload["mandate_id"] = mandate_id
                 esc_mode = (os.environ.get("SIGNET_ESCALATION_MODE") or "").strip()
                 if esc_mode:
                     eval_payload["escalation_mode"] = esc_mode

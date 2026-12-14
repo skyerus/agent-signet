@@ -403,12 +403,15 @@ auth.addEventListener('submit', ev => {
 let providersCache = [];
 let auditCache = [];
 let agentsCache = [];
+let cronMandatesCache = [];
 let upstreamsCache = [];
 let peersCache = [];
 let peerProbeMsg = {};
 let auditFilter = 'all';
 let judgeLoaded = false;
 let editingAgentId = null;
+let editingCronAgentId = null;
+let editingCronDraft = null;
 let editingDraft = [];
 let grantFilterText = '';
 let lastSavedAgent = null;
@@ -777,6 +780,81 @@ async function sealAgentPolicy(btn) {
     await refreshAll();
   } catch (err) {
     msgEl.textContent = 'Error: ' + err.message;
+  }
+}
+
+function openCronMandateEditor(btn, mandateId) {
+  const id = btn.dataset.agentId;
+  editingAgentId = null;
+  editingCronAgentId = id;
+  if (mandateId) {
+    const existing = cronMandatesCache.find(m => m.id === mandateId);
+    editingCronDraft = existing ? Object.assign({}, existing) : { job_id: '', name: '', allowed_tools: [], max_writes_per_run: 25, instruction: '', enabled: true };
+  } else {
+    editingCronDraft = { job_id: '', name: '', allowed_tools: [], max_writes_per_run: 25, instruction: '', enabled: true };
+  }
+  renderAgents();
+}
+
+function closeCronMandateEditor() {
+  editingCronAgentId = null;
+  editingCronDraft = null;
+  lastAgentsDigest = '';
+  renderAgents();
+}
+
+async function saveCronMandate(btn) {
+  const id = btn.dataset.agentId;
+  const msgEl = document.getElementById('cron-mandate-msg');
+  const jobId = (document.getElementById('cm-job-id')?.value || '').trim();
+  const name = (document.getElementById('cm-name')?.value || '').trim();
+  const toolsRaw = (document.getElementById('cm-tools')?.value || '').trim();
+  const maxWrites = parseInt(document.getElementById('cm-max')?.value || '25', 10) || 25;
+  const instruction = (document.getElementById('cm-instr')?.value || '').trim();
+  const enabled = !!document.getElementById('cm-enabled')?.checked;
+  if (!jobId || !toolsRaw || !instruction) {
+    if (msgEl) msgEl.textContent = 'Job ID, allowed tools, and standing instruction are all required.';
+    return;
+  }
+  const allowedTools = toolsRaw.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  if (msgEl) msgEl.textContent = 'Sealing cron mandate with Passkey...';
+  try {
+    await api(`/admin/api/agents/${encodeURIComponent(id)}/cron-mandates`, {
+      method: 'POST',
+      body: JSON.stringify({
+        job_id: jobId,
+        name: name || jobId,
+        allowed_tools: allowedTools,
+        max_writes_per_run: maxWrites,
+        instruction,
+        enabled,
+      }),
+    });
+    editingCronAgentId = null;
+    editingCronDraft = null;
+    lastAgentsDigest = '';
+    await refreshAll();
+  } catch (err) {
+    if (msgEl) msgEl.textContent = 'Error: ' + err.message;
+  }
+}
+
+async function deleteCronMandate(btn) {
+  const mid = btn.dataset.mandateId;
+  const label = btn.dataset.mandateLabel || mid;
+  if (!confirm(`Revoke standing cron mandate "${label}"?`)) return;
+  const msgEl = document.getElementById('owner-lock-msg');
+  if (msgEl) msgEl.textContent = `Revoking cron mandate ${label}...`;
+  try {
+    await api(`/admin/api/cron-mandates/${encodeURIComponent(mid)}/delete`, {
+      method: 'POST',
+      body: '{}',
+    });
+    if (msgEl) msgEl.textContent = `Revoked cron mandate ${label}.`;
+    lastAgentsDigest = '';
+    await refreshAll();
+  } catch (err) {
+    if (msgEl) msgEl.textContent = 'Error: ' + err.message;
   }
 }
 
@@ -1194,9 +1272,12 @@ function renderAgents() {
 
   agentsEl.innerHTML = agentsCache.length ? agentsCache.map(a => {
     const isEditing = editingAgentId === a.id;
+    const isEditingCron = editingCronAgentId === a.id;
     const savedRecently = lastSavedAgent && lastSavedAgent.id === a.id && (Date.now() - lastSavedAgent.at) < 12000;
     const grants = a.grants || [];
     const customNotes = grants.filter(g => g.plain_english || g.hard_confirm?.length || g.deny?.length || g.allow?.length);
+    const agentMandates = cronMandatesCache.filter(m => m.agent_id === a.id);
+    const cronDraft = isEditingCron ? (editingCronDraft || {}) : {};
 
     return `
       <div class="card" data-agent-card="${escHtml(a.id)}">
@@ -1230,9 +1311,56 @@ function renderAgents() {
             if (g.plain_english) parts.push(escHtml(g.plain_english));
             return `<div class="grant-note"><code>mcp:${escHtml(target)}</code> ${parts.join(' ')}</div>`;
           }).join('')}
+          ${agentMandates.length ? `
+            <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
+              <div style="font-size:11.5px;color:var(--subtle);margin-bottom:6px;text-transform:uppercase;letter-spacing:0.06em;">Owner-Sealed Cron Mandates (${agentMandates.length})</div>
+              ${agentMandates.map(m => {
+                const stClass = m.seal_status === 'valid' ? 'allow' : (m.seal_status === 'invalid' ? 'deny' : 'escalate');
+                const stLabel = m.seal_status === 'valid' ? (m.sealed ? 'passkey sealed' : 'active') : m.seal_status;
+                return `
+                  <div class="grant-note" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px;">
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+                      <strong>${escHtml(m.name || m.job_id)}</strong>
+                      <code>job:${escHtml(m.job_id)}</code>
+                      <span class="tag ${stClass}">${escHtml(stLabel)}</span>
+                      <span class="tag cap">max ${escHtml(String(m.max_writes_per_run))}/run</span>
+                      <button class="subtle" style="padding:2px 8px;font-size:11px;" data-agent-id="${escHtml(a.id)}" onclick="openCronMandateEditor(this, '${escHtml(m.id)}')">Edit</button>
+                      <button class="deny" style="padding:2px 8px;font-size:11px;" data-mandate-id="${escHtml(m.id)}" data-mandate-label="${escHtml(m.name || m.job_id)}" onclick="deleteCronMandate(this)">Revoke</button>
+                    </div>
+                    <div style="font-size:12px;color:var(--muted);">Tools: ${(m.allowed_tools || []).map(t => `<code>${escHtml(t)}</code>`).join(' ')}</div>
+                    <div style="font-size:12px;color:var(--subtle);">${escHtml((m.instruction || '').slice(0, 220))}${(m.instruction || '').length > 220 ? '…' : ''}</div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : ''}
+          ${isEditingCron ? `
+            <div class="grant-editor" id="cron-mandate-editor" style="margin-top:10px;">
+              <div class="form-grid" style="margin-bottom:10px;">
+                <div class="field"><label for="cm-job-id">Cron Job ID</label><input id="cm-job-id" placeholder="e.g. 848fa4709662" value="${escHtml(cronDraft.job_id || '')}" /></div>
+                <div class="field"><label for="cm-name">Name</label><input id="cm-name" placeholder="Weekly FreeAgent Reconciliation" value="${escHtml(cronDraft.name || '')}" /></div>
+                <div class="field"><label for="cm-max">Max writes per run</label><input id="cm-max" type="number" min="1" max="500" value="${escHtml(String(cronDraft.max_writes_per_run || 25))}" /></div>
+                <div class="field" style="display:flex;align-items:center;gap:8px;padding-top:20px;"><input id="cm-enabled" type="checkbox" ${cronDraft.enabled !== false ? 'checked' : ''} style="width:auto;" /><label for="cm-enabled" style="margin:0;">Enabled</label></div>
+              </div>
+              <div class="field" style="margin-bottom:10px;">
+                <label for="cm-tools">Allowed write tools (comma or newline separated — no catch-all wildcards)</label>
+                <textarea id="cm-tools" rows="2" placeholder="freeagent/sable:create_bank_transaction_explanation, freeagent/sable:update_bank_transaction_explanation, freeagent/sable:add_bank_transaction_explanation_attachment">${escHtml((cronDraft.allowed_tools || []).join('\n'))}</textarea>
+              </div>
+              <div class="field" style="margin-bottom:10px;">
+                <label for="cm-instr">Owner-sealed standing instruction (fed directly to Alignment Judge)</label>
+                <textarea id="cm-instr" rows="3" placeholder="Match bank transactions against verified Gmail/Supabase receipts and create/update FreeAgent explanations with PDF attachments. Never delete records or send emails.">${escHtml(cronDraft.instruction || '')}</textarea>
+              </div>
+              <div class="grant-actions">
+                <button class="approve" data-agent-id="${escHtml(a.id)}" onclick="saveCronMandate(this)">Seal with Passkey</button>
+                <button type="button" onclick="closeCronMandateEditor()">Cancel</button>
+                <span id="cron-mandate-msg" class="empty"></span>
+              </div>
+            </div>
+          ` : ''}
           ${a.active ? `
             <div class="row" style="margin-top:12px;flex-wrap:wrap;gap:8px;align-items:center;">
               <button data-agent-id="${escHtml(a.id)}" onclick="openGrantEditor(this)">Edit grants</button>
+              <button class="subtle" data-agent-id="${escHtml(a.id)}" onclick="openCronMandateEditor(this)">+ Cron mandate</button>
               <select data-agent-id="${escHtml(a.id)}" onchange="setAgentTier(this)" aria-label="Protection tier" style="width:auto;padding:5px 8px;font-size:12px;">
                 <option value="unverified" ${a.assurance_tier === 'unverified' ? 'selected' : ''}>unverified</option>
                 <option value="standard" ${a.assurance_tier === 'standard' ? 'selected' : ''}>standard</option>
@@ -1583,6 +1711,7 @@ async function refreshAll() {
     }
 
     agentsCache = agents.agents || [];
+    cronMandatesCache = (overview.cron_mandates && overview.cron_mandates.mandates) || [];
     upstreamsCache = upstreams.upstreams || [];
     peersCache = peers.peers || [];
     const peersDigest = JSON.stringify([
@@ -1594,9 +1723,9 @@ async function refreshAll() {
       lastPeersDigest = peersDigest;
       renderPeers();
     }
-    if (!editingAgentId) {
+    if (!editingAgentId && !editingCronAgentId) {
       const savedActive = lastSavedAgent && (Date.now() - lastSavedAgent.at) < 12000 ? `${lastSavedAgent.id}:${lastSavedAgent.count}` : '';
-      const digest = JSON.stringify([agentsCache, upstreamsCache.map(u => [u.id, u.description || '']), savedActive]);
+      const digest = JSON.stringify([agentsCache, cronMandatesCache, upstreamsCache.map(u => [u.id, u.description || '']), savedActive]);
       if (digest !== lastAgentsDigest) {
         lastAgentsDigest = digest;
         renderAgents();

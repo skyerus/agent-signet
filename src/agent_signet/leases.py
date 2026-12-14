@@ -350,3 +350,43 @@ class ImageBlobCache:
 
         all_cached = list(dict.fromkeys([*(r for r in (image_refs or []) if str(r).strip().lower() in seen), *uploaded_hashes]))
         return resolved, all_cached, missing
+
+
+class CronRunCounter:
+    """Thread-safe bounded counter enforcing max_writes_per_run for Owner-Sealed Cron Mandates."""
+
+    def __init__(self, window_seconds: float = 3600.0, max_items: int = 1024) -> None:
+        self._window = float(window_seconds)
+        self._max_items = max(32, int(max_items))
+        self._lock = threading.Lock()
+        self._runs: OrderedDict[tuple[str, str, str], tuple[float, int]] = OrderedDict()
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._runs.items() if exp <= now]
+        for k in expired:
+            self._runs.pop(k, None)
+
+    def count(self, agent_id: str, mandate_id: str, run_key: str) -> int:
+        now = time.monotonic()
+        key = (agent_id, mandate_id, run_key or "default")
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._runs.get(key)
+            if entry is None or entry[0] <= now:
+                self._runs.pop(key, None)
+                return 0
+            return entry[1]
+
+    def increment(self, agent_id: str, mandate_id: str, run_key: str) -> int:
+        now = time.monotonic()
+        key = (agent_id, mandate_id, run_key or "default")
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._runs.get(key)
+            cur = entry[1] if (entry is not None and entry[0] > now) else 0
+            nxt = cur + 1
+            self._runs[key] = (now + self._window, nxt)
+            self._runs.move_to_end(key)
+            while len(self._runs) > self._max_items:
+                self._runs.popitem(last=False)
+            return nxt
