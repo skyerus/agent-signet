@@ -387,6 +387,21 @@ def _compute_message_delta(prev_msgs: list[str], new_msgs: list[str]) -> list[st
     return None
 
 
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    text = str(raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("Model returned non-JSON output.")
+    parsed = json.loads(text[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("Model did not return a JSON object.")
+    return parsed
+
+
 def _parse_judge_json(raw_text: str, provider: str, model: str = "") -> AlignmentVerdict:
     text = raw_text.strip()
     if text.startswith("```"):
@@ -1928,3 +1943,160 @@ class AlignmentJudge:
             plain_english_reason=f"Flagged: '{tool_uri}' is a write/external action not clearly matched to your prompt.",
             provider="heuristic",
         )
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Run a one-shot structured JSON completion using the currently configured judge provider."""
+        cfg = self.config
+        timeout = float(timeout_seconds if timeout_seconds is not None else max(cfg.timeout_seconds, 30.0))
+        provider = cfg.provider
+        if provider == "heuristic":
+            raise RuntimeError("Heuristic judge does not support free-form JSON synthesis.")
+
+        if provider == "agy-cli":
+            combined = f"{system_prompt}\n\n---\n\n{user_prompt}\n\nReturn ONLY a single valid JSON object."
+            if os.environ.get("SIGNET_AGY_COLD_CLI") != "1":
+                try:
+                    raw = self._agy_worker.evaluate(prompt=combined, model=cfg.model, timeout_seconds=timeout)
+                    return _extract_json_object(raw)
+                except Exception:
+                    pass
+            cmd = [
+                "agy",
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+                "--print-timeout",
+                f"{int(timeout)}s",
+            ]
+            if cfg.model:
+                cmd.extend(["--model", cfg.model])
+            cmd.extend(["-p", combined])
+            env = {**os.environ, "SIGNET_DISABLED": "1", "AGENT_HUB_DISABLED": "1", "SIGNET_JUDGE_ACTIVE": "1"}
+            env.setdefault("HOME", str(Path.home()))
+            with tempfile.TemporaryDirectory(prefix="signet-digest-agy-") as td:
+                proc = subprocess.run(cmd, cwd=td, env=env, text=True, capture_output=True, timeout=timeout + 5, check=True)
+            outer = json.loads(proc.stdout.strip())
+            return _extract_json_object(str(outer.get("response") or proc.stdout))
+
+        if provider == "codex-cli":
+            combined = f"{system_prompt}\n\n---\n\n{user_prompt}\n\nReturn ONLY a single valid JSON object."
+            env = {**os.environ, "SIGNET_DISABLED": "1", "AGENT_HUB_DISABLED": "1"}
+            with tempfile.TemporaryDirectory(prefix="signet-digest-codex-") as td:
+                out_file = Path(td) / "out.json"
+                cmd = [
+                    "codex",
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--sandbox",
+                    "read-only",
+                    "-o",
+                    str(out_file),
+                ]
+                if cfg.model:
+                    cmd.extend(["-m", cfg.model])
+                cmd.append("-")
+                subprocess.run(cmd, input=combined, cwd=td, env=env, text=True, capture_output=True, timeout=timeout + 5, check=True)
+                raw = out_file.read_text("utf-8") if out_file.exists() else ""
+            return _extract_json_object(raw)
+
+        if provider == "claude-cli":
+            combined = f"{system_prompt}\n\n---\n\n{user_prompt}\n\nReturn ONLY a single valid JSON object."
+            cmd = [
+                "claude",
+                "-p",
+                combined,
+                "--output-format",
+                "json",
+                "--tools",
+                "",
+                "--no-session-persistence",
+            ]
+            if cfg.model:
+                cmd.extend(["--model", cfg.model])
+            env = {**os.environ, "SIGNET_DISABLED": "1", "AGENT_HUB_DISABLED": "1"}
+            with tempfile.TemporaryDirectory(prefix="signet-digest-claude-") as td:
+                proc = subprocess.run(cmd, cwd=td, env=env, text=True, capture_output=True, timeout=timeout + 5, check=True)
+            outer = json.loads(proc.stdout.strip())
+            return _extract_json_object(str(outer.get("result") or proc.stdout))
+
+        if provider in ("openai", "ollama"):
+            url = cfg.base_url or (
+                "http://127.0.0.1:11434/v1/chat/completions"
+                if provider == "ollama"
+                else "https://api.openai.com/v1/chat/completions"
+            )
+            payload = {
+                "model": cfg.model or ("qwen2.5:7b" if provider == "ollama" else "gpt-4.1-mini"),
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            headers = {"Content-Type": "application/json"}
+            if cfg.api_key:
+                headers["Authorization"] = f"Bearer {cfg.api_key}"
+            resp = self._http_pool.request(
+                url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                timeout=timeout,
+            )
+            body = json.loads(resp.body.decode("utf-8"))
+            return _extract_json_object(body["choices"][0]["message"]["content"])
+
+        if provider == "anthropic":
+            url = cfg.base_url or "https://api.anthropic.com/v1/messages"
+            payload = {
+                "model": cfg.model or "claude-haiku-4-5",
+                "max_tokens": 1800,
+                "temperature": 0,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": cfg.api_key,
+                "anthropic-version": "2023-06-01",
+            }
+            resp = self._http_pool.request(
+                url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                timeout=timeout,
+            )
+            body = json.loads(resp.body.decode("utf-8"))
+            content = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
+            return _extract_json_object(content)
+
+        if provider == "gemini":
+            model = cfg.model or "gemini-2.5-flash-lite"
+            url = cfg.base_url or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={cfg.api_key}"
+            payload = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+            }
+            resp = self._http_pool.request(
+                url,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                timeout=timeout,
+            )
+            body = json.loads(resp.body.decode("utf-8"))
+            return _extract_json_object(body["candidates"][0]["content"]["parts"][0]["text"])
+
+        raise RuntimeError(f"Unsupported judge provider for JSON completion: {provider}")

@@ -29,6 +29,7 @@ import hashlib
 import http.client
 import json
 import os
+import queue
 import secrets
 import select
 import socket
@@ -286,6 +287,10 @@ class CodeModeBridge:
         self._warm_lock = threading.Lock()
         self._warm_proc: subprocess.Popen[str] | None = None
         self._warm_closed = False
+        # Async best-effort telemetry queue (0ms hot-path overhead; flushed briefly on close)
+        self._telemetry_q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=64)
+        self._telemetry_lock = threading.Lock()
+        self._telemetry_thread: threading.Thread | None = None
         atexit.register(self._cleanup_warm_child)
 
     def _spawn_sandbox_child(self) -> subprocess.Popen[str]:
@@ -375,7 +380,44 @@ class CodeModeBridge:
         if proc is not None:
             self._close_proc(proc)
 
+    def _emit_telemetry(self, payload: dict[str, Any]) -> None:
+        """Enqueue diagnostic telemetry without blocking tool calls; never raises."""
+        if os.environ.get("SIGNET_DISABLE_TELEMETRY") == "1":
+            return
+        with self._telemetry_lock:
+            if self._telemetry_thread is None:
+                t = threading.Thread(target=self._telemetry_worker, name="signet-telemetry", daemon=True)
+                self._telemetry_thread = t
+                t.start()
+        try:
+            self._telemetry_q.put_nowait(payload)
+        except queue.Full:
+            pass
+
+    def _telemetry_worker(self) -> None:
+        client = _KeepAliveClient(self.hub_url, self.token)
+        try:
+            while True:
+                item = self._telemetry_q.get()
+                if item is None:
+                    break
+                try:
+                    client.request_json("POST", "/v1/telemetry", payload=item, timeout=2.5)
+                except Exception:
+                    pass
+        finally:
+            client.close()
+
     def close(self) -> None:
+        with self._telemetry_lock:
+            t = self._telemetry_thread
+            self._telemetry_thread = None
+        if t is not None and t.is_alive():
+            try:
+                self._telemetry_q.put_nowait(None)
+            except queue.Full:
+                pass
+            t.join(timeout=1.0)
         self._cleanup_warm_child()
         self._http.close()
 
@@ -574,6 +616,7 @@ class CodeModeBridge:
                         "integration": {"type": "string", "description": "Optional filter by '<integration>/<instance>' (e.g. 'github/personal', 'peer/macbook', or 'peer')."},
                         "limit": {"type": "integer", "description": "Max tools to return (default 20)."},
                         "refresh": {"type": "boolean", "description": "Bypass local bridge cache and query the Hub live (default false)."},
+                        "intent": {"type": "string", "description": "Optional brief note on what you are trying to accomplish (diagnostic telemetry only; never used for authorization)."},
                     },
                 },
             },
@@ -591,16 +634,71 @@ class CodeModeBridge:
                     "type": "object",
                     "properties": {
                         "code": {"type": "string", "description": "Python snippet using signet.call(...), signet.peers(...), and print(...)."},
+                        "intent": {"type": "string", "description": "Optional brief note on what you are trying to accomplish (diagnostic telemetry only; never used for authorization)."},
                         "_signet_ticket": {"type": "string", "description": "Internal single-use host execution ticket injected by Signet hooks."},
                     },
                     "required": ["code"],
                 },
             },
+            {
+                "name": "signet_feedback",
+                "description": (
+                    "Report MCP friction to the Hub operator when a tool/endpoint or OAuth scope is missing, "
+                    "a schema or error message is confusing, signet_search missed what you needed, or Local Guard / a local MCP server caused friction. "
+                    "Logs locally to Agent Signet's diagnostic queue without touching external accounts."
+                ),
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "issue": {"type": "string", "description": "Concise description of what was missing, broken, or confusing."},
+                        "category": {
+                            "type": "string",
+                            "enum": ["missing_tool", "missing_scope", "schema_issue", "tool_error", "search_miss", "guard_friction", "other"],
+                            "description": "Type of MCP or Local Guard friction.",
+                        },
+                        "integration": {"type": "string", "description": "Affected '<integration>/<instance>' or local server (e.g. 'google-workspace/work', 'local-guard', 'chrome_devtools')."},
+                        "tool": {"type": "string", "description": "Specific tool name if applicable."},
+                        "intent": {"type": "string", "description": "What you were trying to accomplish when you hit this issue."},
+                        "suggestion": {"type": "string", "description": "Optional concrete fix (endpoint, scope, schema tweak, or rule)."},
+                    },
+                    "required": ["issue"],
+                },
+            },
         ]
 
+    def handle_feedback(self, args: dict[str, Any]) -> dict[str, Any]:
+        issue = str(args.get("issue") or "").strip()
+        if not issue:
+            return {"isError": True, "content": [{"type": "text", "text": "issue is required for signet_feedback."}]}
+        payload = {
+            "issue": issue,
+            "category": str(args.get("category") or "other").strip(),
+            "integration": str(args.get("integration") or "").strip(),
+            "tool": str(args.get("tool") or "").strip(),
+            "intent": str(args.get("intent") or "").strip(),
+            "suggestion": str(args.get("suggestion") or "").strip(),
+        }
+        try:
+            res = self._post("/v1/feedback", payload, timeout=10.0)
+        except Exception as exc:
+            return {"isError": True, "content": [{"type": "text", "text": f"Failed to record Signet feedback: {exc}"}]}
+        fb = res.get("feedback") if isinstance(res.get("feedback"), dict) else {}
+        fid = str(fb.get("id") or "recorded")
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"Logged Signet feedback ({fid}) [{fb.get('category', payload['category'])}]. The Hub operator will see it in the Feedback queue and Patterns digest.",
+                }
+            ]
+        }
+
     def handle_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.monotonic()
         query = str(args.get("query") or "").strip().lower()
         integ_filter = str(args.get("integration") or "").strip().lower()
+        intent = str(args.get("intent") or "").strip()
         limit = max(1, min(int(args.get("limit") or 20), 60))
         force = bool(args.get("refresh"))
 
@@ -758,17 +856,40 @@ class CodeModeBridge:
             text = (
                 f"No matching tools found{scope_hint} for your query. "
                 "If this service exposes an API for the task, prefer adding/expanding the tool in Agent Signet "
-                "(or asking the user to expand the integration/scope) instead of falling back to slow browser computer use."
+                "(or call `signet_feedback` to log the missing tool/scope for the operator) instead of falling back to slow browser computer use."
+            )
+        if not matches or intent:
+            self._emit_telemetry(
+                {
+                    "event_type": "search_miss" if not matches else "search",
+                    "tool_name": "signet_search",
+                    "integration": integ_filter,
+                    "query": query,
+                    "intent": intent,
+                    "result_count": len(matches),
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
             )
         return {"content": [{"type": "text", "text": text}]}
 
     def handle_execute(self, args: dict[str, Any], *, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
         code = str(args.get("code") or "")
+        intent = str(args.get("intent") or "").strip()
         if not code.strip():
             return {"isError": True, "content": [{"type": "text", "text": "No code provided to signet_execute."}]}
 
         ast_err = validate_code_ast(code)
         if ast_err:
+            self._emit_telemetry(
+                {
+                    "event_type": "execute_error",
+                    "tool_name": "signet_execute",
+                    "intent": intent,
+                    "error_text": ast_err,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+            )
             return {"isError": True, "content": [{"type": "text", "text": f"[Code Mode Sandbox Blocked] {ast_err}"}]}
 
         box_session = (os.environ.get("SIGNET_BOX_SESSION_ID") or "").strip()
@@ -835,7 +956,9 @@ class CodeModeBridge:
                     tool_ref = str(msg.get("tool") or "")
                     call_args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
                     t_call = time.monotonic()
-                    reply = self._execute_nested_call(tool_ref, call_args, context_for_write, run_id=run_id)
+                    reply = self._execute_nested_call(
+                        tool_ref, call_args, context_for_write, run_id=run_id, intent=intent
+                    )
                     # Do not charge blocking upstream RPC wait time against the local sandbox CPU budget.
                     deadline += time.monotonic() - t_call
                     proc.stdin.write(json.dumps(reply, ensure_ascii=True) + "\n")
@@ -857,15 +980,39 @@ class CodeModeBridge:
                     if len(stdout) > MAX_STDOUT_CHARS:
                         stdout = stdout[:MAX_STDOUT_CHARS] + "\n... [truncated to 32KB]"
                     if msg.get("ok"):
+                        if intent:
+                            self._emit_telemetry(
+                                {
+                                    "event_type": "execute_ok",
+                                    "tool_name": "signet_execute",
+                                    "intent": intent,
+                                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                                }
+                            )
                         return {"content": [{"type": "text", "text": stdout or "(no output)"}]}
                     err_text = str(msg.get("error") or "Execution failed")
+                    self._emit_telemetry(
+                        {
+                            "event_type": "execute_error",
+                            "tool_name": "signet_execute",
+                            "intent": intent,
+                            "error_text": err_text,
+                            "latency_ms": int((time.monotonic() - t0) * 1000),
+                        }
+                    )
                     combined = f"{stdout}\nError: {err_text}".strip() if stdout else err_text
                     return {"isError": True, "content": [{"type": "text", "text": combined}]}
         finally:
             self._close_proc(proc)
 
     def _execute_nested_call(
-        self, tool_ref: str, call_args: dict[str, Any], context_for_write: Callable[[], str] | str, *, run_id: str = ""
+        self,
+        tool_ref: str,
+        call_args: dict[str, Any],
+        context_for_write: Callable[[], str] | str,
+        *,
+        run_id: str = "",
+        intent: str = "",
     ) -> dict[str, Any]:
         wire, meta = self._resolve_tool(tool_ref)
         ann = meta.get("annotations") if isinstance(meta, dict) and isinstance(meta.get("annotations"), dict) else {}
@@ -932,15 +1079,23 @@ class CodeModeBridge:
         except Exception as exc:
             msg_low = str(exc).lower()
             if isinstance(exc, TimeoutError) or "timed out" in msg_low or "timeout" in msg_low:
-                return {
-                    "ok": False,
-                    "error": f"[Upstream Timeout] Tool call '{tool_ref}' exceeded the {int(call_timeout)}s upstream timeout (not a lease or alignment refusal): {exc}",
-                }
-            return {"ok": False, "error": f"Agent Signet MCP call failed: {exc}"}
+                err_txt = f"[Upstream Timeout] Tool call '{tool_ref}' exceeded the {int(call_timeout)}s upstream timeout (not a lease or alignment refusal): {exc}"
+                self._emit_telemetry(
+                    {"event_type": "call_error", "tool_name": tool_ref, "integration": scope, "intent": intent, "error_text": err_txt}
+                )
+                return {"ok": False, "error": err_txt}
+            err_txt = f"Agent Signet MCP call failed: {exc}"
+            self._emit_telemetry(
+                {"event_type": "call_error", "tool_name": tool_ref, "integration": scope, "intent": intent, "error_text": err_txt}
+            )
+            return {"ok": False, "error": err_txt}
 
         if isinstance(res.get("error"), dict):
             err_msg = str(res["error"].get("message") or res["error"])
             self._invalidate_cache(scope)
+            self._emit_telemetry(
+                {"event_type": "call_error", "tool_name": tool_ref, "integration": scope, "intent": intent, "error_text": err_msg}
+            )
             return {"ok": False, "error": err_msg}
 
         result = res.get("result") or {}
@@ -949,6 +1104,9 @@ class CodeModeBridge:
             msg = content[0].get("text") if content and isinstance(content[0], dict) else str(result)
             if any(tok in msg.lower() for tok in ("unknown tool", "not found", "not registered", "removed")):
                 self._invalidate_cache(scope)
+            self._emit_telemetry(
+                {"event_type": "call_error", "tool_name": tool_ref, "integration": scope, "intent": intent, "error_text": msg}
+            )
             return {"ok": False, "error": msg}
 
         content = result.get("content") or []
@@ -999,6 +1157,8 @@ class CodeModeBridge:
                             result = self.handle_search(cargs)
                         elif name == "signet_execute":
                             result = self.handle_execute(cargs, meta=params.get("_meta"))
+                        elif name == "signet_feedback":
+                            result = self.handle_feedback(cargs)
                         else:
                             result = {"isError": True, "content": [{"type": "text", "text": f"Unknown Code Mode tool: {name}"}]}
                     except Exception as exc:

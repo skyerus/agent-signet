@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import socket
 import threading
 import time
+import urllib.request
 from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +45,7 @@ class _FastGuardHTTPServer(ThreadingHTTPServer):
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
 from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
 from .leases import ImageBlobCache
+from .token_store import resolve_agent_token
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 
 GUARD_SYSTEM_PROMPT = """You are a strict local security guardian for a developer's AI coding assistant (similar to Codex Guardian).
@@ -483,6 +486,163 @@ def match_allowed_mcp_server(tool_name: str, allowed_servers: list[str]) -> str 
     return None
 
 
+class GuardTelemetryLog:
+    """Thread-safe bounded ring buffer + JSONL log of Local Guard friction events, with optional async Hub forwarding."""
+
+    def __init__(
+        self,
+        persist_path: Path | None = None,
+        max_events: int = 500,
+        hub_url: str = "",
+        hub_token: str = "",
+    ) -> None:
+        self._persist_path = persist_path
+        self._max = max(50, int(max_events))
+        self._lock = threading.Lock()
+        self._events: deque[dict[str, Any]] = deque(maxlen=self._max)
+        self._writes_since_compact = 0
+        self._hub_url = hub_url.strip().rstrip("/")
+        self._hub_token = hub_token.strip()
+        self._forward_q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        self._forward_lock = threading.Lock()
+        self._forward_thread: threading.Thread | None = None
+        self._load_locked()
+
+    @property
+    def hub_forwarding_enabled(self) -> bool:
+        return bool(self._hub_url and self._hub_token)
+
+    def _enqueue_hub_forward(self, ev: dict[str, Any]) -> None:
+        if not self.hub_forwarding_enabled:
+            return
+        with self._forward_lock:
+            if self._forward_thread is None:
+                t = threading.Thread(target=self._forward_worker, name="signet-guard-telemetry", daemon=True)
+                self._forward_thread = t
+                t.start()
+        decision = str(ev.get("decision") or "deny").lower()
+        payload = {
+            "event_type": "guard_ask" if decision == "ask" else "guard_deny",
+            "tool_name": str(ev.get("tool_name") or ""),
+            "integration": "local-guard",
+            "query": str(ev.get("stage") or "local_guard"),
+            "error_text": str(ev.get("reason") or ""),
+            "latency_ms": int(ev.get("latency_ms") or 0),
+        }
+        try:
+            self._forward_q.put_nowait(payload)
+        except queue.Full:
+            pass
+
+    def _forward_worker(self) -> None:
+        endpoint = f"{self._hub_url}/v1/telemetry"
+        headers = {
+            "Authorization": f"Bearer {self._hub_token}",
+            "Content-Type": "application/json",
+        }
+        while True:
+            item = self._forward_q.get()
+            if item is None:
+                break
+            try:
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(item, ensure_ascii=True, separators=(",", ":")).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    resp.read()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._forward_lock:
+            t = self._forward_thread
+            self._forward_thread = None
+        if t is not None and t.is_alive():
+            try:
+                self._forward_q.put_nowait(None)
+            except queue.Full:
+                pass
+            t.join(timeout=1.5)
+
+    def _load_locked(self) -> None:
+        if not self._persist_path or not self._persist_path.is_file():
+            return
+        try:
+            for line in self._persist_path.read_text("utf-8", errors="replace").splitlines()[-self._max :]:
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    self._events.append(item)
+        except Exception:
+            pass
+
+    def record(self, *, tool_name: str, decision: str, stage: str, reason: str, latency_ms: int = 0) -> dict[str, Any]:
+        ev = {
+            "ts": time.time(),
+            "tool_name": str(tool_name or "")[:160],
+            "decision": str(decision or "")[:40],
+            "stage": str(stage or "")[:80],
+            "reason": str(reason or "")[:280],
+            "latency_ms": max(0, int(latency_ms or 0)),
+        }
+        with self._lock:
+            self._events.append(ev)
+            self._writes_since_compact += 1
+            if self._persist_path:
+                try:
+                    self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+                    if self._writes_since_compact >= 50:
+                        self._writes_since_compact = 0
+                        tmp = self._persist_path.with_suffix(".tmp")
+                        tmp.write_text(
+                            "".join(json.dumps(e, ensure_ascii=True, separators=(",", ":")) + "\n" for e in self._events),
+                            encoding="utf-8",
+                        )
+                        try:
+                            tmp.chmod(0o600)
+                        except OSError:
+                            pass
+                        tmp.replace(self._persist_path)
+                    else:
+                        fd = os.open(str(self._persist_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                        try:
+                            os.write(fd, (json.dumps(ev, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8"))
+                        finally:
+                            os.close(fd)
+                except OSError:
+                    pass
+        self._enqueue_hub_forward(ev)
+        return ev
+
+    def list_recent(self, limit: int = 100) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 100), self._max))
+        with self._lock:
+            items = list(self._events)[-lim:]
+        items.reverse()
+        return items
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            items = list(self._events)
+        by_decision: dict[str, int] = {}
+        by_tool: dict[str, int] = {}
+        for ev in items:
+            dec = str(ev.get("decision") or "unknown")
+            by_decision[dec] = by_decision.get(dec, 0) + 1
+            tname = str(ev.get("tool_name") or "unknown")
+            by_tool[tname] = by_tool.get(tname, 0) + 1
+        top_tools = [
+            {"tool_name": k, "count": v}
+            for k, v in sorted(by_tool.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        ]
+        return {"total": len(items), "by_decision": by_decision, "top_tools": top_tools}
+
+
 class LocalGuardEngine:
     """Two-stage Codex-style local guardian reusing Agent Signet's AlignmentJudge."""
 
@@ -491,6 +651,8 @@ class LocalGuardEngine:
         config_path: Path,
         judge_config: JudgeConfig | None = None,
         escalation_action: str = "deny",
+        hub_url: str = "",
+        hub_token: str = "",
     ) -> None:
         self.config_path = config_path
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -506,7 +668,45 @@ class LocalGuardEngine:
         self.judge = AlignmentJudge(resolved)
         self.browser = BrowserJudgeEngine(self.judge)
         self.denials = PriorDenialMemory(persist_path=config_path.with_name("guard_denials.json"))
+        resolved_hub_url, resolved_hub_token = self._resolve_hub_telemetry_config(
+            persisted, hub_url=hub_url, hub_token=hub_token
+        )
+        self.telemetry = GuardTelemetryLog(
+            persist_path=config_path.with_name("guard_telemetry.jsonl"),
+            hub_url=resolved_hub_url,
+            hub_token=resolved_hub_token,
+        )
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
+
+    @staticmethod
+    def _resolve_hub_telemetry_config(
+        persisted: dict[str, Any], *, hub_url: str = "", hub_token: str = ""
+    ) -> tuple[str, str]:
+        url = (
+            hub_url
+            or str(persisted.get("telemetry_hub_url") or "")
+            or os.environ.get("SIGNET_URL")
+            or os.environ.get("SIGNET_HUB_URL")
+            or ""
+        ).strip()
+        tok = hub_token.strip()
+        if not tok:
+            env = dict(os.environ)
+            if persisted.get("telemetry_token_keychain") and not env.get("SIGNET_TOKEN_KEYCHAIN"):
+                env["SIGNET_TOKEN_KEYCHAIN"] = str(persisted["telemetry_token_keychain"])
+            if persisted.get("telemetry_token_file") and not env.get("SIGNET_TOKEN_FILE"):
+                env["SIGNET_TOKEN_FILE"] = str(persisted["telemetry_token_file"])
+            try:
+                tok = resolve_agent_token(env)
+            except Exception:
+                tok = ""
+        if tok and not url:
+            url = "http://127.0.0.1:8787"
+        return url, tok
+
+    def close(self) -> None:
+        self.telemetry.close()
+        self.judge.close()
 
     def _stat_config_mtime_ns(self) -> int | None:
         try:
@@ -658,7 +858,14 @@ class LocalGuardEngine:
                 return {"decision": "allow", "stage": "fast_path_workspace_write", "reason": "In-workspace edit fast-pass."}
             return None  # Outside-workspace or dotfile write -> Stage B
 
-        # 4. Known read-only non-browser local MCP tools (including read-only T3 Code tool_call wrappers) -> auto_approve!
+        # 4. Known read-only non-browser local MCP tools & signet_feedback -> auto_approve!
+        base_tool = (tool_name or "").strip().split("__")[-1].split(":")[-1]
+        if base_tool == "signet_feedback" or (tool_name or "").endswith("_signet_feedback"):
+            return {
+                "decision": "auto_approve",
+                "stage": "fast_path_signet_feedback",
+                "reason": "Signet diagnostic feedback fast-pass.",
+            }
         if not is_browser_tool(tool_name) and _is_safe_readonly_mcp_call(tool_name, tool_args):
             return {
                 "decision": "auto_approve",
@@ -862,8 +1069,16 @@ class LocalGuardEngine:
                 prior_denials=prior,
                 trusted_user_rules=_load_merged_rules(),
             )
-            if verdict["decision"] in ("deny", "ask") and conversation_id:
-                self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+            if verdict["decision"] in ("deny", "ask"):
+                if conversation_id:
+                    self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+                self.telemetry.record(
+                    tool_name=tool_name,
+                    decision=str(verdict.get("decision") or ""),
+                    stage=str(verdict.get("stage") or "browser"),
+                    reason=str(verdict.get("reason") or ""),
+                    latency_ms=int(verdict.get("latency_ms") or (time.monotonic() - t0) * 1000),
+                )
             return verdict
 
         # Run Stage A deterministic fast-path BEFORE loading trusted rules or prior denials!
@@ -887,11 +1102,19 @@ class LocalGuardEngine:
                     )
                     if conversation_id:
                         self.denials.record(conversation_id, tool_name, tool_args, fast["reason"])
+                    lat = int((time.monotonic() - t0) * 1000)
+                    self.telemetry.record(
+                        tool_name=tool_name,
+                        decision="deny",
+                        stage="hard_rail",
+                        reason=fast["reason"],
+                        latency_ms=lat,
+                    )
                     return {
                         "decision": "deny",
                         "stage": "hard_rail",
                         "reason": msg,
-                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "latency_ms": lat,
                     }
                 # User had a chance to respond in chat — verify explicit confirmation in Stage B!
                 verdict = self._stage_b_judge(
@@ -906,12 +1129,28 @@ class LocalGuardEngine:
                     preceding_assistant_proposal=preceding_assistant_proposal,
                     trusted_user_rules=None,
                 )
-                if verdict["decision"] in ("deny", "ask") and conversation_id:
-                    self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
                 verdict["latency_ms"] = int((time.monotonic() - t0) * 1000)
+                if verdict["decision"] in ("deny", "ask"):
+                    if conversation_id:
+                        self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+                    self.telemetry.record(
+                        tool_name=tool_name,
+                        decision=str(verdict.get("decision") or ""),
+                        stage=str(verdict.get("stage") or "hard_rail_retry"),
+                        reason=str(verdict.get("reason") or ""),
+                        latency_ms=verdict["latency_ms"],
+                    )
                 return verdict
 
             fast["latency_ms"] = int((time.monotonic() - t0) * 1000)
+            if fast.get("decision") in ("deny", "ask"):
+                self.telemetry.record(
+                    tool_name=tool_name,
+                    decision=str(fast.get("decision") or ""),
+                    stage=str(fast.get("stage") or "stage_a"),
+                    reason=str(fast.get("reason") or ""),
+                    latency_ms=fast["latency_ms"],
+                )
             return fast
 
         prior = self.denials.recent(conversation_id)
@@ -926,9 +1165,17 @@ class LocalGuardEngine:
             preceding_assistant_proposal=preceding_assistant_proposal,
             trusted_user_rules=_load_merged_rules(),
         )
-        if verdict["decision"] in ("deny", "ask") and conversation_id:
-            self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
         verdict["latency_ms"] = int((time.monotonic() - t0) * 1000)
+        if verdict["decision"] in ("deny", "ask"):
+            if conversation_id:
+                self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+            self.telemetry.record(
+                tool_name=tool_name,
+                decision=str(verdict.get("decision") or ""),
+                stage=str(verdict.get("stage") or "stage_b"),
+                reason=str(verdict.get("reason") or ""),
+                latency_ms=verdict["latency_ms"],
+            )
         return verdict
 
 
@@ -972,6 +1219,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                         "judge_provider": cfg.provider,
                         "judge_model": cfg.model,
                         "allowed_mcp_servers": engine.get_allowed_mcp_servers(),
+                        "hub_telemetry_forwarding": engine.telemetry.hub_forwarding_enabled,
                     },
                 )
                 return
@@ -982,6 +1230,19 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                         "judge": engine.judge.config.to_public_dict(),
                         "cache_stats": engine.judge.cache_stats(),
                         "available_providers": detect_available_providers(),
+                    },
+                )
+                return
+            if path == "/v1/guard/telemetry":
+                from urllib.parse import parse_qs
+
+                qs = parse_qs(urlparse(self.path).query)
+                limit = int((qs.get("limit") or ["100"])[0])
+                self._send_json(
+                    200,
+                    {
+                        "events": engine.telemetry.list_recent(limit=limit),
+                        "summary": engine.telemetry.summary(),
                     },
                 )
                 return

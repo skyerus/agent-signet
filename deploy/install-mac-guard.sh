@@ -31,8 +31,23 @@ mkdir -p "$HOME/Library/LaunchAgents" "$LOG_DIR" "$HOME/.gemini/config" "$HOME/.
 
 EXTRA_ENV=""
 if [ -n "$REMOTE_PATTERN" ]; then
-  EXTRA_ENV="    <key>SIGNET_REMOTE_CMD_PATTERN</key>
-    <string>${REMOTE_PATTERN}</string>"
+  EXTRA_ENV="${EXTRA_ENV}    <key>SIGNET_REMOTE_CMD_PATTERN</key>
+    <string>${REMOTE_PATTERN}</string>
+"
+fi
+if [ -n "$HUB_URL" ]; then
+  EXTRA_ENV="${EXTRA_ENV}    <key>SIGNET_URL</key>
+    <string>${HUB_URL}</string>
+"
+fi
+if [ -n "$TOKEN_KEYCHAIN" ]; then
+  EXTRA_ENV="${EXTRA_ENV}    <key>SIGNET_TOKEN_KEYCHAIN</key>
+    <string>${TOKEN_KEYCHAIN}</string>
+"
+elif [ -n "$TOKEN_FILE" ]; then
+  EXTRA_ENV="${EXTRA_ENV}    <key>SIGNET_TOKEN_FILE</key>
+    <string>${TOKEN_FILE}</string>
+"
 fi
 
 cat > "$PLIST" <<EOF

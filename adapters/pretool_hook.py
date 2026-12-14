@@ -136,7 +136,7 @@ def _is_readonly_chrome_tool(tool_name: str) -> bool:
 
 def _is_codemode_search_tool(tool_name: str) -> bool:
     base = (tool_name or "").strip().split("__")[-1].split(":")[-1]
-    return base == "signet_search" or tool_name.endswith("_signet_search")
+    return base in ("signet_search", "signet_feedback") or tool_name.endswith("_signet_search") or tool_name.endswith("_signet_feedback")
 
 
 def _hook_cache_path() -> Path:

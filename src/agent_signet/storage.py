@@ -175,11 +175,43 @@ CREATE TABLE IF NOT EXISTS peers (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mcp_feedback (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    agent_id TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'other',
+    integration TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT '',
+    issue TEXT NOT NULL,
+    suggestion TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open', -- "open" | "resolved" | "dismissed"
+    resolution_note TEXT NOT NULL DEFAULT '',
+    resolved_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    agent_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    tool_name TEXT NOT NULL DEFAULT '',
+    integration TEXT NOT NULL DEFAULT '',
+    query TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT '',
+    result_count INTEGER NOT NULL DEFAULT 0,
+    error_text TEXT NOT NULL DEFAULT '',
+    latency_ms INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_escalations_status_created ON escalations(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_purchase_mandates_status_created ON purchase_mandates(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_peers_enabled_last_seen ON peers(enabled, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_host_nonces_expires ON host_nonces(expires_at);
+CREATE INDEX IF NOT EXISTS idx_mcp_feedback_status_ts ON mcp_feedback(status, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_telemetry_ts ON mcp_telemetry(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_telemetry_type_ts ON mcp_telemetry(event_type, ts DESC);
 """
 
 
@@ -1533,3 +1565,215 @@ class SignetStore:
         if deleted:
             self.delete_upstream(make_upstream_id("peer", pid))
         return deleted
+
+    # --- MCP Feedback & Diagnostic Telemetry ---
+
+    def record_feedback(
+        self,
+        *,
+        agent_id: str,
+        issue: str,
+        category: str = "other",
+        integration: str = "",
+        tool: str = "",
+        intent: str = "",
+        suggestion: str = "",
+        max_rows: int = 2000,
+    ) -> dict[str, Any]:
+        from .feedback import normalize_feedback_category, sanitize_text
+
+        clean_issue = sanitize_text(issue, 1000)
+        if not clean_issue:
+            raise ValueError("issue is required")
+        fid = f"fb_{secrets.token_hex(6)}"
+        now = time.time()
+        row = {
+            "id": fid,
+            "ts": now,
+            "agent_id": sanitize_text(agent_id, 120) or "unknown",
+            "category": normalize_feedback_category(category),
+            "integration": sanitize_text(integration, 120),
+            "tool": sanitize_text(tool, 160),
+            "intent": sanitize_text(intent, 400),
+            "issue": clean_issue,
+            "suggestion": sanitize_text(suggestion, 800),
+            "status": "open",
+            "resolution_note": "",
+            "resolved_at": None,
+        }
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO mcp_feedback (
+                    id, ts, agent_id, category, integration, tool, intent, issue, suggestion, status, resolution_note, resolved_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', NULL)
+                """,
+                (
+                    row["id"],
+                    row["ts"],
+                    row["agent_id"],
+                    row["category"],
+                    row["integration"],
+                    row["tool"],
+                    row["intent"],
+                    row["issue"],
+                    row["suggestion"],
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM mcp_feedback
+                WHERE id NOT IN (SELECT id FROM mcp_feedback ORDER BY ts DESC LIMIT ?)
+                """,
+                (max(100, int(max_rows)),),
+            )
+            self._conn.commit()
+        return row
+
+    def list_feedback(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+        since_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 100), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM mcp_feedback {where} ORDER BY ts DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_feedback(self, feedback_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM mcp_feedback WHERE id = ?", (str(feedback_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def count_open_feedback(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM mcp_feedback WHERE status = 'open'").fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def resolve_feedback(
+        self,
+        feedback_id: str,
+        *,
+        status: str = "resolved",
+        resolution_note: str = "",
+    ) -> dict[str, Any] | None:
+        from .feedback import normalize_feedback_status, sanitize_text
+
+        new_status = normalize_feedback_status(status)
+        note = sanitize_text(resolution_note, 500)
+        resolved_at = None if new_status == "open" else time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE mcp_feedback
+                SET status = ?, resolution_note = ?, resolved_at = ?
+                WHERE id = ?
+                """,
+                (new_status, note, resolved_at, str(feedback_id or "")),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM mcp_feedback WHERE id = ?", (str(feedback_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_telemetry(
+        self,
+        *,
+        agent_id: str,
+        event_type: str,
+        tool_name: str = "",
+        integration: str = "",
+        query: str = "",
+        intent: str = "",
+        result_count: int = 0,
+        error_text: str = "",
+        latency_ms: int = 0,
+        max_rows: int = 5000,
+    ) -> dict[str, Any]:
+        from .feedback import normalize_telemetry_event, sanitize_text
+
+        now = time.time()
+        etype = normalize_telemetry_event(event_type)
+        aid = sanitize_text(agent_id, 120) or "unknown"
+        tname = sanitize_text(tool_name, 160)
+        integ = sanitize_text(integration, 120)
+        q = sanitize_text(query, 240)
+        it = sanitize_text(intent, 400)
+        err = sanitize_text(error_text, 600)
+        rc = max(0, int(result_count or 0))
+        lat = max(0, int(latency_ms or 0))
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO mcp_telemetry (
+                    ts, agent_id, event_type, tool_name, integration, query, intent, result_count, error_text, latency_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, aid, etype, tname, integ, q, it, rc, err, lat),
+            )
+            row_id = int(cur.lastrowid or 0)
+            if row_id and (row_id % 100 == 0):
+                self._conn.execute(
+                    """
+                    DELETE FROM mcp_telemetry
+                    WHERE id NOT IN (SELECT id FROM mcp_telemetry ORDER BY id DESC LIMIT ?)
+                    """,
+                    (max(500, int(max_rows)),),
+                )
+            self._conn.commit()
+        return {
+            "id": row_id,
+            "ts": now,
+            "agent_id": aid,
+            "event_type": etype,
+            "tool_name": tname,
+            "integration": integ,
+            "query": q,
+            "intent": it,
+            "result_count": rc,
+            "error_text": err,
+            "latency_ms": lat,
+        }
+
+    def list_telemetry(
+        self,
+        *,
+        event_type: str | None = None,
+        limit: int = 200,
+        since_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 200), 1000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type and event_type != "all":
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM mcp_telemetry {where} ORDER BY id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]

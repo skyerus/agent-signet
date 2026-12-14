@@ -428,6 +428,8 @@ class HostMcpBridgeServer:
                     cargs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
                     if name == "signet_search":
                         result = bridge.handle_search(cargs)
+                    elif name == "signet_feedback":
+                        result = bridge.handle_feedback(cargs)
                     elif name == "signet_execute":
                         sid = self._session_id_fn()
                         if not sid:
@@ -437,7 +439,9 @@ class HostMcpBridgeServer:
                             }
                         else:
                             # Strip any untrusted container-supplied ticket/meta; bind strictly to host ledger session!
-                            clean_args = {"code": str(cargs.get("code") or "")}
+                            clean_args: dict[str, Any] = {"code": str(cargs.get("code") or "")}
+                            if isinstance(cargs.get("intent"), str) and cargs["intent"].strip():
+                                clean_args["intent"] = cargs["intent"].strip()[:400]
                             prev_key = os.environ.get("SIGNET_HOST_KEY_FILE")
                             prev_box = os.environ.get("SIGNET_BOX_SESSION_ID")
                             try:
