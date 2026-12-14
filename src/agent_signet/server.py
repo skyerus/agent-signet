@@ -37,6 +37,7 @@ from .drive_downloads import (
     is_google_drive_upstream,
 )
 from .escalations import EscalationManager
+from .feedback import AgentRateLimiter, build_patterns_digest, summarize_telemetry
 from .guard import PriorDenialMemory, format_prior_denials_for_prompt
 from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof
 from .leases import ExecutionContextStore, ImageBlobCache, LeaseStore
@@ -215,6 +216,8 @@ class SignetContext:
         self._host_key_cache: dict[str, bytes] = {}
         self._tools_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="signet-tools")
         self.oauth_flows = OAuthFlowStore()
+        self.feedback_limiter = AgentRateLimiter(max_events=30, window_seconds=60.0)
+        self.telemetry_limiter = AgentRateLimiter(max_events=180, window_seconds=60.0)
         self.escalation_timeout = escalation_timeout_seconds
 
     def host_key_for_bearer(self, raw_token: str) -> bytes:
@@ -797,6 +800,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     obs_summaries = ctx.browser.observations.list_summaries()
                     owner_keys_all = ctx.store.list_owner_touchid_keys(active_only=False)
                     owner_keys_active = [k for k in owner_keys_all if k["active"]]
+                    feedback_items = ctx.store.list_feedback(limit=60)
+                    open_feedback_count = ctx.store.count_open_feedback()
+                    recent_telemetry = ctx.store.list_telemetry(limit=120)
                     self._send_json(
                         200,
                         {
@@ -813,6 +819,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                                 "peers": len(peers_list),
                                 "peers_online": sum(1 for p in peers_list if p["online"]),
                                 "pending_escalations": len(pending_escs),
+                                "open_feedback": open_feedback_count,
                                 "browser_observations": len(obs_summaries),
                                 "active_stdio_upstreams": ctx.upstreams.active_stdio_count(),
                             },
@@ -835,6 +842,12 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             },
                             "upstreams": {"upstreams": upstreams_list},
                             "audit": {"entries": ctx.store.list_audit(limit=limit)},
+                            "feedback": {
+                                "items": feedback_items,
+                                "open_count": open_feedback_count,
+                                "telemetry_summary": summarize_telemetry(recent_telemetry),
+                                "recent_telemetry": recent_telemetry[:40],
+                            },
                             "browser_observations": {
                                 "vision_crosshair": HAS_PIL,
                                 "observations": obs_summaries,
@@ -917,6 +930,22 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if path == "/admin/api/audit":
                     limit = int((qs.get("limit") or ["100"])[0])
                     self._send_json(200, {"entries": ctx.store.list_audit(limit=limit)})
+                    return
+                if path == "/admin/api/feedback":
+                    status = (qs.get("status") or [None])[0]
+                    limit = int((qs.get("limit") or ["100"])[0])
+                    tel_limit = int((qs.get("telemetry_limit") or ["150"])[0])
+                    items = ctx.store.list_feedback(status=status, limit=limit)
+                    recent_tel = ctx.store.list_telemetry(limit=tel_limit)
+                    self._send_json(
+                        200,
+                        {
+                            "items": items,
+                            "open_count": ctx.store.count_open_feedback(),
+                            "telemetry_summary": summarize_telemetry(recent_tel),
+                            "recent_telemetry": recent_tel[:50],
+                        },
+                    )
                     return
                 if path == "/admin/api/browser/observations":
                     self._send_json(
@@ -1116,6 +1145,12 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if path == "/v1/network/heartbeat":
                 self._handle_peer_heartbeat()
                 return
+            if path == "/v1/feedback":
+                self._handle_agent_feedback()
+                return
+            if path == "/v1/telemetry":
+                self._handle_agent_telemetry()
+                return
 
             if path.startswith("/admin/api/"):
                 if not self._require_admin():
@@ -1140,6 +1175,70 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(200 if deleted else 404, {"deleted": deleted} if deleted else {"error": "Peer not found"})
                 return
             self._send_json(404, {"error": "Not found"})
+
+        def _handle_agent_feedback(self) -> None:
+            agent = self._require_agent()
+            if not agent:
+                return
+            if not ctx.feedback_limiter.allow(agent["id"]):
+                self._send_json(429, {"ok": False, "error": "Feedback rate limit exceeded; try again shortly."})
+                return
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            try:
+                entry = ctx.store.record_feedback(
+                    agent_id=agent["id"],
+                    issue=str(body.get("issue") or ""),
+                    category=str(body.get("category") or "other"),
+                    integration=str(body.get("integration") or ""),
+                    tool=str(body.get("tool") or ""),
+                    intent=str(body.get("intent") or ""),
+                    suggestion=str(body.get("suggestion") or ""),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            target = entry["integration"] or "general"
+            if entry["tool"]:
+                target = f"{target}:{entry['tool']}"
+            ctx.store.record_audit(
+                agent["id"],
+                "feedback",
+                f"mcp:signet/feedback:{entry['category']}",
+                "allow",
+                f"[{target}] {entry['issue'][:180]}",
+                "codemode_feedback",
+                0,
+            )
+            self._send_json(201, {"ok": True, "feedback": entry})
+
+        def _handle_agent_telemetry(self) -> None:
+            agent = self._require_agent()
+            if not agent:
+                return
+            if not ctx.telemetry_limiter.allow(agent["id"]):
+                self._send_json(200, {"ok": False, "rate_limited": True})
+                return
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            entry = ctx.store.record_telemetry(
+                agent_id=agent["id"],
+                event_type=str(body.get("event_type") or "search"),
+                tool_name=str(body.get("tool_name") or ""),
+                integration=str(body.get("integration") or ""),
+                query=str(body.get("query") or ""),
+                intent=str(body.get("intent") or ""),
+                result_count=int(body.get("result_count") or 0),
+                error_text=str(body.get("error_text") or ""),
+                latency_ms=int(body.get("latency_ms") or 0),
+            )
+            self._send_json(200, {"ok": True, "id": entry["id"]})
 
         def _handle_peer_heartbeat(self) -> None:
             agent = self._require_agent()
@@ -1773,6 +1872,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if base_tool == "signet_search" or tool_name.endswith("_signet_search"):
                 self._send_json(200, {"decision": "allow", "tier": "codemode_search", "reason": "Code Mode tool search is read-only.", "tool_uri": "mcp:signet/codemode:signet_search"})
                 return
+            if base_tool == "signet_feedback" or tool_name.endswith("_signet_feedback"):
+                self._send_json(
+                    200,
+                    {
+                        "decision": "allow",
+                        "tier": "codemode_feedback",
+                        "reason": "Code Mode feedback logs diagnostic friction internally without touching external accounts.",
+                        "tool_uri": "mcp:signet/codemode:signet_feedback",
+                    },
+                )
+                return
             if base_tool == "signet_execute" or tool_name.endswith("_signet_execute"):
                 if not proof_nonce:
                     self._reject_intent(agent["id"], "mcp:signet/codemode:signet_execute",
@@ -2359,6 +2469,37 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     scope_key="admin-ui-test",
                 )
                 self._send_json(200, {"latency_ms": int((time.monotonic() - t0) * 1000), "result": res})
+                return
+
+            if path == "/admin/api/feedback/digest":
+                days = max(1, min(int(body.get("days") or 14), 90))
+                use_llm = bool(body.get("use_llm", True))
+                guard_events = body.get("guard_events") if isinstance(body.get("guard_events"), list) else []
+                since_ts = time.time() - (days * 86400.0)
+                fb_rows = ctx.store.list_feedback(status="all", limit=200, since_ts=since_ts)
+                tel_rows = ctx.store.list_telemetry(limit=500, since_ts=since_ts)
+                audit_rows = [r for r in ctx.store.list_audit(limit=250) if float(r.get("ts") or 0) >= since_ts]
+                digest = build_patterns_digest(
+                    feedback_rows=fb_rows,
+                    telemetry_rows=tel_rows,
+                    audit_rows=audit_rows,
+                    guard_events=guard_events,
+                    judge=ctx.judge,
+                    use_llm=use_llm,
+                    days=days,
+                )
+                self._send_json(200, {"digest": digest})
+                return
+
+            if path.startswith("/admin/api/feedback/") and path.endswith("/resolve"):
+                fb_id = urllib.parse.unquote(path[len("/admin/api/feedback/") : -len("/resolve")]).strip("/")
+                status = str(body.get("status") or "resolved")
+                note = str(body.get("resolution_note") or body.get("note") or "")
+                updated = ctx.store.resolve_feedback(fb_id, status=status, resolution_note=note)
+                if updated is None:
+                    self._send_json(404, {"error": "Feedback entry not found"})
+                    return
+                self._send_json(200, {"ok": True, "feedback": updated})
                 return
 
             if path == "/admin/api/oauth/clients":

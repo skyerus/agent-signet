@@ -57,6 +57,7 @@ DASHBOARD_HTML = _HEAD + """
           <a href="#overview">Overview</a>
           <a href="#integrations">Integrations</a>
           <a href="#peers">Network</a>
+          <a href="#feedback">Feedback <span id="feedback-count" hidden></span></a>
           <a href="#browser">Browser sessions</a>
           <a href="#judge">Alignment judge</a>
           <button class="quiet" id="disconnect">Disconnect</button>
@@ -95,6 +96,7 @@ DASHBOARD_HTML = _HEAD + """
       <div class="stat"><div class="label">Online peers</div><div class="val" id="stat-peers">—</div></div>
       <div class="stat"><div class="label">Scoped agents</div><div class="val" id="stat-agents">—</div></div>
       <div class="stat"><div class="label">Pending approvals</div><div class="val" id="stat-escalations">—</div></div>
+      <div class="stat"><div class="label">Open feedback</div><div class="val" id="stat-feedback">—</div></div>
       <div class="stat"><div class="label">Browser sessions</div><div class="val" id="stat-browser">—</div></div>
     </div>
   </section>
@@ -263,6 +265,33 @@ DASHBOARD_HTML = _HEAD + """
         </div>
       </div>
       <div id="peers-list">No network peers registered yet.</div>
+    </div>
+  </section>
+  <section id="page-feedback" hidden>
+    <div class="sec-head">
+      <div>
+        <h2>MCP feedback &amp; patterns</h2>
+        <p class="sec-desc">Actionable friction reported by agents via <code>signet_feedback</code>, zero-hit searches, and tool errors.</p>
+      </div>
+      <div class="row" style="gap:8px;align-items:center;">
+        <span id="feedback-digest-msg" class="empty" role="status"></span>
+        <button id="run-digest-btn" class="approve" onclick="runPatternsDigest()">Run Patterns digest</button>
+      </div>
+    </div>
+    <div id="feedback-digest-wrap" class="sec-body" hidden style="margin-bottom:18px;">
+      <div id="feedback-digest-list"></div>
+    </div>
+    <div class="sheet" style="margin-bottom:18px;">
+      <div class="tabs">
+        <button id="fb-open" class="tab active" onclick="setFeedbackFilter('open')">Open</button>
+        <button id="fb-all" class="tab" onclick="setFeedbackFilter('all')">All</button>
+        <button id="fb-resolved" class="tab" onclick="setFeedbackFilter('resolved')">Resolved</button>
+      </div>
+      <div id="feedback-list"><div class="empty">No agent feedback recorded yet.</div></div>
+    </div>
+    <div class="sheet">
+      <h3 style="margin:0 0 10px 0;font-size:14px;">Recent search misses &amp; tool errors</h3>
+      <div id="telemetry-summary-list"><div class="empty">No search misses or tool errors yet.</div></div>
     </div>
   </section>
   <section id="page-browser" hidden>
@@ -477,6 +506,122 @@ function setAuditFilter(mode) {
     document.getElementById('af-' + k).classList.toggle('active', k === mode);
   }
   renderAudit();
+}
+
+let feedbackFilter = 'open';
+let feedbackCache = [];
+let telemetrySummaryCache = {};
+let lastFeedbackDigest = '';
+
+function setFeedbackFilter(mode) {
+  feedbackFilter = mode;
+  for (const k of ['open', 'all', 'resolved']) {
+    const el = document.getElementById('fb-' + k);
+    if (el) el.classList.toggle('active', k === mode);
+  }
+  renderFeedback();
+}
+
+function renderFeedback() {
+  const listEl = document.getElementById('feedback-list');
+  if (!listEl) return;
+  const rows = feedbackCache.filter(r => {
+    if (feedbackFilter === 'open') return r.status === 'open';
+    if (feedbackFilter === 'resolved') return r.status !== 'open';
+    return true;
+  });
+  listEl.innerHTML = rows.length ? rows.map(r => {
+    const target = [r.integration, r.tool].filter(Boolean).join(':') || 'general';
+    const isOpen = r.status === 'open';
+    return `
+      <div class="card" style="margin-bottom:10px;">
+        <div class="meta">
+          <span class="tag ${isOpen ? 'escalate' : 'allow'}">${escHtml(r.category || 'other')}</span>
+          <code>${escHtml(target)}</code>
+          <span>${escHtml(r.agent_id || '')}</span>
+          <span class="tag cap">${escHtml(r.status || 'open')}</span>
+        </div>
+        <div style="font-size:13.5px;margin:6px 0;">${escHtml(r.issue || '')}</div>
+        ${r.intent ? `<div style="font-size:12px;color:var(--subtle);margin-bottom:4px;"><strong>Intent:</strong> ${escHtml(r.intent)}</div>` : ''}
+        ${r.suggestion ? `<div style="font-size:12px;color:var(--muted);margin-bottom:6px;"><strong>Suggestion:</strong> ${escHtml(r.suggestion)}</div>` : ''}
+        ${r.resolution_note ? `<div style="font-size:12px;color:var(--subtle);margin-bottom:6px;"><strong>Note:</strong> ${escHtml(r.resolution_note)}</div>` : ''}
+        <div class="row" style="gap:8px;margin-top:6px;">
+          ${isOpen
+            ? `<button class="approve" onclick="resolveFeedback('${escHtml(r.id)}','resolved')">Resolve</button>
+               <button class="subtle" onclick="resolveFeedback('${escHtml(r.id)}','dismissed')">Dismiss</button>`
+            : `<button class="subtle" onclick="resolveFeedback('${escHtml(r.id)}','open')">Reopen</button>`}
+        </div>
+      </div>`;
+  }).join('') : '<div class="empty">No matching feedback entries.</div>';
+
+  const telEl = document.getElementById('telemetry-summary-list');
+  if (!telEl) return;
+  const misses = telemetrySummaryCache.top_search_misses || [];
+  const errs = telemetrySummaryCache.top_errors || [];
+  if (!misses.length && !errs.length) {
+    telEl.innerHTML = '<div class="empty">No search misses or tool errors yet.</div>';
+    return;
+  }
+  const parts = [];
+  if (misses.length) {
+    parts.push('<div style="margin-bottom:10px;"><div style="font-size:12px;color:var(--subtle);margin-bottom:6px;">Zero-hit searches</div>'
+      + misses.map(m => `<div class="meta" style="margin-bottom:4px;"><code>${escHtml(m.query)}</code><span>${escHtml(m.integration)}</span><span class="tag escalate">${m.count}x</span>${m.sample_intent ? `<span style="color:var(--subtle);font-size:12px;">${escHtml(m.sample_intent)}</span>` : ''}</div>`).join('')
+      + '</div>');
+  }
+  if (errs.length) {
+    parts.push('<div><div style="font-size:12px;color:var(--subtle);margin-bottom:6px;">Tool &amp; execute errors</div>'
+      + errs.map(e => `<div class="meta" style="margin-bottom:4px;"><code>${escHtml(e.integration)}:${escHtml(e.tool)}</code><span class="tag deny">${e.count}x</span>${e.sample_error ? `<span style="color:var(--subtle);font-size:12px;">${escHtml(e.sample_error)}</span>` : ''}</div>`).join('')
+      + '</div>');
+  }
+  telEl.innerHTML = parts.join('');
+}
+
+async function resolveFeedback(id, status) {
+  try {
+    await api('/admin/api/feedback/' + encodeURIComponent(id) + '/resolve', {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    });
+    await refreshAll();
+  } catch (err) {
+    get('notice').textContent = 'Could not update feedback: ' + err.message;
+  }
+}
+
+async function runPatternsDigest() {
+  const btn = document.getElementById('run-digest-btn');
+  const msg = document.getElementById('feedback-digest-msg');
+  const wrap = document.getElementById('feedback-digest-wrap');
+  const list = document.getElementById('feedback-digest-list');
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = 'Synthesizing patterns...';
+  try {
+    const res = await api('/admin/api/feedback/digest', {
+      method: 'POST',
+      body: JSON.stringify({ days: 14, use_llm: true }),
+    });
+    const d = res.digest || {};
+    const patterns = d.patterns || [];
+    if (msg) msg.textContent = `${patterns.length} pattern(s) · ${d.provider || 'deterministic'}${d.model ? ' (' + d.model + ')' : ''}`;
+    if (wrap) wrap.hidden = false;
+    if (list) {
+      list.innerHTML = patterns.length ? `<div class="grid2">` + patterns.map(p => `
+        <div class="card">
+          <div class="meta">
+            <span class="tag ${p.severity === 'high' ? 'deny' : (p.severity === 'medium' ? 'escalate' : 'cap')}">${escHtml(p.severity || 'medium')}</span>
+            <code>${escHtml(p.integration || 'general')}</code>
+            <span>${escHtml(p.count || 1)} event(s)</span>
+          </div>
+          <strong style="display:block;margin:6px 0 4px 0;">${escHtml(p.title || '')}</strong>
+          <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">${escHtml(p.root_cause || '')}</div>
+          <div style="font-size:12.5px;"><strong>Fix:</strong> ${escHtml(p.recommended_fix || '')}</div>
+        </div>`).join('') + `</div>` : '<div class="empty">No actionable friction patterns detected in the last 14 days.</div>';
+    }
+  } catch (err) {
+    if (msg) msg.textContent = 'Digest failed: ' + err.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function bufToB64Url(buf) {
@@ -1357,6 +1502,7 @@ async function refreshAll() {
     const integrations = overview.integrations || { integrations: [] };
     const upstreams = overview.upstreams || { upstreams: [] };
     const audit = overview.audit || { entries: [] };
+    const feedback = overview.feedback || { items: [], open_count: 0, telemetry_summary: {} };
     const browserObs = overview.browser_observations || { observations: [] };
     ownerKeysState = overview.owner_keys || { owner_policy_lock_active: false, passkey_credential_ids: [], keys: [] };
     const lockPill = document.getElementById('owner-lock-pill');
@@ -1380,6 +1526,14 @@ async function refreshAll() {
     document.getElementById('stat-peers').textContent = (health.peers != null) ? `${health.peers_online ?? 0} / ${health.peers}` : '—';
     document.getElementById('stat-agents').textContent = health.agents ?? '—';
     document.getElementById('stat-escalations').textContent = health.pending_escalations ?? 0;
+    const statFb = document.getElementById('stat-feedback');
+    if (statFb) statFb.textContent = health.open_feedback ?? (feedback.open_count || 0);
+    const fbCountEl = document.getElementById('feedback-count');
+    if (fbCountEl) {
+      const openN = Number(health.open_feedback ?? feedback.open_count ?? 0);
+      fbCountEl.textContent = openN > 0 ? String(openN) : '';
+      fbCountEl.hidden = openN <= 0;
+    }
     document.getElementById('stat-browser').textContent = health.browser_observations ?? 0;
 
     providersCache = judge.available_providers || [];
@@ -1474,6 +1628,16 @@ async function refreshAll() {
       lastAuditDigest = auditDigest;
       auditCache = entries;
       renderAudit();
+    }
+
+    const fbItems = feedback.items || [];
+    const telSum = feedback.telemetry_summary || {};
+    const fbDigest = JSON.stringify([fbItems.map(r => [r.id, r.status, r.resolution_note]), telSum]);
+    if (fbDigest !== lastFeedbackDigest) {
+      lastFeedbackDigest = fbDigest;
+      feedbackCache = fbItems;
+      telemetrySummaryCache = telSum;
+      renderFeedback();
     }
 
     if (!connected) {

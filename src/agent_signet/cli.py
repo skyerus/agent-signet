@@ -871,6 +871,126 @@ def _cmd_guard(args: argparse.Namespace) -> int:
         print(json.dumps({"config_path": str(cfg_path), "allowed_mcp_servers": servers}, indent=2))
         return 0
 
+    if args.guard_cmd == "telemetry":
+        limit = max(1, min(int(args.limit or 50), 500))
+        try:
+            with urllib.request.urlopen(f"{guard_url}/v1/guard/telemetry?limit={limit}", timeout=10) as resp:
+                print(json.dumps(json.loads(resp.read().decode("utf-8")), indent=2))
+        except Exception:
+            eng = LocalGuardEngine(config_path=cfg_path)
+            print(
+                json.dumps(
+                    {
+                        "events": eng.telemetry.list_recent(limit=limit),
+                        "summary": eng.telemetry.summary(),
+                        "source": str(cfg_path.with_name("guard_telemetry.jsonl")),
+                    },
+                    indent=2,
+                )
+            )
+        return 0
+
+    return 1
+
+
+def _load_local_guard_events(data_dir: Path, guard_url: str, limit: int = 100) -> list[dict[str, Any]]:
+    url = guard_url.rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{url}/v1/guard/telemetry?limit={limit}", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data.get("events"), list):
+                return list(data["events"])
+    except Exception:
+        pass
+    try:
+        eng = LocalGuardEngine(config_path=data_dir / "guard.json")
+        return eng.telemetry.list_recent(limit=limit)
+    except Exception:
+        return []
+
+
+def _cmd_feedback(args: argparse.Namespace) -> int:
+    from .feedback import build_patterns_digest, summarize_telemetry
+
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = args.hub_url.rstrip("/")
+
+    if args.feedback_cmd == "list":
+        status = args.status or "open"
+        limit = max(1, min(int(args.limit or 50), 500))
+        try:
+            qs = urllib.parse.urlencode({"status": status, "limit": str(limit)})
+            res = _admin_http(hub_url, data_dir, f"/admin/api/feedback?{qs}")
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                items = ctx.store.list_feedback(status=status, limit=limit)
+                recent_tel = ctx.store.list_telemetry(limit=150)
+                print(
+                    json.dumps(
+                        {
+                            "items": items,
+                            "open_count": ctx.store.count_open_feedback(),
+                            "telemetry_summary": summarize_telemetry(recent_tel),
+                            "recent_telemetry": recent_tel[:50],
+                        },
+                        indent=2,
+                    )
+                )
+            finally:
+                ctx.close()
+        return 0
+
+    if args.feedback_cmd == "resolve":
+        payload = {"status": args.status or "resolved", "resolution_note": args.note or ""}
+        fb_id = urllib.parse.quote(str(args.id), safe="")
+        try:
+            res = _admin_http(hub_url, data_dir, f"/admin/api/feedback/{fb_id}/resolve", payload)
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                updated = ctx.store.resolve_feedback(args.id, status=payload["status"], resolution_note=payload["resolution_note"])
+                if updated is None:
+                    print(json.dumps({"error": "Feedback entry not found"}, indent=2), file=sys.stderr)
+                    return 1
+                print(json.dumps({"ok": True, "feedback": updated}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
+    if args.feedback_cmd == "digest":
+        days = max(1, min(int(args.days or 14), 90))
+        use_llm = not bool(args.no_llm)
+        guard_events: list[dict[str, Any]] = []
+        if args.include_guard:
+            guard_events = _load_local_guard_events(data_dir, args.guard_url)
+        payload = {"days": days, "use_llm": use_llm, "guard_events": guard_events}
+        try:
+            res = _admin_http(hub_url, data_dir, "/admin/api/feedback/digest", payload)
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                since_ts = time.time() - (days * 86400.0)
+                fb_rows = ctx.store.list_feedback(status="all", limit=200, since_ts=since_ts)
+                tel_rows = ctx.store.list_telemetry(limit=500, since_ts=since_ts)
+                audit_rows = [r for r in ctx.store.list_audit(limit=250) if float(r.get("ts") or 0) >= since_ts]
+                digest = build_patterns_digest(
+                    feedback_rows=fb_rows,
+                    telemetry_rows=tel_rows,
+                    audit_rows=audit_rows,
+                    guard_events=guard_events,
+                    judge=ctx.judge,
+                    use_llm=use_llm,
+                    days=days,
+                )
+                print(json.dumps({"digest": digest}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
     return 1
 
 
@@ -1646,7 +1766,26 @@ def main(argv: list[str] | None = None) -> int:
     p_gmallow.add_argument("server", help="MCP server name (e.g. pique-world)")
     p_gmdis = g_sub.add_parser("disallow-mcp", help="Remove an MCP server from guard.json allowlist")
     p_gmdis.add_argument("server", help="MCP server name to remove")
+    p_gtel = g_sub.add_parser("telemetry", help="Show recent Local Guard blocks/denials telemetry")
+    p_gtel.add_argument("--limit", type=int, default=50)
     p_guard.set_defaults(func=_cmd_guard)
+
+    p_fb = sub.add_parser("feedback", help="Inspect agent-reported MCP feedback and run local Patterns digests")
+    p_fb.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    fb_sub = p_fb.add_subparsers(dest="feedback_cmd", required=True)
+    p_fblist = fb_sub.add_parser("list", help="List agent feedback entries and recent search-miss/error stats")
+    p_fblist.add_argument("--status", default="open", choices=["open", "all", "resolved", "dismissed"])
+    p_fblist.add_argument("--limit", type=int, default=50)
+    p_fbres = fb_sub.add_parser("resolve", help="Mark a feedback entry resolved, dismissed, or open")
+    p_fbres.add_argument("id", help="Feedback ID (e.g. fb_...)")
+    p_fbres.add_argument("--status", default="resolved", choices=["resolved", "dismissed", "open"])
+    p_fbres.add_argument("--note", default="", help="Optional resolution note")
+    p_fbdig = fb_sub.add_parser("digest", help="Cluster feedback, search misses, and errors into actionable MCP fixes")
+    p_fbdig.add_argument("--days", type=int, default=14, help="Lookback window in days (default 14)")
+    p_fbdig.add_argument("--no-llm", action="store_true", help="Use deterministic clustering without calling the judge LLM")
+    p_fbdig.add_argument("--include-guard", action="store_true", help="Merge Local Guard friction events from --guard-url / local file")
+    p_fbdig.add_argument("--guard-url", default="http://127.0.0.1:8788")
+    p_fb.set_defaults(func=_cmd_feedback)
 
     p_box = sub.add_parser("box", help="Run an isolated dangerous-mode harness container behind the Host Prompt Proxy & MCP Bridge")
     p_box.add_argument("--harness", required=True, choices=["antigravity", "codex"])

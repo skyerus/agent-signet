@@ -31,7 +31,7 @@ Running multiple coding and autonomous agents across laptops, containers, and re
 | Failure mode | Problem | What Agent Signet does |
 |---|---|---|
 | **Lock-in** | Hosted connectors tie Gmail, Calendar, and GitHub to a single model vendor and client. | One self-hosted Hub serves every harness you run. |
-| **Credential sprawl** | Repeating OAuth per harness leaves plaintext tokens inside sandboxes that execute code and bloats every turn with hundreds of MCP tool schemas. | An encrypted Vault holds all credentials, and Code Mode exposes **2 tools** instead of 150+ schemas. |
+| **Credential sprawl** | Repeating OAuth per harness leaves plaintext tokens inside sandboxes that execute code and bloats every turn with hundreds of MCP tool schemas. | An encrypted Vault holds all credentials, and Code Mode exposes **3 tools** instead of 150+ schemas. |
 | **Approval fatigue** | Static rules (*"always prompt on `send_email`"*) interrupt you even after you typed *"email Alex about Friday"*. Custom LLM proxies break on consumer subscriptions. | A subscription-native Alignment Judge evaluates each write against verified user messages. |
 
 ---
@@ -43,7 +43,7 @@ Running multiple coding and autonomous agents across laptops, containers, and re
 - **Secretless sandboxes.** Connect Gmail, GitHub, FreeAgent, Supabase, Netlify, Porkbun, Search Console, Analytics, or any custom MCP server once. The Hub handles OAuth2 auto-refresh (HTTP Basic, form body, and RFC 9728 discovery), `env_map` injection for npm/uvx MCP servers, and Hub-only `0600` `secret_files`.
 - **OS-native agent token storage.** Agent-to-Hub bearer tokens live in macOS Keychain (`security`), Windows DPAPI (`CryptProtectData`), desktop Linux `secret-tool`, or Linux `systemd-creds` (`LoadCredentialEncrypted=` / `$CREDENTIALS_DIRECTORY` in-memory tmpfs) with zero plaintext token files on disk, plus instant rotation (`agent-signet rotate-token` / `POST /admin/api/agents/<id>/rotate`).
 - **Binary per-account RBAC.** Grant `{"integration": "google-gmail", "instance": "work"}` and the agent sees only that account's tools. `personal` stays invisible, and ungranted accounts fail closed.
-- **2-tool Code Mode** (`adapters/codemode_bridge.py`) exposes `signet_search` and `signet_execute` in place of raw upstream schemas. `tools/list` reads a SQLite-backed `GET /v1/toc` without waiting on slow upstreams. Multi-step reads execute in an AST-guarded, secretless Python sandbox, and each mutating `signet.call(...)` inside it is judged with its concrete runtime arguments.
+- **3-tool Code Mode** (`adapters/codemode_bridge.py`) exposes `signet_search`, `signet_execute`, and `signet_feedback` in place of raw upstream schemas. `tools/list` reads a SQLite-backed `GET /v1/toc` without waiting on slow upstreams. Multi-step reads execute in an AST-guarded, secretless Python sandbox, and each mutating `signet.call(...)` inside it is judged with its concrete runtime arguments. Optional `intent` telemetry and `signet_feedback` feed a local **Patterns digest** (`agent-signet feedback digest`) without sending payloads to third-party tracing clouds (and are strictly isolated from the Alignment Judge).
 
 ### 02 · Alignment judge, 30-second leases, and `conversational_deny`
 
@@ -105,7 +105,7 @@ Open **`http://localhost:8787/`** in your **personal browser** (never in an agen
 - **Activity** shows recent decisions. Expand an entry for the reason, event type, tier and latency.
 - **Agents** lets you review account access, edit grants, switch protection tiers (`unverified` / `standard` / `isolated`), enroll an **Owner Touch ID Passkey** (`+ Enroll Touch ID Passkey`), seal policies against direct SQLite tampering (`policy_sig_hex`), and revoke tokens.
 - **Add account** connects OAuth2 PKCE or API-key accounts to the encrypted vault.
-- **Hub** includes the overview, integrations, network, browser sessions and alignment judge. Switch providers or test a judge without restarting the hub.
+- **Hub** includes the overview, integrations, network, **Feedback** (agent-reported MCP friction + local Patterns digest), browser sessions and alignment judge. Switch providers or test a judge without restarting the hub.
 - **Agent network peers (`mcp:peer/<id>`).** Register remote workstations, VMs, or specialist agents with capability traits (`macos`, `xcode`, `ios-sim`, `gpu`), live heartbeat status, and one-click per-agent access toggles. Authorized agents discover online peers by trait through `signet_search` or `signet.peers()` and invoke `peer_rpc` / HTTP MCP bridges through Signet's existing RBAC and Alignment Judge.
 
 ```bash
