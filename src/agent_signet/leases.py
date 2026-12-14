@@ -24,6 +24,17 @@ class Lease:
     reason: str
 
 
+@dataclass(frozen=True)
+class LeaseRejection:
+    fingerprint: str
+    agent_id: str
+    tool_uri: str
+    expires_at: float
+    decision: str  # "ask" | "deny"
+    stage: str
+    reason: str
+
+
 class LeaseStore:
     """Thread-safe single-use approval lease cache (no DB transcript storage required)."""
 
@@ -31,6 +42,7 @@ class LeaseStore:
         self._ttl = default_ttl_seconds
         self._lock = threading.Lock()
         self._leases: dict[str, deque[Lease]] = {}
+        self._rejections: dict[str, LeaseRejection] = {}
         self._last_prune: float = 0.0
 
     def mint(
@@ -102,8 +114,61 @@ class LeaseStore:
                     return lease
         return None
 
+    def record_rejection(
+        self,
+        agent_id: str,
+        tool_uri: str,
+        tool_args: dict[str, Any],
+        decision: str,
+        stage: str,
+        reason: str = "",
+        ttl_seconds: float | None = None,
+    ) -> LeaseRejection:
+        """Record a short-lived diagnostic reason when /v1/browser/evaluate withholds a lease."""
+        now = time.monotonic()
+        fp = compute_call_fingerprint(agent_id, tool_uri, tool_args)
+        rej = LeaseRejection(
+            fingerprint=fp,
+            agent_id=agent_id,
+            tool_uri=tool_uri,
+            expires_at=now + (ttl_seconds if ttl_seconds is not None else self._ttl),
+            decision=decision,
+            stage=stage,
+            reason=reason,
+        )
+        with self._lock:
+            self._maybe_prune_locked(now)
+            self._rejections[fp] = rej
+        return rej
+
+    def consume_rejection_any(
+        self,
+        agent_id: str,
+        tool_uris: list[str] | tuple[str, ...],
+        tool_args: dict[str, Any],
+    ) -> LeaseRejection | None:
+        """Look up and consume a recent matching rejection diagnostic (never grants a lease)."""
+        if not tool_uris:
+            return None
+        now = time.monotonic()
+        args_json = canonical_json(tool_args)
+        aid_json = canonical_json(agent_id)
+        fps = [
+            hashlib.sha256(
+                f'{{"agent_id":{aid_json},"tool_args":{args_json},"tool_uri":{canonical_json(uri)}}}'.encode("utf-8")
+            ).hexdigest()
+            for uri in tool_uris
+        ]
+        with self._lock:
+            self._maybe_prune_locked(now)
+            for fp in fps:
+                rej = self._rejections.pop(fp, None)
+                if rej is not None and rej.expires_at > now:
+                    return rej
+        return None
+
     def _maybe_prune_locked(self, now: float) -> None:
-        if len(self._leases) > 512 or (now - self._last_prune) >= 5.0:
+        if len(self._leases) > 512 or len(self._rejections) > 512 or (now - self._last_prune) >= 5.0:
             self._prune_locked(now)
             self._last_prune = now
 
@@ -116,6 +181,9 @@ class LeaseStore:
                 expired_keys.append(fp)
         for fp in expired_keys:
             self._leases.pop(fp, None)
+        expired_rej = [fp for fp, rej in self._rejections.items() if rej.expires_at <= now]
+        for fp in expired_rej:
+            self._rejections.pop(fp, None)
 
 
 class ExecutionContextStore:
