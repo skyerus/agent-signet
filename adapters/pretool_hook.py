@@ -1624,6 +1624,7 @@ def _eval_hub_browser(
     conv_id: str,
     trusted_user_rules: list[str] | None = None,
     media_items: list[dict[str, Any]] | None = None,
+    preceding_assistant_proposal: str = "",
 ) -> int:
     cache = _load_hook_cache() if media_items else {}
     cache_dirty = False
@@ -1658,6 +1659,8 @@ def _eval_hub_browser(
             req_body["user_audio_refs"] = arefs
         if trusted_user_rules:
             req_body["trusted_user_rules"] = trusted_user_rules
+        if preceding_assistant_proposal:
+            req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
         req = _host_request(hub_url, "/v1/browser/evaluate", token, req_body)
         with urllib.request.urlopen(req, timeout=55) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -1838,6 +1841,7 @@ def main(argv: list[str] | None = None) -> int:
                 conv_id,
                 trusted_user_rules=trusted_user_rules,
                 media_items=media_items,
+                preceding_assistant_proposal=preceding_assistant_proposal,
             )
         if guard_url:
             return _eval_local_guard(

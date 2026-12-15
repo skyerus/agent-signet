@@ -23,6 +23,7 @@ from typing import Any
 
 _LOCK = threading.Lock()
 _USER_HISTORY: dict[str, deque[str]] = {}
+_PROPOSAL_BY_SESSION: dict[str, str] = {}
 _HTTP_POOL: Any = None
 _RULES_CACHE: tuple[float, list[str]] | None = None
 _RULES_CACHE_TTL = 30.0
@@ -362,18 +363,31 @@ def pre_llm_call(**kwargs: Any) -> None:
     history = kwargs.get("conversation_history")
     if not isinstance(history, list):
         history = kwargs.get("messages")
+    last_assistant_before_latest_user = ""
+    current_assistant = ""
     if isinstance(history, list):
         for msg in history:
-            if isinstance(msg, dict) and str(msg.get("role") or "").lower() in ("user", "human"):
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").lower()
+            if role in ("user", "human"):
+                if current_assistant:
+                    last_assistant_before_latest_user = current_assistant
                 txt = _extract_text(msg.get("content"))
                 if txt:
                     collected.append(txt)
+            elif role == "assistant":
+                txt = _extract_text(msg.get("content"))
+                if txt:
+                    current_assistant = txt[:1600]
 
     latest_raw = kwargs.get("user_message")
     if latest_raw is None:
         latest_raw = kwargs.get("prompt")
     latest = _extract_text(latest_raw)
     if latest and (not collected or collected[-1] != latest):
+        if current_assistant:
+            last_assistant_before_latest_user = current_assistant
         collected.append(latest)
 
     if not collected:
@@ -384,6 +398,10 @@ def pre_llm_call(**kwargs: Any) -> None:
         buf.clear()
         for item in collected[-12:]:
             buf.append(item)
+        if last_assistant_before_latest_user:
+            _PROPOSAL_BY_SESSION[session_id] = last_assistant_before_latest_user[:1600]
+        else:
+            _PROPOSAL_BY_SESSION.pop(session_id, None)
 
     if _has_host_signer():
         try:
@@ -466,6 +484,7 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
 
     with _LOCK:
         user_messages = list(_USER_HISTORY.get(session_id) or []) if has_signer else []
+        preceding_proposal = _PROPOSAL_BY_SESSION.get(session_id, "") if has_signer else ""
 
     trusted_user_rules = _load_trusted_user_rules() if has_signer else []
 
@@ -476,6 +495,8 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "user_messages": user_messages,
             "scope_key": _env("SIGNET_BROWSER_SCOPE", "HERMES_HOME", session_id),
         }
+        if preceding_proposal:
+            payload["preceding_assistant_proposal"] = preceding_proposal
         if trusted_user_rules:
             payload["trusted_user_rules"] = trusted_user_rules
         endpoint = f"{hub_url}/v1/browser/evaluate"
@@ -487,6 +508,8 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "conversation_id": session_id,
             "escalation_mode": _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE", "conversational_deny"),
         }
+        if preceding_proposal:
+            payload["preceding_assistant_proposal"] = preceding_proposal
         if trusted_user_rules:
             payload["trusted_user_rules"] = trusted_user_rules
         mandate_id = (os.environ.get("SIGNET_MANDATE_ID") or "").strip()

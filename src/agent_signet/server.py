@@ -1756,6 +1756,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
             client_rules = normalize_trusted_rules(body.get("trusted_user_rules"))
             merged_rules = merge_trusted_rules(client_rules, load_server_trusted_rules(ctx.data_dir))
+            preceding_assistant_proposal = str(body.get("preceding_assistant_proposal") or "").strip()[:1600]
             scope_suffix = str(body.get("scope_key") or body.get("conversation_id") or "default").strip()
             scope_key = f"{agent['id']}:{scope_suffix}"
             inline_obs = body.get("observation") if isinstance(body.get("observation"), dict) else None
@@ -1769,6 +1770,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 trusted_user_rules=merged_rules or None,
                 user_images=user_images,
                 user_audio=untranscribed_audio or None,
+                preceding_assistant_proposal=preceding_assistant_proposal,
             )
             raw_decision = str(result.get("decision") or "ask")
             decision = "allow" if raw_decision in ("allow", "auto_approve") else raw_decision
