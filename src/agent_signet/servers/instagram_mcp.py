@@ -34,6 +34,7 @@ Mutating tools (`readOnlyHint: False`):
   - set_comment_visibility
   - delete_comment (destructiveHint: True)
   - send_message
+  - send_private_reply
 """
 
 from __future__ import annotations
@@ -452,6 +453,24 @@ TOOLS: list[dict[str, Any]] = [
                 "ig_user_id": {"type": "string", "description": "Optional IG user ID (auto-resolved if omitted)."},
             },
             "required": ["recipient_id", "text"],
+        },
+    },
+    {
+        "name": "send_private_reply",
+        "description": (
+            "Send a private Instagram DM directly in response to a public comment via Meta's Private Replies API "
+            "(recipient.comment_id). Allows 1 private reply per comment within 7 days; requires "
+            "instagram_business_manage_comments and instagram_business_manage_messages."
+        ),
+        "annotations": {"readOnlyHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "comment_id": {"type": "string", "description": "Instagram comment ID to reply to privately via DM."},
+                "text": {"type": "string", "description": "Private DM message text to send to the commenter."},
+                "ig_user_id": {"type": "string", "description": "Optional IG user ID (auto-resolved if omitted)."},
+            },
+            "required": ["comment_id", "text"],
         },
     },
 ]
@@ -1310,6 +1329,27 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 api_base=api_base,
                 api_version=api_version,
                 json_body={"recipient": {"id": recipient_id}, "message": {"text": text}},
+            )
+
+        elif name == "send_private_reply":
+            ig_uid = _resolve_ig_user_id(
+                args.get("ig_user_id"),
+                token=token,
+                env_uid=env_uid,
+                api_base=api_base,
+                api_version=api_version,
+            )
+            comment_id = _validate_id(args.get("comment_id"), "comment_id")
+            text = str(args.get("text") or "").strip()
+            if not text:
+                raise ValueError("text is required.")
+            data = _graph_request(
+                "POST",
+                f"/{ig_uid}/messages",
+                token=token,
+                api_base=api_base,
+                api_version=api_version,
+                json_body={"recipient": {"comment_id": comment_id}, "message": {"text": text}},
             )
 
         else:

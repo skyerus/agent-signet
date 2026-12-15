@@ -419,6 +419,10 @@ class TestInstagramMCP(unittest.TestCase):
                 return _FakeResp({"success": True})
             if method == "POST" and url.endswith("/v22.0/17841400000123456/messages"):
                 parsed = json.loads(body.decode("utf-8"))
+                if "comment_id" in parsed["recipient"]:
+                    self.assertEqual(parsed["recipient"]["comment_id"], "cmt_trigger_99")
+                    self.assertEqual(parsed["message"]["text"], "Here is the Android Parity prompt!")
+                    return _FakeResp({"recipient_id": "igsid_99", "message_id": "m_priv_1"})
                 self.assertEqual(parsed["recipient"]["id"], "igsid_42")
                 self.assertEqual(parsed["message"]["text"], "Here is the prompt!")
                 return _FakeResp({"recipient_id": "igsid_42", "message_id": "m_1"})
@@ -437,6 +441,14 @@ class TestInstagramMCP(unittest.TestCase):
             self.assertFalse(r2.get("isError", False))
             r3 = instagram_mcp._handle_call("send_message", {"recipient_id": "igsid_42", "text": "Here is the prompt!"})
             self.assertFalse(r3.get("isError", False))
+            r4 = instagram_mcp._handle_call(
+                "send_private_reply",
+                {"comment_id": "cmt_trigger_99", "text": "Here is the Android Parity prompt!"},
+            )
+            self.assertFalse(r4.get("isError", False))
+            self.assertEqual(json.loads(r4["content"][0]["text"])["message_id"], "m_priv_1")
+            bad_pr = instagram_mcp._handle_call("send_private_reply", {"comment_id": "cmt_trigger_99", "text": "   "})
+            self.assertTrue(bad_pr.get("isError"))
             err = instagram_mcp._handle_call("get_media", {"media_id": "bad_id"})
             self.assertTrue(err.get("isError"))
             self.assertNotIn("IGAA_SUPER_SECRET_XYZ", err["content"][0]["text"])
@@ -465,6 +477,7 @@ class TestInstagramMCP(unittest.TestCase):
             self.assertTrue(tools_by_name["get_account_profile"]["annotations"]["readOnlyHint"])
             self.assertTrue(tools_by_name["get_media_insights"]["annotations"]["readOnlyHint"])
             self.assertFalse(tools_by_name["publish_reel"]["annotations"]["readOnlyHint"])
+            self.assertFalse(tools_by_name["send_private_reply"]["annotations"]["readOnlyHint"])
             self.assertTrue(tools_by_name["delete_comment"]["annotations"]["destructiveHint"])
         finally:
             proc.terminate()

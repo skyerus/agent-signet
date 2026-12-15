@@ -3,7 +3,7 @@
   "display_name": "Instagram Graph API",
   "protocol": "mcp",
   "category": "social",
-  "description": "Official Instagram API (Instagram Login on graph.instagram.com and optional Facebook Login for Business on graph.facebook.com) for profile metadata, media listing, Reel/account Insights, publishing Reels/images/carousels/stories, comments, replies, DMs, and publishing quota checks.",
+  "description": "Official Instagram API (Instagram Login on graph.instagram.com and optional Facebook Login for Business on graph.facebook.com) for profile metadata, media listing, Reel/account Insights, publishing Reels/images/carousels/stories, comments, replies, comment-triggered private replies, DMs, and publishing quota checks.",
   "auth": {
     "type": "oauth2",
     "provider": "instagram",

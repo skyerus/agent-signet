@@ -202,6 +202,7 @@ DASHBOARD_HTML = _HEAD + """
               <option value="github">GitHub (OAuth2)</option>
               <option value="freeagent">FreeAgent (OAuth2)</option>
               <option value="instagram">Instagram Graph API (OAuth2)</option>
+              <option value="youtube">YouTube Data &amp; Analytics API (OAuth2)</option>
               <option value="slack">Slack (OAuth2)</option>
               <option value="linear">Linear (OAuth2)</option>
               <option value="custom">Custom OAuth2 Provider</option>
@@ -537,6 +538,13 @@ const OAUTH_PRESETS = {
     auth: 'https://www.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1',
     token: 'https://api.instagram.com/oauth/access_token',
     scopes: 'instagram_business_basic,instagram_business_content_publish,instagram_business_manage_insights,instagram_business_manage_comments,instagram_business_manage_messages',
+    style: 'post',
+  },
+  'youtube': {
+    integ: 'youtube',
+    auth: 'https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent',
+    token: 'https://oauth2.googleapis.com/token',
+    scopes: 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/yt-analytics.readonly https://www.googleapis.com/auth/userinfo.email',
     style: 'post',
   },
   'slack': {
