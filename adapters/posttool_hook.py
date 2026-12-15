@@ -48,9 +48,20 @@ OBSERVE_CUA_TOOLS = frozenset(
         "list_windows",
         "browser_prepare",
         "browser_navigate",
+        "browser_click",
+        "browser_type",
+        "browser_select",
+        "browser_pointer",
+        "click",
+        "double_click",
+        "set_value",
+        "type_text",
+        "run_steps",
         "page",
         "zoom",
         "cua_observe",
+        "cua_browser",
+        "cua_desktop",
     }
 )
 
@@ -72,10 +83,12 @@ def _strip_browser_prefix(name: str) -> tuple[str, str]:
         "mcp__cua-driver__",
         "mcp_cua_",
         "mcp__cua__",
+        "mcp_riptide_hermes_browser_",
+        "mcp__riptide_hermes_browser__",
     ):
         if low.startswith(prefix):
             return "cua_driver", low[len(prefix) :]
-    if low == "cua_observe":
+    if low in ("cua_observe", "cua_browser", "cua_desktop"):
         return "cua_driver", low
     return "", ""
 
@@ -138,11 +151,15 @@ def _coerce_text(val: Any) -> str:
                     parts.append(txt)
         return "\n".join(parts)
     if isinstance(val, dict):
+        if isinstance(val.get("structuredContent"), dict):
+            return json.dumps(val["structuredContent"], ensure_ascii=True)
         for k in ("output", "text", "content", "result"):
             if k in val:
                 txt = _coerce_text(val[k])
                 if txt:
                     return txt
+        if any(k in val for k in ("snapshot_id", "tree_markdown", "elements", "action_refs", "browser_state", "observation", "observe")):
+            return json.dumps(val, ensure_ascii=True)
     return ""
 
 
