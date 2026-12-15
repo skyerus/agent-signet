@@ -1024,9 +1024,60 @@ class SignetStore:
             )
             self._conn.commit()
             self._agent_auth_cache.clear()
+            self._agent_grants_canon_cache.pop(agent_id, None)
             if cur.rowcount == 0:
                 return None
         return self.get_agent(agent_id)
+
+    def bulk_update_agent_grants(
+        self,
+        updates: list[tuple[str, list[dict[str, Any]]]],
+        *,
+        policy_sig_hex: str = "",
+        policy_sig_nonce: str = "",
+        policy_sig_key_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Atomically update grants (and optional owner batch seal) across multiple agents."""
+        if not updates:
+            return []
+        now = time.time()
+        seal = bool(policy_sig_hex.strip() and policy_sig_nonce.strip() and policy_sig_key_id.strip())
+        sig_clean = policy_sig_hex.strip().lower()
+        nonce_clean = policy_sig_nonce.strip()
+        key_clean = policy_sig_key_id.strip()
+        updated_ids: list[str] = []
+        with self._lock:
+            try:
+                for agent_id, grants in updates:
+                    if seal:
+                        cur = self._conn.execute(
+                            """
+                            UPDATE agents
+                            SET grants_json = ?, policy_sig_hex = ?, policy_sig_nonce = ?, policy_sig_key_id = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (json.dumps(grants), sig_clean, nonce_clean, key_clean, now, agent_id),
+                        )
+                    else:
+                        cur = self._conn.execute(
+                            "UPDATE agents SET grants_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(grants), now, agent_id),
+                        )
+                    if cur.rowcount == 0:
+                        raise KeyError(f"Agent not found: {agent_id}")
+                    updated_ids.append(agent_id)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            self._agent_auth_cache.clear()
+            for agent_id in updated_ids:
+                self._agent_grants_canon_cache.pop(agent_id, None)
+            rows = [
+                self._conn.execute("SELECT * FROM agents WHERE id = ?", (aid,)).fetchone()
+                for aid in updated_ids
+            ]
+        return [self._row_to_agent(r) for r in rows if r is not None]
 
     def revoke_agent(self, agent_id: str) -> bool:
         with self._lock:

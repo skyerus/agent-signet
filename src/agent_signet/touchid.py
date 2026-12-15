@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -453,6 +454,94 @@ def canonical_agent_policy_payload(
     ).encode("utf-8")
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_BATCH_POLICY_AGENTS = 500
+
+
+def agent_policy_leaf_sha256(
+    *,
+    agent_id: str,
+    assurance_tier: str,
+    enforce_lease: bool,
+    grants: list[dict[str, Any]],
+) -> str:
+    """Canonical SHA-256 digest binding a single agent's policy fields inside a batch seal."""
+    grants_canon = json.dumps(grants, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    grants_sha = hashlib.sha256(grants_canon.encode("utf-8")).hexdigest()
+    leaf = (
+        f"signet-policy-leaf-v1\n"
+        f"agent={agent_id}\n"
+        f"tier={assurance_tier}\n"
+        f"enforce_lease={1 if enforce_lease else 0}\n"
+        f"grants_sha256={grants_sha}"
+    ).encode("utf-8")
+    return hashlib.sha256(leaf).hexdigest()
+
+
+def canonical_batch_agent_policy_payload(
+    *,
+    entries: list[dict[str, Any]],
+    nonce: str,
+) -> tuple[bytes, str]:
+    """
+    Build a deterministic multi-agent policy seal payload signed ONCE by an Owner Touch ID / Passkey.
+    Returns `(payload_bytes, canonical_manifest)` where every agent row in the batch stays individually
+    tamper-evident against direct SQLite modification.
+    """
+    if not entries:
+        raise ValueError("Batch policy payload requires at least one agent entry.")
+    if len(entries) > _MAX_BATCH_POLICY_AGENTS:
+        raise ValueError(f"Batch policy payload exceeds max size ({_MAX_BATCH_POLICY_AGENTS}).")
+    seen: set[str] = set()
+    leaves: list[tuple[str, str]] = []
+    for entry in entries:
+        aid = str(entry.get("agent_id") or "").strip()
+        if not aid or "\n" in aid or "\r" in aid:
+            raise ValueError(f"Invalid agent_id for batch policy seal: {aid!r}")
+        if aid in seen:
+            raise ValueError(f"Duplicate agent_id in batch policy seal: {aid!r}")
+        seen.add(aid)
+        leaf = agent_policy_leaf_sha256(
+            agent_id=aid,
+            assurance_tier=str(entry.get("assurance_tier") or "isolated"),
+            enforce_lease=bool(entry.get("enforce_lease", True)),
+            grants=list(entry.get("grants") or []),
+        )
+        leaves.append((aid, leaf))
+    leaves.sort(key=lambda item: item[0])
+    manifest = "\n".join(f"{aid}:{leaf}" for aid, leaf in leaves)
+    payload = (
+        f"signet-policy-batch-v1\n"
+        f"count={len(leaves)}\n"
+        f"nonce={nonce}\n"
+        f"{manifest}"
+    ).encode("utf-8")
+    return payload, manifest
+
+
+def encode_batch_policy_seal_nonce(manifest: str, inner_nonce: str) -> str:
+    manifest_b64 = _b64url_encode(manifest.encode("utf-8"))
+    return f"batch1:{manifest_b64}|{inner_nonce}"
+
+
+def decode_batch_policy_seal_nonce(raw: str) -> tuple[str, str] | None:
+    if not raw.startswith("batch1:"):
+        return None
+    rest = raw[len("batch1:") :]
+    if "|" not in rest:
+        return None
+    manifest_b64, inner_nonce = rest.split("|", 1)
+    if not manifest_b64 or not inner_nonce:
+        return None
+    try:
+        manifest = _b64url_decode(manifest_b64).decode("utf-8")
+    except Exception:
+        return None
+    if not manifest:
+        return None
+    return manifest, inner_nonce
+
+
 def canonical_owner_admin_payload(
     *,
     action: str,
@@ -621,15 +710,53 @@ def verify_sealed_agent_policy(
     if not sig_hex or not raw_nonce:
         return False, "Agent policy row is missing an Owner Touch ID seal."
 
-    webauthn_parts = decode_webauthn_seal_nonce(raw_nonce)
-    effective_nonce = webauthn_parts[2] if webauthn_parts is not None else raw_nonce
-    payload = canonical_agent_policy_payload(
-        agent_id=str(agent["id"]),
-        assurance_tier=str(agent.get("assurance_tier") or "isolated"),
-        enforce_lease=bool(agent.get("enforce_lease", True)),
-        grants=list(agent.get("grants") or []),
-        nonce=effective_nonce,
-    )
+    batch_parts = decode_batch_policy_seal_nonce(raw_nonce)
+    if batch_parts is not None:
+        manifest, inner_nonce = batch_parts
+        lines = manifest.split("\n")
+        if not lines or len(lines) > _MAX_BATCH_POLICY_AGENTS:
+            return False, "Persisted batch agent policy manifest is malformed."
+        manifest_map: dict[str, str] = {}
+        prev_aid = ""
+        for line in lines:
+            aid, sep, leaf_hex = line.rpartition(":")
+            if not sep or not aid or not _HEX64_RE.fullmatch(leaf_hex):
+                return False, "Persisted batch agent policy manifest is malformed."
+            if prev_aid and aid <= prev_aid:
+                return False, "Persisted batch agent policy manifest is not strictly ordered."
+            prev_aid = aid
+            manifest_map[aid] = leaf_hex
+        agent_id_str = str(agent["id"])
+        expected_leaf = manifest_map.get(agent_id_str)
+        if not expected_leaf:
+            return False, "Persisted batch policy seal does not cover this agent."
+        actual_leaf = agent_policy_leaf_sha256(
+            agent_id=agent_id_str,
+            assurance_tier=str(agent.get("assurance_tier") or "isolated"),
+            enforce_lease=bool(agent.get("enforce_lease", True)),
+            grants=list(agent.get("grants") or []),
+        )
+        if not hmac.compare_digest(actual_leaf, expected_leaf):
+            return False, "Persisted agent policy signature does not match current grants/tier/lease fields (possible DB tampering)."
+        webauthn_parts = decode_webauthn_seal_nonce(inner_nonce)
+        effective_nonce = webauthn_parts[2] if webauthn_parts is not None else inner_nonce
+        payload = (
+            f"signet-policy-batch-v1\n"
+            f"count={len(lines)}\n"
+            f"nonce={effective_nonce}\n"
+            f"{manifest}"
+        ).encode("utf-8")
+    else:
+        webauthn_parts = decode_webauthn_seal_nonce(raw_nonce)
+        effective_nonce = webauthn_parts[2] if webauthn_parts is not None else raw_nonce
+        payload = canonical_agent_policy_payload(
+            agent_id=str(agent["id"]),
+            assurance_tier=str(agent.get("assurance_tier") or "isolated"),
+            enforce_lease=bool(agent.get("enforce_lease", True)),
+            grants=list(agent.get("grants") or []),
+            nonce=effective_nonce,
+        )
+
     if webauthn_parts is not None:
         auth_b64, client_b64, _ = webauthn_parts
         signed_msg, _ = _validate_webauthn_envelope(
