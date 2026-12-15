@@ -271,12 +271,22 @@ class UpstreamManager:
                     self._refresh_oauth2(acct, secrets_data)
                 except Exception:
                     pass
+            elif self._should_refresh_instagram_token(acct, secrets_data):
+                try:
+                    self._refresh_instagram_long_lived(acct, secrets_data)
+                except Exception:
+                    pass
             access_token = str(secrets_data.get("access_token") or "")
             headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
             env = {k: str(v) for k, v in secrets_data.items() if isinstance(v, (str, int, float))}
             return headers, env
 
         if auth_type == "bearer":
+            if self._should_refresh_instagram_token(acct, secrets_data):
+                try:
+                    self._refresh_instagram_long_lived(acct, secrets_data)
+                except Exception:
+                    pass
             token = str(secrets_data.get("token") or secrets_data.get("access_token") or "")
             env = {str(k): str(v) for k, v in secrets_data.items() if isinstance(v, (str, int, float))}
             if token:
@@ -358,6 +368,59 @@ class UpstreamManager:
                 provider=acct["provider"],
                 label=acct["label"],
                 auth_type="oauth2",
+                secrets_dict=secrets_data,
+                metadata=acct["metadata"],
+            )
+
+    @staticmethod
+    def _should_refresh_instagram_token(acct: dict[str, Any], secrets_data: dict[str, Any], *, now: float | None = None) -> bool:
+        """Check Meta's 24h-minimum / 60-day-window refresh rule for Instagram long-lived tokens."""
+        is_ig = (
+            str(acct.get("provider") or "").strip().lower() == "instagram"
+            or str(secrets_data.get("token_refresh_style") or "").strip() == "instagram_long_lived"
+        )
+        if not is_ig:
+            return False
+        token = str(secrets_data.get("access_token") or secrets_data.get("token") or "").strip()
+        if not token or token.startswith("{") or token.startswith("EAA"):
+            return False
+        ts = time.time() if now is None else now
+        issued_at = float(secrets_data.get("issued_at") or 0)
+        expires_at = float(secrets_data.get("expires_at") or 0)
+        if issued_at and (ts - issued_at) < 86400.0:
+            return False
+        if expires_at and ts >= expires_at:
+            return False
+        if expires_at and (expires_at - ts) <= 14.0 * 86400.0:
+            return True
+        if issued_at and (ts - issued_at) >= 30.0 * 86400.0:
+            return True
+        return False
+
+    def _refresh_instagram_long_lived(self, acct: dict[str, Any], secrets_data: dict[str, Any]) -> None:
+        token = str(secrets_data.get("access_token") or secrets_data.get("token") or "").strip()
+        if not token:
+            return
+        qs = urllib.parse.urlencode({"grant_type": "ig_refresh_token", "access_token": token})
+        url = f"https://graph.instagram.com/refresh_access_token?{qs}"
+        headers = {"Accept": "application/json", "User-Agent": "Agent-Signet/0.1"}
+        resp = self._http_pool.request(url, method="GET", headers=headers, timeout=15)
+        refreshed = json.loads(resp.body.decode("utf-8"))
+        new_token = str(refreshed.get("access_token") or "").strip()
+        if new_token:
+            now_ts = time.time()
+            expires_in = float(refreshed.get("expires_in") or (60.0 * 86400.0))
+            secrets_data["access_token"] = new_token
+            if "token" in secrets_data or acct.get("auth_type") == "bearer":
+                secrets_data["token"] = new_token
+            secrets_data["issued_at"] = now_ts
+            secrets_data["expires_at"] = now_ts + max(3600.0, expires_in - 60.0)
+            secrets_data["token_refresh_style"] = "instagram_long_lived"
+            self._store.upsert_account(
+                account_id=acct["id"],
+                provider=acct["provider"],
+                label=acct["label"],
+                auth_type=str(acct.get("auth_type") or "oauth2"),
                 secrets_dict=secrets_data,
                 metadata=acct["metadata"],
             )

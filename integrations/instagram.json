@@ -1,0 +1,26 @@
+{
+  "id": "instagram",
+  "display_name": "Instagram Graph API",
+  "protocol": "mcp",
+  "category": "social",
+  "description": "Official Instagram API (Instagram Login on graph.instagram.com and optional Facebook Login for Business on graph.facebook.com) for profile metadata, media listing, Reel/account Insights, publishing Reels/images/carousels/stories, comments, replies, DMs, and publishing quota checks.",
+  "auth": {
+    "type": "oauth2",
+    "provider": "instagram",
+    "auth_url": "https://www.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1",
+    "token_url": "https://api.instagram.com/oauth/access_token",
+    "scopes": [
+      "instagram_business_basic",
+      "instagram_business_content_publish",
+      "instagram_business_manage_insights",
+      "instagram_business_manage_comments",
+      "instagram_business_manage_messages"
+    ]
+  },
+  "default_transport": {
+    "type": "stdio",
+    "command": "python3",
+    "args": ["-m", "agent_signet.servers.instagram_mcp"]
+  },
+  "plain_english_guidance": "Allow read-only Instagram inspection (account profile, media list, media/Reel insights, account insights, publishing quota, container status, comments, replies, and DM inbox threads/messages) freely. Require explicit user confirmation on the exact account, media, caption, and timing before publishing Reels/images/carousels/stories, posting or hiding/deleting comments, or sending DMs."
+}
