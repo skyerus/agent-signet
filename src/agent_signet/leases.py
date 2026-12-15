@@ -213,6 +213,7 @@ class ExecutionContextStore:
         *,
         conversation_id: str = "",
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
         ttl_seconds: float | None = None,
@@ -223,6 +224,7 @@ class ExecutionContextStore:
             "user_messages": clean,
             "conversation_id": str(conversation_id or "").strip(),
             "user_images": list(user_images) if user_images else [],
+            "user_audio": list(user_audio) if user_audio else [],
             "preceding_assistant_proposal": str(preceding_assistant_proposal or "").strip()[:1600],
             "trusted_user_rules": [str(r).strip() for r in (trusted_user_rules or []) if str(r).strip()],
         }
@@ -265,6 +267,7 @@ class ExecutionContextStore:
                     "user_messages": [],
                     "conversation_id": "",
                     "user_images": [],
+                    "user_audio": [],
                     "preceding_assistant_proposal": "",
                     "trusted_user_rules": [],
                 }
@@ -277,6 +280,7 @@ class ExecutionContextStore:
                 "user_messages": list(ctx.get("user_messages") or []),
                 "conversation_id": str(ctx.get("conversation_id") or ""),
                 "user_images": list(ctx.get("user_images") or []),
+                "user_audio": list(ctx.get("user_audio") or []),
                 "preceding_assistant_proposal": str(ctx.get("preceding_assistant_proposal") or ""),
                 "trusted_user_rules": list(ctx.get("trusted_user_rules") or []),
             }
@@ -319,12 +323,20 @@ class ImageBlobCache:
     so the hook transparently re-uploads once (100% fail-closed).
     """
 
-    def __init__(self, max_items: int = 64, ttl_seconds: float = 3600.0) -> None:
+    def __init__(
+        self,
+        max_items: int = 64,
+        ttl_seconds: float = 3600.0,
+        *,
+        allowed_prefixes: tuple[str, ...] = ("image/",),
+        instance_id: str | None = None,
+    ) -> None:
         self._max_items = max_items
         self._ttl = ttl_seconds
+        self._allowed_prefixes = tuple(str(p).strip().lower() for p in allowed_prefixes if str(p).strip()) or ("image/",)
         self._lock = threading.Lock()
         self._blobs: OrderedDict[str, tuple[float, dict[str, str]]] = OrderedDict()
-        self.instance_id: str = secrets.token_hex(8)
+        self.instance_id: str = str(instance_id).strip() if instance_id else secrets.token_hex(8)
 
     def _prune_locked(self, now: float) -> None:
         # OrderedDict is kept in access/insertion order, so check head first
@@ -335,22 +347,36 @@ class ImageBlobCache:
             else:
                 break
 
-    @staticmethod
-    def _prepare_inline_images(images: list[dict[str, str]] | None) -> list[tuple[str, dict[str, str]]]:
-        """Decode and hash inline images outside the cache lock."""
+    def _prepare_inline_images(self, images: list[dict[str, str]] | None) -> list[tuple[str, dict[str, str]]]:
+        """Decode and hash inline media blobs outside the cache lock."""
         if not images:
             return []
         prepared: list[tuple[str, dict[str, str]]] = []
         for item in images:
             if not isinstance(item, dict):
                 continue
-            mime = str(item.get("mime_type") or "").strip().lower()
+            mime = str(item.get("mime_type") or item.get("mimeType") or "").split(";", 1)[0].strip().lower()
             data = str(item.get("data") or "").strip()
-            if not mime.startswith("image/") or not data:
+            if not data or not any(mime.startswith(pref) for pref in self._allowed_prefixes):
                 continue
             digest = compute_image_sha256(data)
             prepared.append((digest, {"mime_type": mime, "data": data}))
         return prepared
+
+    def get_blob(self, digest: str) -> dict[str, str] | None:
+        """Fetch a single cached media blob by SHA-256 digest without modifying missing state."""
+        h = str(digest or "").strip().lower()
+        if not h:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._blobs.get(h)
+            if entry is None or entry[0] <= now:
+                self._blobs.pop(h, None)
+                return None
+            self._blobs.move_to_end(h)
+            return dict(entry[1])
 
     def put_images(self, images: list[dict[str, str]] | None) -> list[str]:
         """Store images by SHA-256 and return their digests."""
@@ -422,6 +448,9 @@ class ImageBlobCache:
 
         all_cached = list(dict.fromkeys([*(r for r in (image_refs or []) if str(r).strip().lower() in seen), *uploaded_hashes]))
         return resolved, all_cached, missing
+
+
+MediaBlobCache = ImageBlobCache
 
 
 class CronRunCounter:

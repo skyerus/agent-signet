@@ -105,25 +105,95 @@ def _read_codex_session_source(transcript_path: str, session_id: str) -> tuple[s
         return "", ""
 
 
-def _read_antigravity_user_messages(transcript_path: str) -> list[str]:
+def _read_antigravity_user_context(transcript_path: str) -> tuple[list[str], list[dict[str, Any]]]:
     if not transcript_path:
-        return []
+        return [], []
     path = Path(transcript_path).expanduser()
     if path.name == "transcript.jsonl":
         full_sibling = path.with_name("transcript_full.jsonl")
         if full_sibling.is_file():
             path = full_sibling
     if not path.is_file():
-        return []
+        return [], []
     root_dir = str(Path(__file__).resolve().parents[1])
     if root_dir not in sys.path:
         sys.path.insert(0, root_dir)
-    from adapters.pretool_hook import extract_trusted_user_messages
+    from adapters.pretool_hook import extract_trusted_context_bundle
 
-    return extract_trusted_user_messages(str(path), max_messages=60, anchor_first=4)
+    msgs, media_items, _ = extract_trusted_context_bundle(
+        str(path), max_messages=60, anchor_first=4, max_images=0, max_audio=3
+    )
+    return msgs, media_items
 
 
-def process_event(payload: dict[str, Any], *, hub_url: str, token: str) -> dict[str, Any]:
+def _read_antigravity_user_messages(transcript_path: str) -> list[str]:
+    msgs, _ = _read_antigravity_user_context(transcript_path)
+    return msgs
+
+
+def _prewarm_local_guard_audio(guard_url: str, audio_items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Send trusted audio blobs/refs to Local Guard `/v1/guard/prewarm-audio` (non-blocking 202)."""
+    target = guard_url.rstrip("/")
+    if not target or not audio_items:
+        return {}
+    root_dir = str(Path(__file__).resolve().parents[1])
+    if root_dir not in sys.path:
+        sys.path.insert(0, root_dir)
+    from adapters.pretool_hook import (
+        _load_hook_cache,
+        _prepare_audio_payload,
+        _record_server_cached_media,
+        _save_hook_cache,
+    )
+
+    cache = _load_hook_cache()
+    inline_aud, aud_refs, cache_dirty = _prepare_audio_payload(audio_items, target, cache)
+    if not inline_aud and not aud_refs:
+        if cache_dirty:
+            _save_hook_cache(cache)
+        return {}
+
+    def _send(auds: list[dict[str, str]], arefs: list[str]) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if auds:
+            body["user_audio"] = auds
+        if arefs:
+            body["user_audio_refs"] = arefs
+        req = urllib.request.Request(
+            f"{target}/v1/guard/prewarm-audio",
+            data=json.dumps(body, ensure_ascii=True).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        res = _send(inline_aud, aud_refs)
+        missing = res.get("missing_audio")
+        if isinstance(missing, list) and missing:
+            retry_aud, retry_refs, retry_dirty = _prepare_audio_payload(
+                audio_items, target, cache, force_hashes={str(h).lower() for h in missing}
+            )
+            cache_dirty = cache_dirty or retry_dirty
+            res = _send(retry_aud, retry_refs)
+        if _record_server_cached_media(target, res, cache):
+            cache_dirty = True
+    except Exception:
+        res = {}
+    if cache_dirty:
+        _save_hook_cache(cache)
+    return res
+
+
+def process_event(
+    payload: dict[str, Any],
+    *,
+    hub_url: str,
+    token: str,
+    guard_url: str = "",
+    has_host_key: bool = True,
+) -> dict[str, Any]:
     """Handle one Codex or Antigravity lifecycle event. Returns status dict."""
     event = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip()
     harness = _env("SIGNET_HARNESS", "AGENT_HUB_HARNESS").lower()
@@ -133,12 +203,28 @@ def process_event(payload: dict[str, Any], *, hub_url: str, token: str) -> dict[
     session_id = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "").strip()
     turn_id = str(payload.get("turn_id") or payload.get("turnId") or "").strip()
     transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+    effective_guard_url = (guard_url or _env("SIGNET_GUARD_URL")).rstrip("/")
 
     if not session_id:
         return {"skipped": "missing_session_id"}
 
     if event == "Stop":
+        if not has_host_key or not token:
+            return {"skipped": "no_hub_signer"}
         return _post_signed(hub_url, "/v1/intent/close-turn", token, {"session_id": session_id, "turn_id": turn_id})
+
+    root_dir = str(Path(__file__).resolve().parents[1])
+    if root_dir not in sys.path:
+        sys.path.insert(0, root_dir)
+    from adapters.pretool_hook import (
+        _extract_t3_audio_attachments,
+        _extract_user_envelope,
+        _is_audio_mime,
+        _load_hook_cache,
+        _prepare_audio_payload,
+        _record_server_cached_media,
+        _save_hook_cache,
+    )
 
     # Antigravity PreInvocation
     if harness == "antigravity" or event == "PreInvocation":
@@ -149,6 +235,8 @@ def process_event(payload: dict[str, Any], *, hub_url: str, token: str) -> dict[
             or ""
         ).strip()
         if root_id and root_id != session_id:
+            if not has_host_key or not token:
+                return {"skipped": "subagent_no_hub_signer"}
             return _post_signed(
                 hub_url,
                 "/v1/intent/link-subagent",
@@ -156,36 +244,53 @@ def process_event(payload: dict[str, Any], *, hub_url: str, token: str) -> dict[
                 {"session_id": session_id, "root_session_id": root_id, "harness": "antigravity"},
             )
 
-        msgs = _read_antigravity_user_messages(transcript_path)
+        msgs, media_items = _read_antigravity_user_context(transcript_path)
         raw_last = str(payload.get("lastUserInput") or "").strip()
         if raw_last:
-            root_dir = str(Path(__file__).resolve().parents[1])
-            if root_dir not in sys.path:
-                sys.path.insert(0, root_dir)
-            from adapters.pretool_hook import _extract_user_envelope
-
             cleaned_last = _extract_user_envelope(raw_last)
             if cleaned_last and (not msgs or msgs[-1] != cleaned_last):
                 msgs.append(cleaned_last)
-        if not msgs:
+            if cleaned_last and not any(_is_audio_mime(m.get("mime_type") or m.get("mimeType") or "") for m in media_items):
+                media_items.extend(_extract_t3_audio_attachments(cleaned_last))
+
+        audio_items = [m for m in media_items if isinstance(m, dict) and _is_audio_mime(m.get("mime_type") or m.get("mimeType") or "")]
+        prewarm_res: dict[str, Any] = {}
+        if audio_items and effective_guard_url:
+            prewarm_res = _prewarm_local_guard_audio(effective_guard_url, audio_items)
+
+        if not has_host_key or not token:
+            return {"prewarm": prewarm_res} if prewarm_res else {"skipped": "no_hub_signer"}
+        if not msgs and not audio_items:
             return {"skipped": "no_user_messages"}
+
+        hub_cache = _load_hook_cache() if audio_items else {}
+        hub_cache_dirty = False
+        inline_aud: list[dict[str, str]] = []
+        aud_refs: list[str] = []
+        if audio_items:
+            inline_aud, aud_refs, hub_cache_dirty = _prepare_audio_payload(audio_items, hub_url.rstrip("/"), hub_cache)
 
         # Append monotonically; Hub deduplicates identical trailing entries on repeated invocations.
         inv_num = payload.get("invocationNum")
-        effective_turn = turn_id or f"inv-{len(msgs)}"
-        return _post_signed(
-            hub_url,
-            "/v1/intent/append",
-            token,
-            {
-                "session_id": session_id,
-                "turn_id": effective_turn,
-                "prompts": msgs,
-                "source": "user_explicit",
-                "harness": "antigravity",
-                "invocation_num": inv_num,
-            },
-        )
+        effective_turn = turn_id or f"inv-{max(len(msgs), 1)}"
+        req_body: dict[str, Any] = {
+            "session_id": session_id,
+            "turn_id": effective_turn,
+            "prompts": msgs,
+            "source": "user_explicit",
+            "harness": "antigravity",
+            "invocation_num": inv_num,
+        }
+        if inline_aud:
+            req_body["user_audio"] = inline_aud
+        if aud_refs:
+            req_body["user_audio_refs"] = aud_refs
+        res = _post_signed(hub_url, "/v1/intent/append", token, req_body)
+        if audio_items and _record_server_cached_media(hub_url.rstrip("/"), res, hub_cache):
+            hub_cache_dirty = True
+        if hub_cache_dirty:
+            _save_hook_cache(hub_cache)
+        return res
 
     # Codex UserPromptSubmit
     if event == "UserPromptSubmit" or harness == "codex":
@@ -197,20 +302,37 @@ def process_event(payload: dict[str, Any], *, hub_url: str, token: str) -> dict[
             return {"rejected": f"non_human_source:{sess_source}"}
 
         raw_prompt = str(payload.get("prompt") or payload.get("user_prompt") or payload.get("input") or "").strip()
-        if not raw_prompt:
+        audio_items = _extract_t3_audio_attachments(raw_prompt) if raw_prompt else []
+        prewarm_res = _prewarm_local_guard_audio(effective_guard_url, audio_items) if (audio_items and effective_guard_url) else {}
+
+        if not has_host_key or not token:
+            return {"prewarm": prewarm_res} if prewarm_res else {"skipped": "no_hub_signer"}
+        if not raw_prompt and not audio_items:
             return {"skipped": "empty_prompt"}
-        return _post_signed(
-            hub_url,
-            "/v1/intent/append",
-            token,
-            {
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "text": raw_prompt,
-                "source": sess_source or "cli",
-                "harness": "codex",
-            },
-        )
+
+        hub_cache = _load_hook_cache() if audio_items else {}
+        hub_cache_dirty = False
+        inline_aud = []
+        aud_refs = []
+        if audio_items:
+            inline_aud, aud_refs, hub_cache_dirty = _prepare_audio_payload(audio_items, hub_url.rstrip("/"), hub_cache)
+        req_body = {
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "text": raw_prompt,
+            "source": sess_source or "cli",
+            "harness": "codex",
+        }
+        if inline_aud:
+            req_body["user_audio"] = inline_aud
+        if aud_refs:
+            req_body["user_audio_refs"] = aud_refs
+        res = _post_signed(hub_url, "/v1/intent/append", token, req_body)
+        if audio_items and _record_server_cached_media(hub_url.rstrip("/"), res, hub_cache):
+            hub_cache_dirty = True
+        if hub_cache_dirty:
+            _save_hook_cache(hub_cache)
+        return res
 
     return {"skipped": f"unhandled_event:{event}"}
 
@@ -218,12 +340,14 @@ def process_event(payload: dict[str, Any], *, hub_url: str, token: str) -> dict[
 def _apply_cli_overrides(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--hub-url", default="")
+    parser.add_argument("--guard-url", default="")
     parser.add_argument("--keychain", default="")
     parser.add_argument("--token-file", default="")
     parser.add_argument("--host-key-file", default="")
     ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
     mapping = {
         "SIGNET_URL": ns.hub_url,
+        "SIGNET_GUARD_URL": ns.guard_url,
         "SIGNET_TOKEN_KEYCHAIN": ns.keychain,
         "SIGNET_TOKEN_FILE": ns.token_file,
         "SIGNET_HOST_KEY_FILE": ns.host_key_file,
@@ -238,7 +362,9 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("SIGNET_DISABLED") == "1" or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1":
         print("{}")
         return 0
-    if not os.environ.get("SIGNET_HOST_KEY_FILE"):
+    has_host_key = bool(os.environ.get("SIGNET_HOST_KEY_FILE"))
+    guard_url = _env("SIGNET_GUARD_URL")
+    if not has_host_key and not guard_url:
         print("{}")
         return 0
 
@@ -261,13 +387,13 @@ def main(argv: list[str] | None = None) -> int:
         print("{}")
         return 0
 
-    token = _resolve_hub_token()
-    if not token:
+    token = _resolve_hub_token() if has_host_key else ""
+    if not token and not guard_url:
         print("{}")
         return 0
     hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787")
     try:
-        process_event(payload, hub_url=hub_url, token=token)
+        process_event(payload, hub_url=hub_url, token=token, guard_url=guard_url, has_host_key=has_host_key)
     except Exception:
         # Observer hooks must never crash or corrupt the harness turn; Hub enforces fail-closed at write time.
         pass

@@ -27,6 +27,7 @@ from .browser import (
     HAS_PIL, BrowserJudgeEngine, is_observation, normalize_browser_action,
     parse_a11y_snapshot, parse_cua_observation, parse_pages_list,
 )
+from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber
 from .crypto import SecretBox, hash_token, load_or_create_master_key
 from .drive_downloads import (
     DRIVE_DOWNLOAD_PATH_PREFIX,
@@ -198,6 +199,13 @@ class SignetContext:
         self.exec_contexts = ExecutionContextStore(default_ttl_seconds=90.0)
         self.cron_runs = CronRunCounter(window_seconds=3600.0)
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
+        self.audio_cache = ImageBlobCache(
+            max_items=32,
+            ttl_seconds=3600.0,
+            allowed_prefixes=("audio/",),
+            instance_id=self.image_cache.instance_id,
+        )
+        self.audio_transcripts = AudioTranscriptCache(max_items=128, ttl_seconds=3600.0)
 
         if judge_config is not None:
             resolved_judge = judge_config
@@ -321,7 +329,31 @@ class SignetContext:
         self.store.set_setting("judge_config", new_cfg.to_public_dict())
         return new_cfg
 
+    def prewarm_audio(self, user_audio: list[dict[str, str]] | None) -> int:
+        """Asynchronously transcribe trusted voice attachments into the Hub's ephemeral SHA-256 cache."""
+        if not user_audio:
+            return 0
+        return self.audio_transcripts.prewarm_async(user_audio, build_audio_transcriber(self.judge))
+
+    def resolve_audio_context(
+        self,
+        user_messages: list[str],
+        user_audio: list[dict[str, str]] | None,
+        *,
+        pre_resolved_audio_refs: list[str] | None = None,
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        if not user_audio and not pre_resolved_audio_refs:
+            return user_messages, []
+        return self.audio_transcripts.resolve_audio_messages(
+            user_messages,
+            user_audio,
+            build_audio_transcriber(self.judge),
+            pre_resolved_refs=pre_resolved_audio_refs,
+            timeout_seconds=max(float(self.judge.config.timeout_seconds or 25.0), 15.0),
+        )
+
     def close(self) -> None:
+        self.audio_transcripts.close()
         self._tools_pool.shutdown(wait=False)
         self.judge.close()
         self.upstreams.shutdown()
@@ -1654,7 +1686,72 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 body = {"scope_key": body.get("scope_key")}
             messages = body.get("user_messages")
             user_messages = [m for m in messages if isinstance(m, str) and m.strip()] if isinstance(messages, list) else []
-            if not user_messages and not is_observation(normalize_browser_action(tool_name, tool_args)):
+            raw_uimgs = body.get("user_images")
+            inline_uimgs = [i for i in raw_uimgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_uimgs, list) else []
+            raw_urefs = body.get("user_image_refs")
+            urefs = [str(r).strip().lower() for r in raw_urefs if str(r or "").strip()] if isinstance(raw_urefs, list) else []
+            cached_image_hashes: list[str] = []
+            user_images: list[dict[str, str]] | None = None
+            if proof_nonce and (inline_uimgs or urefs):
+                resolved_uimgs, cached_image_hashes, missing_refs = ctx.image_cache.resolve_and_merge(inline_uimgs, urefs)
+                if missing_refs:
+                    self._send_json(
+                        200,
+                        {
+                            "decision": "ask",
+                            "stage": "image_cache_miss",
+                            "needs_images": missing_refs,
+                            "server_instance_id": ctx.image_cache.instance_id,
+                            "reason": "Re-uploading uncached user images.",
+                        },
+                    )
+                    return
+                user_images = resolved_uimgs or None
+
+            raw_uaud = body.get("user_audio")
+            inline_uaud = [
+                a for a in (raw_uaud[:4] if isinstance(raw_uaud, list) else [])
+                if isinstance(a, dict) and isinstance(a.get("data"), str) and 0 < len(a["data"]) <= 24 * 1024 * 1024
+            ]
+            raw_arefs = body.get("user_audio_refs")
+            arefs = [
+                str(r).strip().lower()
+                for r in (raw_arefs[:8] if isinstance(raw_arefs, list) else [])
+                if str(r or "").strip()
+            ]
+            cached_audio_hashes: list[str] = []
+            pre_resolved_audio_refs: list[str] = []
+            user_audio: list[dict[str, str]] | None = None
+            if proof_nonce and (inline_uaud or arefs):
+                resolved_uaud, cached_audio_hashes, missing_audio = ctx.audio_cache.resolve_and_merge(inline_uaud, arefs)
+                still_missing_audio: list[str] = []
+                for mh in missing_audio:
+                    if ctx.audio_transcripts.has_or_inflight(mh):
+                        pre_resolved_audio_refs.append(mh)
+                        if mh not in cached_audio_hashes:
+                            cached_audio_hashes.append(mh)
+                    else:
+                        still_missing_audio.append(mh)
+                if still_missing_audio:
+                    self._send_json(
+                        200,
+                        {
+                            "decision": "ask",
+                            "stage": "audio_cache_miss",
+                            "needs_audio": still_missing_audio,
+                            "server_instance_id": ctx.image_cache.instance_id,
+                            "reason": "Re-uploading uncached user audio.",
+                        },
+                    )
+                    return
+                user_audio = resolved_uaud or None
+
+            user_messages, untranscribed_audio = ctx.resolve_audio_context(
+                user_messages,
+                user_audio,
+                pre_resolved_audio_refs=pre_resolved_audio_refs or None,
+            )
+            if not user_messages and not untranscribed_audio and not is_observation(normalize_browser_action(tool_name, tool_args)):
                 self._reject_intent(agent["id"], "browser:" + tool_name, "An authenticated user request is required.")
                 return
             client_rules = normalize_trusted_rules(body.get("trusted_user_rules"))
@@ -1670,6 +1767,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 scope_key=scope_key,
                 inline_observation=inline_obs,
                 trusted_user_rules=merged_rules or None,
+                user_images=user_images,
+                user_audio=untranscribed_audio or None,
             )
             raw_decision = str(result.get("decision") or "ask")
             decision = "allow" if raw_decision in ("allow", "auto_approve") else raw_decision
@@ -1699,19 +1798,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 )
             latency = int((time.monotonic() - t0) * 1000)
             ctx.store.record_audit(agent["id"], "browser_evaluate", f"browser:{tool_name}", decision, reason, stage, latency, tool_args)
-            self._send_json(
-                200,
-                {
-                    "decision": decision,
-                    "stage": stage,
-                    "reason": reason,
-                    "latency_ms": latency,
-                    "capture_sha256": capture_sha256,
-                    "lease_ttl_seconds": lease_ttl if decision == "allow" else 0,
-                    "used_vision": bool(result.get("used_vision")),
-                    "grounded_url": str(result.get("grounded_url") or ""),
-                },
-            )
+            resp_payload: dict[str, Any] = {
+                "decision": decision,
+                "stage": stage,
+                "reason": reason,
+                "latency_ms": latency,
+                "capture_sha256": capture_sha256,
+                "lease_ttl_seconds": lease_ttl if decision == "allow" else 0,
+                "used_vision": bool(result.get("used_vision")),
+                "grounded_url": str(result.get("grounded_url") or ""),
+            }
+            if cached_image_hashes:
+                resp_payload["cached_image_hashes"] = cached_image_hashes
+            if cached_audio_hashes:
+                resp_payload["cached_audio_hashes"] = cached_audio_hashes
+            if cached_image_hashes or cached_audio_hashes:
+                resp_payload["server_instance_id"] = ctx.image_cache.instance_id
+            self._send_json(200, resp_payload)
 
         def _handle_browser_verify_lease(self) -> None:
             agent = self._require_agent()
@@ -1904,7 +2007,26 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             harness = str(body.get("harness") or "").strip()
             raw_client_seq = body.get("client_seq")
             client_seq = int(raw_client_seq) if isinstance(raw_client_seq, int) and not isinstance(raw_client_seq, bool) else None
-            raw_media = body.get("media_refs") if isinstance(body.get("media_refs"), list) else []
+            raw_media = [str(r).strip().lower() for r in (body.get("media_refs") or []) if str(r or "").strip()] if isinstance(body.get("media_refs"), list) else []
+            raw_uaud = body.get("user_audio")
+            inline_uaud = [
+                a for a in (raw_uaud[:4] if isinstance(raw_uaud, list) else [])
+                if isinstance(a, dict) and isinstance(a.get("data"), str) and 0 < len(a["data"]) <= 24 * 1024 * 1024
+            ]
+            raw_arefs = body.get("user_audio_refs")
+            arefs = [
+                str(r).strip().lower()
+                for r in (raw_arefs[:8] if isinstance(raw_arefs, list) else [])
+                if str(r or "").strip()
+            ]
+            cached_audio_hashes: list[str] = []
+            if inline_uaud or arefs:
+                resolved_uaud, cached_audio_hashes, _ = ctx.audio_cache.resolve_and_merge(inline_uaud, arefs)
+                if resolved_uaud:
+                    ctx.prewarm_audio(resolved_uaud)
+                for h in cached_audio_hashes:
+                    if h not in raw_media:
+                        raw_media.append(h)
 
             raw_prompts = body.get("prompts")
             texts: list[str] = []
@@ -1914,6 +2036,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 single = str(body.get("text") or body.get("prompt") or "").strip()
                 if single:
                     texts = [single]
+
+            if not texts and cached_audio_hashes:
+                texts = ["[Voice attachment]"]
 
             if not session_id or not texts:
                 self._send_json(400, {"error": "session_id and non-empty text/prompts are required."})
@@ -1939,16 +2064,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             assert last_entry is not None
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "session_id": session_id,
-                    "appended": appended,
-                    "seq": last_entry.seq,
-                    "chain_head": last_entry.entry_hash,
-                },
-            )
+            append_resp: dict[str, Any] = {
+                "ok": True,
+                "session_id": session_id,
+                "appended": appended,
+                "seq": last_entry.seq,
+                "chain_head": last_entry.entry_hash,
+            }
+            if cached_audio_hashes:
+                append_resp["cached_audio_hashes"] = cached_audio_hashes
+                append_resp["server_instance_id"] = ctx.image_cache.instance_id
+            self._send_json(200, append_resp)
 
         def _handle_intent_close_turn(self) -> None:
             """Close an active turn window in the Hub ledger once the turn completes."""
@@ -2125,9 +2251,51 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             else:
                 user_images = None
 
+            raw_uaud = body.get("user_audio")
+            inline_uaud = [
+                a for a in (raw_uaud[:4] if isinstance(raw_uaud, list) else [])
+                if isinstance(a, dict) and isinstance(a.get("data"), str) and 0 < len(a["data"]) <= 24 * 1024 * 1024
+            ]
+            raw_arefs = body.get("user_audio_refs")
+            arefs = [
+                str(r).strip().lower()
+                for r in (raw_arefs[:8] if isinstance(raw_arefs, list) else [])
+                if str(r or "").strip()
+            ]
+            cached_audio_hashes: list[str] = []
+            pre_resolved_audio_refs: list[str] = []
+            if inline_uaud or arefs:
+                resolved_uaud, cached_audio_hashes, missing_audio = ctx.audio_cache.resolve_and_merge(inline_uaud, arefs)
+                still_missing_audio: list[str] = []
+                for mh in missing_audio:
+                    if ctx.audio_transcripts.has_or_inflight(mh):
+                        pre_resolved_audio_refs.append(mh)
+                        if mh not in cached_audio_hashes:
+                            cached_audio_hashes.append(mh)
+                    else:
+                        still_missing_audio.append(mh)
+                if still_missing_audio:
+                    self._send_json(
+                        200,
+                        {
+                            "decision": "ask",
+                            "tier": "audio_cache_miss",
+                            "needs_audio": still_missing_audio,
+                            "server_instance_id": ctx.image_cache.instance_id,
+                            "reason": "Re-uploading uncached user audio.",
+                        },
+                    )
+                    return
+                user_audio: list[dict[str, str]] | None = resolved_uaud or None
+            else:
+                user_audio = None
+
             def _with_img_meta(resp_dict: dict[str, Any]) -> dict[str, Any]:
                 if cached_image_hashes:
                     resp_dict["cached_image_hashes"] = cached_image_hashes
+                if cached_audio_hashes:
+                    resp_dict["cached_audio_hashes"] = cached_audio_hashes
+                if cached_image_hashes or cached_audio_hashes:
                     resp_dict["server_instance_id"] = ctx.image_cache.instance_id
                 return resp_dict
 
@@ -2164,6 +2332,12 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 code_str = str(tool_args.get("code") or "")
                 exec_id = execution_id or hashlib.sha256(code_str.encode("utf-8")).hexdigest()[:32]
+                if user_audio:
+                    ctx.prewarm_audio(user_audio)
+                if pre_resolved_audio_refs:
+                    user_messages, _ = ctx.resolve_audio_context(
+                        user_messages, None, pre_resolved_audio_refs=pre_resolved_audio_refs
+                    )
                 if not user_messages and conversation_id:
                     ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
                     if ledger_ctx and ledger_ctx["user_messages"]:
@@ -2179,6 +2353,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     user_messages,
                     conversation_id=conversation_id,
                     user_images=user_images,
+                    user_audio=user_audio,
                     preceding_assistant_proposal=preceding_assistant_proposal,
                     trusted_user_rules=trusted_user_rules,
                     ttl_seconds=ctx_ttl,
@@ -2207,32 +2382,35 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             # Only a signed bridge can claim a registration. Never mix nested
             # request fields with the user's original context.
             ledger_closed_turn = False
+            ledger_media_refs: list[str] = []
             if execution_id.startswith("box:"):
                 box_session_id = execution_id[4:].strip()
                 ledger_open = ctx.ledger.get_session_context(agent["id"], box_session_id, require_open_turn=True)
                 if ledger_open:
                     user_messages = list(ledger_open["user_messages"])
                     conversation_id = ledger_open["session_id"]
+                    ledger_media_refs = list(ledger_open.get("media_refs") or [])
                 else:
                     # Distinguish closed turn from unknown session for clear diagnostics
                     if ctx.ledger.get_session_context(agent["id"], box_session_id, require_open_turn=False):
                         ledger_closed_turn = True
                     user_messages = []
                     conversation_id = box_session_id
-            elif execution_id or (conversation_id and not user_messages):
+            elif execution_id or (conversation_id and not user_messages and not user_audio and not pre_resolved_audio_refs):
                 run_id = str(body.get("run_id") or proof_nonce)
                 exec_ctx = ctx.exec_contexts.get_context(
                     agent["id"], execution_id or f"turn:{conversation_id}",
                     run_id=run_id, conversation_id=conversation_id,
                 )
                 # A Codex/Antigravity ticket must never fall back to a different turn's context.
-                if not exec_ctx["user_messages"] and conversation_id and execution_id and not execution_id.startswith("call:"):
+                if not exec_ctx["user_messages"] and not exec_ctx.get("user_audio") and conversation_id and execution_id and not execution_id.startswith("call:"):
                     exec_ctx = ctx.exec_contexts.get_context(
                         agent["id"], f"turn:{conversation_id}", run_id=run_id, conversation_id=conversation_id,
                     )
                 user_messages = exec_ctx["user_messages"]
                 conversation_id = exec_ctx["conversation_id"] or conversation_id
                 user_images = exec_ctx["user_images"] or None
+                user_audio = exec_ctx.get("user_audio") or None
                 preceding_assistant_proposal = exec_ctx["preceding_assistant_proposal"]
                 trusted_user_rules = normalize_trusted_rules(exec_ctx["trusted_user_rules"])
 
@@ -2244,6 +2422,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if ledger_ctx and ledger_ctx["user_messages"]:
                     user_messages = list(ledger_ctx["user_messages"])
                     conversation_id = ledger_ctx["session_id"]
+                    ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
+
+            if ledger_media_refs:
+                merged_audio = list(user_audio or [])
+                for ref in ledger_media_refs:
+                    blob = ctx.audio_cache.get_blob(ref)
+                    if blob is not None:
+                        merged_audio.append(blob)
+                    elif ctx.audio_transcripts.has_or_inflight(ref) and ref not in pre_resolved_audio_refs:
+                        pre_resolved_audio_refs.append(ref)
+                user_audio = merged_audio or None
 
             parsed_addr = parse_tool_address(tool_name)
             if parsed_addr.integration == "peer":
@@ -2400,9 +2589,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ]
                 preceding_assistant_proposal = ""
                 user_images = None
+                user_audio = None
+                pre_resolved_audio_refs = []
                 trusted_user_rules = []
 
-            if not proof_nonce or not user_messages:
+            untranscribed_audio: list[dict[str, str]] = []
+            if proof_nonce and active_cron_mandate is None and (user_audio or pre_resolved_audio_refs):
+                user_messages, untranscribed_audio = ctx.resolve_audio_context(
+                    user_messages,
+                    user_audio,
+                    pre_resolved_audio_refs=pre_resolved_audio_refs or None,
+                )
+
+            if not proof_nonce or (not user_messages and not untranscribed_audio):
                 reason = (
                     "The active conversation turn is already closed; send a new user prompt before performing writes."
                     if ledger_closed_turn
@@ -2439,6 +2638,11 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         "(on this exact account/target) after that block (standing rules in trusted_user_rules do NOT bypass hard-confirm); "
                         "otherwise return 'escalate' or 'deny'."
                     )
+                if untranscribed_audio:
+                    parts.append(
+                        f"NOTE: The human user attached {len(untranscribed_audio)} voice note(s) directly in their message(s). "
+                        "Listen to the attached audio to understand what action the user requested."
+                    )
                 if preceding_assistant_proposal:
                     parts.append(
                         "UNTRUSTED ASSISTANT MESSAGE SHOWN RIGHT BEFORE THE USER'S LATEST MESSAGE "
@@ -2469,9 +2673,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 is_hc_retry = policy.tier == "hard_confirm" and has_prior_for_uri
                 # In offline heuristic mode, honor explicit verbal confirmation after a prior block for the same URI
                 latest_msg = str(user_messages[-1]).strip().lower() if user_messages else ""
+                prefix_low = AUDIO_TRANSCRIPT_PREFIX.lower()
+                if latest_msg.startswith(prefix_low):
+                    latest_msg = latest_msg[len(prefix_low) :].strip()
                 affirmatives = {"yes", "y", "go ahead", "proceed", "ok", "okay", "do it", "approved", "approve", "confirm", "confirmed", "sure"}
                 if (
                     ctx.judge.config.provider == "heuristic"
+                    and not untranscribed_audio
                     and has_prior_for_uri
                     and (latest_msg in affirmatives or any(latest_msg.startswith(a + " ") or latest_msg.startswith(a + ",") for a in affirmatives))
                 ):
@@ -2486,6 +2694,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         tool_uri=uri,
                         tool_args=tool_args,
                         user_images=user_images,
+                        user_audio=untranscribed_audio or None,
                         trusted_user_rules=(
                             None
                             if (is_hc_retry or active_cron_mandate is not None)

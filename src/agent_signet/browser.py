@@ -1885,6 +1885,8 @@ class BrowserJudgeEngine:
         inline_observation: dict[str, Any] | None = None,
         prior_denials: list[dict[str, Any]] | None = None,
         trusted_user_rules: list[str] | None = None,
+        user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         env = normalize_browser_action(tool_name, tool_args)
@@ -2105,6 +2107,16 @@ class BrowserJudgeEngine:
 
         # Heuristic offline fallback (unit tests / zero-LLM)
         if is_heuristic:
+            if user_audio:
+                return {
+                    "decision": "ask",
+                    "stage": "browser_judge:heuristic",
+                    "reason": "Voice attachment could not be transcribed offline; requesting confirmation.",
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "grounded_url": current_url or env.url,
+                    "used_vision": False,
+                    **({"capture_sha256": capture_sha256} if capture_sha256 else {}),
+                }
             verdict_dict = self._heuristic_browser(env, user_messages, grounding)
             verdict_dict["latency_ms"] = int((time.monotonic() - t0) * 1000)
             verdict_dict["grounded_url"] = current_url or env.url
@@ -2115,6 +2127,11 @@ class BrowserJudgeEngine:
 
         # Policy prompt
         policy = BROWSER_JUDGE_POLICY
+        if user_audio:
+            policy += (
+                f"\nNOTE: The human user attached {len(user_audio)} voice note(s) directly in their message(s). "
+                "Listen to the attached audio to understand what action the user requested."
+            )
         if prior_denials:
             stable_denials = [
                 {
@@ -2135,6 +2152,8 @@ class BrowserJudgeEngine:
             tool_uri=f"browser:{env.driver}:{env.action}",
             tool_args=tool_args,
             images=images or None,
+            user_images=user_images or None,
+            user_audio=user_audio or None,
             grounding=grounding,
             trusted_user_rules=trusted_user_rules,
             browser_session_key=browser_session_key,
