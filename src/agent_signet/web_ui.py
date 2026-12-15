@@ -158,6 +158,7 @@ DASHBOARD_HTML = _HEAD + """
               <option value="google-play">Google Play Developer API (OAuth2)</option>
               <option value="github">GitHub (OAuth2)</option>
               <option value="freeagent">FreeAgent (OAuth2)</option>
+              <option value="instagram">Instagram Graph API (OAuth2)</option>
               <option value="slack">Slack (OAuth2)</option>
               <option value="linear">Linear (OAuth2)</option>
               <option value="custom">Custom OAuth2 Provider</option>
@@ -475,6 +476,13 @@ const OAUTH_PRESETS = {
     token: 'https://api.freeagent.com/v2/token_endpoint',
     scopes: '',
     style: 'basic',
+  },
+  'instagram': {
+    integ: 'instagram',
+    auth: 'https://www.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1',
+    token: 'https://api.instagram.com/oauth/access_token',
+    scopes: 'instagram_business_basic,instagram_business_content_publish,instagram_business_manage_insights,instagram_business_manage_comments,instagram_business_manage_messages',
+    style: 'post',
   },
   'slack': {
     integ: 'slack',

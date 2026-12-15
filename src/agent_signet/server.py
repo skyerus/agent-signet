@@ -171,11 +171,52 @@ def _exchange_oauth_code(flow: dict[str, Any], code: str) -> dict[str, Any]:
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw_body = resp.read().decode("utf-8", errors="replace")
     try:
-        return json.loads(raw_body)
+        tok_data: dict[str, Any] = json.loads(raw_body)
     except Exception:
         # GitHub legacy form-encoded token response fallback
         parsed = urllib.parse.parse_qs(raw_body)
-        return {k: v[0] for k, v in parsed.items() if v}
+        tok_data = {k: v[0] for k, v in parsed.items() if v}
+
+    # Instagram API with Instagram Login may wrap token data in {"data": [{...}]} and
+    # returns a 1-hour short-lived token that should be upgraded via ig_exchange_token.
+    is_instagram = (
+        str(flow.get("integration_id") or "").strip().lower() == "instagram"
+        or "api.instagram.com" in str(flow.get("token_url") or "").lower()
+    )
+    if is_instagram and isinstance(tok_data, dict):
+        if not tok_data.get("access_token") and isinstance(tok_data.get("data"), list) and tok_data["data"]:
+            first = tok_data["data"][0]
+            if isinstance(first, dict):
+                tok_data = dict(first)
+        if not tok_data.get("scope") and tok_data.get("permissions"):
+            perms = tok_data["permissions"]
+            tok_data["scope"] = ",".join(str(p) for p in perms) if isinstance(perms, list) else str(perms)
+        short_token = str(tok_data.get("access_token") or "").strip()
+        if short_token and csec and not tok_data.get("error"):
+            ex_qs = urllib.parse.urlencode(
+                {
+                    "grant_type": "ig_exchange_token",
+                    "client_secret": csec,
+                    "access_token": short_token,
+                }
+            )
+            ex_req = urllib.request.Request(
+                f"https://graph.instagram.com/access_token?{ex_qs}",
+                headers={"Accept": "application/json", "User-Agent": "agent-signet/0.2"},
+                method="GET",
+            )
+            with urllib.request.urlopen(ex_req, timeout=20) as ex_resp:
+                ex_body = ex_resp.read().decode("utf-8", errors="replace")
+            ex_data = json.loads(ex_body)
+            if isinstance(ex_data, dict) and ex_data.get("error"):
+                return ex_data
+            if isinstance(ex_data, dict) and ex_data.get("access_token"):
+                tok_data["access_token"] = str(ex_data["access_token"]).strip()
+                if ex_data.get("expires_in"):
+                    tok_data["expires_in"] = ex_data["expires_in"]
+                tok_data["token_refresh_style"] = "instagram_long_lived"
+                tok_data["issued_at"] = time.time()
+    return tok_data
 
 
 class SignetContext:

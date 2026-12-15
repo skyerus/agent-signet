@@ -143,6 +143,23 @@ OAUTH_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "use_pkce": True,
         "env_prefix": "FREEAGENT",
     },
+    "instagram": {
+        "id": "instagram",
+        "name": "Instagram Graph API",
+        "description": "Publish Reels/posts, read Reel & account Insights, manage comments/replies, and handle DMs via Signet's Instagram MCP.",
+        "authorize_url": "https://www.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1",
+        "token_url": "https://api.instagram.com/oauth/access_token",
+        "default_scopes": (
+            "instagram_business_basic,"
+            "instagram_business_content_publish,"
+            "instagram_business_manage_insights,"
+            "instagram_business_manage_comments,"
+            "instagram_business_manage_messages"
+        ),
+        "token_auth_style": "post",
+        "use_pkce": False,
+        "env_prefix": "INSTAGRAM",
+    },
 }
 
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -653,6 +670,14 @@ def complete_oauth_flow(
             "scope": resolved_scopes,
         }
     )
+    if tok.get("user_id") is not None and str(tok.get("user_id")).strip():
+        secrets_dict["ig_user_id"] = str(tok["user_id"]).strip()
+    if tok.get("token_refresh_style"):
+        secrets_dict["token_refresh_style"] = str(tok["token_refresh_style"]).strip()
+    if tok.get("issued_at") is not None:
+        secrets_dict["issued_at"] = float(tok["issued_at"])
+    elif integ == "instagram":
+        secrets_dict["issued_at"] = time.time()
 
     merged_meta = dict(existing_meta)
     merged_meta["onboarded_via"] = onboarded_via
@@ -745,7 +770,7 @@ def complete_oauth_flow(
     }
 
 
-_TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack", "google-play"}
+_TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack", "google-play", "instagram"}
 _HIDDEN_CATALOG_IDS = {"demo-mail", "peer"}
 
 
@@ -782,6 +807,8 @@ def _infer_catalog_entry(
         token_label = "Personal Access Token"
     elif integ_id == "google-play":
         token_label = "Service Account JSON"
+    elif integ_id == "instagram":
+        token_label = "Instagram Access Token"
     elif effective_auth_type == "api_key":
         token_label = "API Key"
     elif effective_auth_type == "bearer":
@@ -1014,6 +1041,11 @@ def connect_direct_integration(
             else:
                 secrets_dict.setdefault("token", tok)
                 secrets_dict.setdefault("access_token", tok)
+                if integ == "instagram" and tok.startswith("IG"):
+                    now_ts = time.time()
+                    secrets_dict.setdefault("token_refresh_style", "instagram_long_lived")
+                    secrets_dict.setdefault("issued_at", now_ts)
+                    secrets_dict.setdefault("expires_at", now_ts + 55.0 * 86400.0)
         if not secrets_dict:
             raise ValueError("Provide an API key or access token (or select No Auth).")
         acct_id = f"{integ}-{inst}"
