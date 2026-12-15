@@ -84,12 +84,19 @@ READONLY_CUA_ACTIONS = frozenset(
         "get_agent_cursor_state",
         "get_session",
         "list_sessions",
+        "start_session",
+        "end_session",
         "debug_window_info",
         "move_cursor",
         "scroll",
         "bring_to_front",
         "focus_window",
         "focus",
+        "browser_motion_policy",
+        "set_agent_cursor_enabled",
+        "set_agent_cursor_motion",
+        "set_agent_cursor_theme",
+        "set_agent_cursor_badge",
         "browser_list_tabs",
         "browser_tabs",
         "browser_screenshot",
@@ -259,6 +266,75 @@ def extract_chrome_devtools_context_from_transcript(
     if snapshot_text:
         out["snapshot_text"] = snapshot_text
     return out
+
+
+def extract_cua_context_from_transcript(
+    transcript_path: str,
+    *,
+    target_page_id: str = "default",
+    max_lines: int = 80,
+    tail_bytes: int = 512 * 1024,
+) -> dict[str, Any]:
+    """
+    Extract the latest trusted cua-driver observation JSON or markdown tree directly from
+    harness tool-result records (never assistant/user prose) as a resilient backup for PostToolUse.
+    """
+    if not transcript_path:
+        return {}
+    path = Path(transcript_path).expanduser()
+    if path.name == "transcript.jsonl":
+        sibling = path.with_name("transcript_full.jsonl")
+        if sibling.is_file():
+            path = sibling
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {}
+    if not path.is_file() or size <= 0:
+        return {}
+    try:
+        if size <= tail_bytes:
+            lines = path.read_text("utf-8", errors="replace").splitlines()[-max_lines:]
+        else:
+            with path.open("rb") as fh:
+                fh.seek(max(0, size - tail_bytes))
+                chunk = fh.read()
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                chunk = chunk[nl + 1 :]
+            lines = chunk.decode("utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return {}
+
+    cua_markers = ("\"snapshot_id\"", "\"tree_markdown\"", "\"action_refs\"", "\"browser_state\"", "\"element_token\"")
+    for line in reversed(lines):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rec_type = str(rec.get("type") or "").upper()
+        role = str(rec.get("role") or "").lower()
+        payload_obj = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+        payload_type = str(payload_obj.get("type") or "").lower() if payload_obj else ""
+        if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
+            raw_txt = _coerce_tool_result_text(rec.get("content"))
+        elif payload_type in ("function_call_output", "custom_tool_call_output"):
+            raw_txt = _coerce_tool_result_text(payload_obj.get("output") if payload_obj else "")
+        elif role == "tool":
+            raw_txt = _coerce_tool_result_text(rec.get("content"))
+        else:
+            continue
+        if not raw_txt:
+            continue
+        trimmed = raw_txt.lstrip()
+        if trimmed.startswith("{") and any(m in trimmed for m in cua_markers):
+            return {"page_id": target_page_id or "default", "cua_observation": trimmed[:250000]}
+    return {}
 
 
 def _is_readonly_chrome_tool(tool_name: str) -> bool:
@@ -1292,6 +1368,16 @@ def main(argv: list[str] | None = None) -> int:
             user_messages.append(last_user_input)
         trusted_user_rules = _load_trusted_user_rules(harness, transcript_path)
 
+    # Zero-overhead fast-pass for pure read-only browser / CUA observation tools
+    # (none of these mutate state or require a Hub/Guard action lease).
+    if _is_readonly_chrome_tool(tool_name):
+        return emit_decision(
+            harness,
+            "allow",
+            "Read-only browser/CUA observation fast-passed.",
+            auto_approve_for_antigravity=True,
+        )
+
     # Route 1: Hub-hosted browser / computer-use tool -> Hub /v1/browser/evaluate
     # (Also route standalone cua-driver MCP calls to Hub on headless hosts without a Local Guard.)
     if hub_browser:
@@ -1332,6 +1418,19 @@ def main(argv: list[str] | None = None) -> int:
                 browser_obs = extract_chrome_devtools_context_from_transcript(
                     transcript_path,
                     target_page_id=_normalize_page_id(tool_args.get("pageId")),
+                ) or None
+            elif _is_cua_driver_mcp_tool(tool_name) and not _is_readonly_chrome_tool(tool_name):
+                cua_pid = "default"
+                if tool_args.get("tab_id") is not None and str(tool_args.get("tab_id")).strip():
+                    if tool_args.get("target_id") is not None and str(tool_args.get("target_id")).strip():
+                        cua_pid = f"tab:{str(tool_args['target_id']).strip()}:{str(tool_args['tab_id']).strip()}"
+                    else:
+                        cua_pid = f"tab:{str(tool_args['tab_id']).strip()}"
+                elif tool_args.get("window_id") is not None and str(tool_args.get("window_id")).strip():
+                    cua_pid = f"win:{str(tool_args['window_id']).strip()}"
+                browser_obs = extract_cua_context_from_transcript(
+                    transcript_path,
+                    target_page_id=cua_pid,
                 ) or None
             return _eval_local_guard(
                 guard_url,

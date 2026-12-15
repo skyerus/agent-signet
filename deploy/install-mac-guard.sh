@@ -126,7 +126,7 @@ hooks = json.loads(hooks_path.read_text("utf-8")) if hooks_path.is_file() else {
 hooks["agent-signet-guard"] = {
     "PreToolUse": [
         {
-            "matcher": "run_command|call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_agent_signet_.*|mcp__agent_signet__.*|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|browser_.*|computer_use|chrome_input|chrome_handoff",
+            "matcher": "run_command|call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_agent_signet_.*|mcp__agent_signet__.*|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|mcp_cua-driver_.*|mcp__cua-driver__.*|browser_.*|computer_use|chrome_input|chrome_handoff",
             "hooks": [
                 {
                     "type": "command",
@@ -138,7 +138,7 @@ hooks["agent-signet-guard"] = {
     ],
     "PostToolUse": [
         {
-            "matcher": "call_mcp_tool|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*",
+            "matcher": "call_mcp_tool|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|mcp_cua-driver_.*|mcp__cua-driver__.*",
             "hooks": [
                 {
                     "type": "command",

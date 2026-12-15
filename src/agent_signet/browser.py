@@ -146,8 +146,15 @@ READONLY_BROWSER_ACTIONS = frozenset(
         "get_agent_cursor_state",
         "get_session",
         "list_sessions",
+        "start_session",
+        "end_session",
         "debug_window_info",
         "move_cursor",
+        "browser_motion_policy",
+        "set_agent_cursor_enabled",
+        "set_agent_cursor_motion",
+        "set_agent_cursor_theme",
+        "set_agent_cursor_badge",
         # Non-mutating window focus & cua_browser read-only observation actions
         "bring_to_front",
         "focus_window",
@@ -269,7 +276,6 @@ def _compute_browser_session_key(scope_key: str, env: BrowserActionEnvelope, cur
 
 HARD_RAIL_CUA_ACTIONS: dict[str, str] = {
     "run_script": "Scripted computer-use automation (run_script) bypasses per-action grounding; use individual actions or confirm explicitly.",
-    "run_steps": "Batched computer-use actions (run_steps) bypass per-action grounding; use individual actions or confirm explicitly.",
     "replay_trajectory": "Trajectory replay clicks blindly from recorded coordinates; confirm explicitly before running.",
     "clipboard_read": "Reading the system clipboard may expose passwords, 2FA codes, or tokens; requires explicit confirmation.",
     "clipboard_write": "Writing to the system clipboard requires explicit confirmation.",
@@ -281,7 +287,7 @@ HARD_RAIL_CUA_ACTIONS: dict[str, str] = {
 
 MAX_BROWSER_BATCH_STEPS = 12
 SAFE_BATCH_BROWSER_ACTIONS = frozenset({"click", "type", "select", "pointer", "wait"})
-SAFE_BATCH_POINTER_ACTIONS = frozenset({"scroll", "hover"})
+SAFE_BATCH_POINTER_ACTIONS = frozenset({"scroll", "hover", "move"})
 SAFE_BATCH_STEP_FIELDS = frozenset(
     {
         "action",
@@ -298,12 +304,89 @@ SAFE_BATCH_STEP_FIELDS = frozenset(
         "ms",
     }
 )
+SAFE_DESKTOP_BATCH_ACTIONS = frozenset(
+    {
+        "click",
+        "double_click",
+        "set_value",
+        "type_text",
+        "scroll",
+        "move_cursor",
+        "press_key",
+        "hotkey",
+        "wait",
+    }
+)
+SAFE_RUN_STEPS_TOOLS = frozenset(
+    {
+        "click",
+        "double_click",
+        "set_value",
+        "type_text",
+        "scroll",
+        "move_cursor",
+        "press_key",
+        "hotkey",
+        "browser_click",
+        "browser_type",
+        "browser_select",
+        "browser_pointer",
+        "get_window_state",
+        "verify_state",
+        "wait",
+    }
+)
+_BATCH_COORD_KEYS = frozenset({"x", "y", "from_x", "from_y", "to_x", "to_y", "coordinate", "to_coordinate", "from_zoom"})
 SENSITIVE_BATCH_TARGET_RE = re.compile(
     r"\b(pay|pay now|place order|checkout|buy now|complete purchase|confirm order|submit payment|"
     r"password|passkey|2fa|mfa|otp|verification code|cvv|cvc|card number|billing|credit card|"
     r"debit card|wire transfer|delete|remove account|close account|authorize|grant access|"
     r"allow access|send|publish|post|sign in|log in|login|submit)\b",
     re.IGNORECASE,
+)
+SENSITIVE_VISION_RE = re.compile(
+    r"\b(pay|pay now|payment|place order|checkout|check out|cart|bag|order|purchase|buy now|"
+    r"complete purchase|confirm|billing|credit card|debit card|card number|cvv|cvc|wire transfer|"
+    r"bank|password|passkey|2fa|mfa|otp|verification code|oauth|authorize|consent|grant access|"
+    r"allow access|sign in|log in|login|delete|remove|close account|revoke|send|publish|post|submit)\b",
+    re.IGNORECASE,
+)
+_ALWAYS_VISION_ACTIONS = frozenset(
+    {
+        "upload_file",
+        "browser_set_input_files",
+        "browser_download",
+        "browser_dialog",
+        "handle_dialog",
+        "drag",
+        "right_click",
+    }
+)
+_ELEMENT_TARGETED_ACTIONS = frozenset(
+    {
+        "click",
+        "double_click",
+        "fill",
+        "fill_form",
+        "type_text",
+        "set_value",
+        "browser_click",
+        "browser_type",
+        "browser_select",
+        "browser_batch",
+        "desktop_batch",
+        "run_steps",
+    }
+)
+_TEXT_SELF_GROUNDED_ACTIONS = frozenset(
+    {
+        "navigate_page",
+        "new_page",
+        "browser_navigate",
+        "launch_app",
+        "invoke_menu",
+        "evaluate_script",
+    }
 )
 
 SENSITIVE_UPLOAD_FRAGMENTS = (
@@ -495,9 +578,55 @@ def _extract_surface_id(args: dict[str, Any]) -> str:
             return "desktop"
     if args.get("window_id") is not None and str(args.get("window_id")).strip():
         return f"win:{str(args['window_id']).strip()}"
+    if isinstance(args.get("steps"), list):
+        for step in args["steps"]:
+            if not isinstance(step, dict):
+                continue
+            step_args = step.get("args") if isinstance(step.get("args"), dict) else step
+            if step_args.get("tab_id") is not None and str(step_args.get("tab_id")).strip():
+                if step_args.get("target_id") is not None and str(step_args.get("target_id")).strip():
+                    return f"tab:{str(step_args['target_id']).strip()}:{str(step_args['tab_id']).strip()}"
+                return f"tab:{str(step_args['tab_id']).strip()}"
+            if step_args.get("window_id") is not None and str(step_args.get("window_id")).strip():
+                return f"win:{str(step_args['window_id']).strip()}"
     if str(args.get("scope") or "").strip().lower() == "desktop":
         return "desktop"
     return "default"
+
+
+def _extract_run_step_tool_and_args(step: Any) -> tuple[str, dict[str, Any], str]:
+    """
+    Parse one `run_steps` step in either canonical `{tool, args}` form or shorthand `{"click": {...}}` form.
+    Returns `(tool_name, step_args, error_message)`.
+    """
+    if not isinstance(step, dict):
+        return "", {}, "step must be an object."
+    meta_keys = {"wait_for", "expect"}
+    if "tool" in step:
+        tool_name = str(step.get("tool") or "").strip().lower()
+        raw_args = step.get("args")
+        if raw_args is None:
+            raw_args = {}
+        if not isinstance(raw_args, dict):
+            return "", {}, "step args must be an object."
+        extra = set(step.keys()) - {"tool", "args", *meta_keys}
+        if extra:
+            return "", {}, f"step contains unexpected field(s): {', '.join(sorted(extra))}."
+        return tool_name, raw_args, ""
+    if "action" in step and isinstance(step.get("action"), str):
+        tool_name = str(step["action"]).strip().lower()
+        step_args = {k: v for k, v in step.items() if k not in ("action", *meta_keys)}
+        return tool_name, step_args, ""
+    action_keys = [k for k in step.keys() if k not in meta_keys]
+    if len(action_keys) == 1:
+        tool_name = str(action_keys[0]).strip().lower()
+        val = step.get(action_keys[0])
+        if not isinstance(val, dict):
+            return "", {}, f"shorthand step '{tool_name}' value must be an object."
+        return tool_name, val, ""
+    if not action_keys and ("wait_for" in step or "expect" in step):
+        return "verify_state", {}, ""
+    return "", {}, "step must specify either {'tool', 'args'} or a single shorthand action key."
 
 
 def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> BrowserActionEnvelope:
@@ -522,7 +651,8 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
         else:
             action = f"browser_{inner}"
     elif base_low == "cua_desktop":
-        action = str(args.get("action") or "cua_desktop").strip().lower()
+        inner = str(args.get("action") or "cua_desktop").strip().lower()
+        action = "desktop_batch" if inner == "batch" else inner
     else:
         action = base_low
 
@@ -549,6 +679,15 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
                 ref = step.get("ref")
                 if isinstance(ref, str) and ref.strip():
                     uids.append(ref.strip())
+    if action in ("run_steps", "desktop_batch") and isinstance(args.get("steps"), list):
+        for step in args["steps"][:MAX_BROWSER_BATCH_STEPS]:
+            _, s_args, s_err = _extract_run_step_tool_and_args(step)
+            if s_err:
+                continue
+            for key in ("element_token", "ref", "uid"):
+                v = s_args.get(key)
+                if isinstance(v, str) and v.strip():
+                    uids.append(v.strip())
 
     coord = (
         _extract_coordinate(args.get("coordinate"))
@@ -584,6 +723,19 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
                     s_bits.append(f"{skey}={sv.strip()[:80]}")
             if s_bits:
                 text_parts.append(" ".join(s_bits))
+    if action in ("run_steps", "desktop_batch") and isinstance(args.get("steps"), list):
+        for step in args["steps"][:MAX_BROWSER_BATCH_STEPS]:
+            s_tool, s_args, s_err = _extract_run_step_tool_and_args(step)
+            if s_err or not s_tool:
+                continue
+            s_bits = [s_tool]
+            for skey in ("app", "window", "role", "name", "element_token", "ref", "label", "value", "text", "key", "pointer_action", "direction"):
+                sv = s_args.get(skey)
+                if isinstance(sv, str) and sv.strip():
+                    s_bits.append(f"{skey}={sv.strip()[:80]}")
+            if isinstance(s_args.get("keys"), list) and s_args["keys"]:
+                s_bits.append("keys=" + "+".join(str(k).strip() for k in s_args["keys"] if str(k).strip()))
+            text_parts.append(" ".join(s_bits))
     text = " | ".join(dict.fromkeys(text_parts))
 
     file_paths: list[str] = []
@@ -722,11 +874,96 @@ def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[st
         um = re.search(r"https?://[^\s\"'<>]+", snapshot_text)
         if um:
             url = um.group(0)
+    if not elements:
+        cua_md_els = _parse_cua_tree_markdown(snapshot_text, snapshot_id="")
+        if cua_md_els:
+            elements = cua_md_els
     return url, title, elements
 
 
+_CUA_MD_ROW_RE = re.compile(
+    r'^\s*[-+*~]\s+\[(\d+)\]\s+([A-Za-z0-9_:-]+)(?:\s+("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'))?(.*)$'
+)
+_CUA_MD_REF_RE = re.compile(
+    r'^\s*(?:[-+*~]\s+)?\[?(p\d+:\d+|s[0-9a-f]{4,}:\d+)\]?\s+([A-Za-z0-9_:-]+)(?:\s+("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'))?(.*)$',
+    re.IGNORECASE,
+)
+_CUA_MD_SNAPSHOT_HDR_RE = re.compile(r'\bsnapshot_id[=:\s]+["\']?(s?[0-9a-f]{4,})["\']?', re.IGNORECASE)
+
+
+def _normalize_cua_snapshot_id(raw_sid: Any) -> str:
+    s = str(raw_sid or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("s") else f"s{s}"
+
+
+def _parse_cua_tree_markdown(tree_text: str, *, snapshot_id: str = "") -> dict[str, dict[str, str]]:
+    """Parse cua-driver's compact Markdown accessibility tree and semantic_v2 ref lines."""
+    elements: dict[str, dict[str, str]] = {}
+    if not tree_text:
+        return elements
+    sid = _normalize_cua_snapshot_id(snapshot_id)
+    if not sid:
+        hm = _CUA_MD_SNAPSHOT_HDR_RE.search(tree_text[:400])
+        if hm:
+            sid = _normalize_cua_snapshot_id(hm.group(1))
+    for line in tree_text.splitlines():
+        m = _CUA_MD_ROW_RE.match(line)
+        if m:
+            idx, role, qname, rest = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+            name = _unquote_a11y(qname) if qname else ""
+            attrs: dict[str, str] = {}
+            for am in _A11Y_ATTR_RE.finditer(rest):
+                k = am.group(1).lower()
+                v = _unquote_a11y(am.group(2))
+                if v and k not in attrs:
+                    attrs[k] = v
+            if not name:
+                name = attrs.get("label") or attrs.get("aria-label") or attrs.get("title") or attrs.get("placeholder") or ""
+            val = attrs.get("value") or ""
+            entry: dict[str, str] = {
+                "role": role,
+                "name": name[:160],
+                "raw": line.strip()[:220],
+            }
+            if val:
+                entry["value"] = val[:120]
+            if sid:
+                elements[f"{sid}:{idx}"] = entry
+            if idx not in elements:
+                elements[idx] = entry
+            if len(elements) >= 1500:
+                break
+            continue
+        rm = _CUA_MD_REF_RE.match(line)
+        if rm:
+            ref, role, qname, rest = rm.group(1), rm.group(2), rm.group(3), rm.group(4) or ""
+            name = _unquote_a11y(qname) if qname else ""
+            attrs = {}
+            for am in _A11Y_ATTR_RE.finditer(rest):
+                k = am.group(1).lower()
+                v = _unquote_a11y(am.group(2))
+                if v and k not in attrs:
+                    attrs[k] = v
+            if not name:
+                name = attrs.get("label") or attrs.get("aria-label") or attrs.get("title") or attrs.get("placeholder") or ""
+            val = attrs.get("value") or ""
+            entry = {
+                "role": role,
+                "name": name[:160],
+                "raw": line.strip()[:220],
+            }
+            if val:
+                entry["value"] = val[:120]
+            elements[ref] = entry
+            if len(elements) >= 1500:
+                break
+    return elements
+
+
 def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
-    """Parse a cua-driver JSON observation (get_window_state, get_browser_state, get_desktop_state)."""
+    """Parse a cua-driver JSON observation (get_window_state, get_browser_state, get_desktop_state, run_steps)."""
     data: dict[str, Any] | None = None
     if isinstance(raw, dict):
         data = raw
@@ -739,14 +976,35 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
                     data = parsed
             except Exception:
                 data = None
+        elif text:
+            md_els = _parse_cua_tree_markdown(text)
+            if md_els:
+                return {"elements": md_els}
     if not data:
         return {}
-    if isinstance(data.get("browser_state"), dict):
-        merged = dict(data["browser_state"])
-        for k in ("url", "title", "target_id", "tab_id", "window_id", "screenshot", "image_base64", "mime_type"):
-            if k in data and k not in merged:
-                merged[k] = data[k]
-        data = merged
+    # Unwrap nested observation envelopes from batch/run_steps/extract/single observe_after responses
+    for nested_key in ("browser_state", "window_state", "observation", "observe"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            merged = dict(nested)
+            for k in (
+                "url",
+                "title",
+                "window_title",
+                "app_name",
+                "target_id",
+                "tab_id",
+                "window_id",
+                "snapshot_id",
+                "tree_markdown",
+                "screenshot",
+                "image_base64",
+                "mime_type",
+            ):
+                if k in data and k not in merged:
+                    merged[k] = data[k]
+            data = merged
+            break
 
     page_id = ""
     target_id = data.get("target_id")
@@ -821,6 +1079,15 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
     if isinstance(data.get("semantic"), dict):
         for key in ("action_refs", "content_refs", "elements", "refs"):
             _collect_elements(data["semantic"].get(key))
+    if not elements:
+        sid = _normalize_cua_snapshot_id(data.get("snapshot_id"))
+        for md_key in ("tree_markdown", "snapshot_markdown", "outline", "markdown", "text"):
+            md_val = data.get(md_key)
+            if isinstance(md_val, str) and md_val.strip():
+                parsed_md = _parse_cua_tree_markdown(md_val, snapshot_id=sid)
+                if parsed_md:
+                    elements.update(parsed_md)
+                    break
 
     screenshot_b64 = ""
     screenshot_mime = ""
@@ -1400,10 +1667,192 @@ def _validate_browser_batch(args: dict[str, Any], obs: BrowserObservation | None
     return ""
 
 
+def _check_batch_target_sensitive(blob: str, step_desc: str) -> str:
+    m = SENSITIVE_BATCH_TARGET_RE.search(blob)
+    if m:
+        return (
+            f"{step_desc} targets sensitive control matching '{m.group(0)}'; "
+            "run as an individual reviewed action or purchase approval mandate."
+        )
+    return ""
+
+
+def _validate_cua_run_steps(
+    args: dict[str, Any],
+    obs: BrowserObservation | None,
+    *,
+    desktop_batch: bool = False,
+) -> str:
+    """
+    Fail-closed structural and semantic-grounding validation for `cua_driver` `run_steps`
+    and Riptide `cua_desktop(action="batch")`.
+    Allows up to 12 low-risk grounded steps to be reviewed in a SINGLE Alignment Judge pass,
+    while hard-railing raw coordinates, unresolved tokens, disallowed tools/keys, foreground
+    fallback, and sensitive targets.
+    """
+    label = "desktop_batch" if desktop_batch else "run_steps"
+    if args.get("foreground_fallback") is True:
+        return f"{label} with foreground_fallback=true may steal window focus; confirm explicitly or run individually."
+    steps = args.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return f"{label} requires a non-empty list of declarative steps."
+    if len(steps) > MAX_BROWSER_BATCH_STEPS:
+        return f"{label} exceeds maximum of {MAX_BROWSER_BATCH_STEPS} steps ({len(steps)} provided); split or confirm explicitly."
+
+    allowed_tools = SAFE_DESKTOP_BATCH_ACTIONS if desktop_batch else SAFE_RUN_STEPS_TOOLS
+    for idx, step in enumerate(steps):
+        s_tool, s_args, s_err = _extract_run_step_tool_and_args(step)
+        if s_err:
+            return f"{label} step {idx}: {s_err}"
+        if s_tool not in allowed_tools:
+            return (
+                f"{label} step {idx} tool '{s_tool or '<missing>'}' is not allowed in batches; "
+                "run navigation, dialogs, uploads, scripts, clipboard, or destructive actions individually."
+            )
+        if any(k in s_args and s_args[k] is not None for k in _BATCH_COORD_KEYS):
+            return f"{label} step {idx} ({s_tool}) uses raw coordinates; coordinate actions are not allowed in batches."
+        if s_tool == "wait":
+            ms = s_args.get("ms", 0)
+            if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms < 0 or ms > 3000:
+                return f"{label} step {idx} wait ms must be between 0 and 3000."
+            continue
+        if s_tool in ("get_window_state", "verify_state", "scroll", "move_cursor"):
+            tok = str(s_args.get("element_token") or s_args.get("ref") or "").strip()
+            if tok and (obs is None or not obs.elements or tok not in obs.elements):
+                return f"{label} step {idx} ({s_tool}) references unresolved target '{tok}'; observe the window first."
+            continue
+        if s_tool == "browser_pointer":
+            p_act = str(s_args.get("pointer_action") or s_args.get("action") or "").strip().lower()
+            if p_act not in SAFE_BATCH_POINTER_ACTIONS:
+                return f"{label} step {idx} browser_pointer action '{p_act or '<missing>'}' is not allowed in batches (only scroll/hover/move)."
+            ref = str(s_args.get("ref") or "").strip()
+            if ref and (obs is None or not obs.elements or ref not in obs.elements):
+                return f"{label} step {idx} (browser_pointer) references unresolved ref '{ref}'; observe the page first."
+            continue
+        if s_tool in ("press_key", "hotkey"):
+            combo = _normalize_key_combo(s_args)
+            if not combo or combo not in SAFE_NAV_KEYS:
+                return (
+                    f"{label} step {idx} ({s_tool}) key '{combo or '<unknown>'}' is not in SAFE_NAV_KEYS; "
+                    "submitting, editing, clipboard, or destructive keys must run as individual reviewed actions."
+                )
+            continue
+
+        # Mutating element step: click / double_click / set_value / type_text / browser_click / browser_type / browser_select
+        tok = str(s_args.get("element_token") or s_args.get("ref") or "").strip()
+        if tok:
+            if obs is None or not obs.elements or tok not in obs.elements:
+                return (
+                    f"{label} step {idx} ({s_tool}) references unresolved element '{tok}'; "
+                    "observe the window/page first or run as an individual reviewed action."
+                )
+            el = obs.elements[tok]
+            target_blob = " ".join(
+                str(x)
+                for x in (
+                    el.get("role", ""),
+                    el.get("name", ""),
+                    el.get("raw", ""),
+                    el.get("value", ""),
+                    s_args.get("label", ""),
+                    s_args.get("name", ""),
+                )
+                if x
+            )
+            sens_err = _check_batch_target_sensitive(target_blob, f"{label} step {idx} ({s_tool} on {tok})")
+            if sens_err:
+                return sens_err
+            continue
+
+        # Target-by-name is supported only for native cua-driver run_steps with explicit role + non-empty name
+        if not desktop_batch and s_tool in ("click", "double_click", "set_value", "type_text"):
+            role = str(s_args.get("role") or "").strip()
+            name = str(s_args.get("name") or "").strip()
+            if role and name:
+                target_blob = " ".join(str(x) for x in (role, name, s_args.get("label", "")) if x)
+                sens_err = _check_batch_target_sensitive(target_blob, f"{label} step {idx} ({s_tool} on {role} '{name}')")
+                if sens_err:
+                    return sens_err
+                continue
+
+        return (
+            f"{label} step {idx} ({s_tool}) must specify a grounded element_token/ref"
+            + ("" if desktop_batch else " (or explicit role + name)")
+            + "; ungrounded actions are not allowed in batches."
+        )
+
+    return ""
+
+
+def _can_skip_browser_vision(
+    env: BrowserActionEnvelope,
+    obs: BrowserObservation | None,
+    grounding: dict[str, Any],
+    current_url: str,
+    current_title: str,
+) -> bool:
+    """
+    Return True ONLY when trusted server-side text grounding unambiguously identifies the exact
+    non-sensitive target, so skipping vision image tokens preserves full alignment security while
+    cutting multi-second vision encoding latency and preserving browser ACP session KV caches.
+    Fail-safe: returns False (attaches screenshot) whenever in doubt.
+    """
+    if env.coordinate is not None:
+        return False
+    if env.action in _ALWAYS_VISION_ACTIONS:
+        return False
+
+    # Never skip vision when the current surface, destination, or targeted controls touch
+    # checkout, payment, auth, messaging, publishing, or destructive operations.
+    resolved_targets = grounding.get("resolved_dom_targets")
+    sensitive_parts: list[str] = [current_url, current_title, env.url, env.text]
+    if isinstance(resolved_targets, list):
+        for item in resolved_targets:
+            if isinstance(item, dict):
+                for k in ("role", "name", "raw", "value"):
+                    v = item.get(k)
+                    if isinstance(v, str) and v:
+                        sensitive_parts.append(v)
+    if SENSITIVE_VISION_RE.search(" ".join(p for p in sensitive_parts if p)):
+        return False
+
+    if env.action in _TEXT_SELF_GROUNDED_ACTIONS:
+        if env.action in ("navigate_page", "new_page", "browser_navigate"):
+            return bool(env.url)
+        if env.action in ("launch_app", "invoke_menu"):
+            return bool(env.text)
+        return bool(current_url or current_title)
+
+    if env.action in _ELEMENT_TARGETED_ACTIONS:
+        has_surface = bool(current_url or current_title)
+        if env.uids:
+            if not has_surface or not isinstance(resolved_targets, list) or len(resolved_targets) < len(env.uids):
+                return False
+            for item in resolved_targets:
+                if not isinstance(item, dict) or item.get("unresolved"):
+                    return False
+                # Unlabeled controls (e.g. icon-only buttons) require vision to see what the icon is.
+                if not str(item.get("name") or "").strip():
+                    return False
+            return True
+        if env.action == "run_steps":
+            # Validated run_steps with target-by-name (explicit role+name on every mutating step)
+            return bool(env.text)
+        return False
+
+    return False
+
+
 def is_observation(env: BrowserActionEnvelope) -> bool:
-    return env.action in READONLY_BROWSER_ACTIONS or (
-        env.action == "browser_prepare" and not env.url and not env.file_paths
-    )
+    if env.action in READONLY_BROWSER_ACTIONS:
+        return True
+    if env.action == "browser_prepare" and not env.url and not env.file_paths:
+        return True
+    if env.action == "browser_pointer":
+        p_act = str(env.raw_args.get("pointer_action") or env.raw_args.get("action") or "").strip().lower()
+        if p_act in SAFE_BATCH_POINTER_ACTIONS:
+            return True
+    return False
 
 
 class BrowserJudgeEngine:
@@ -1558,9 +2007,19 @@ class BrowserJudgeEngine:
                     resolved_targets.append({"uid": uid, "unresolved": True})
             grounding["resolved_dom_targets"] = resolved_targets
 
-        # Stage A2b: Fail-closed structural & DOM-grounding hard rails for declarative browser_batch
+        # Stage A2b: Fail-closed structural & DOM/AX-grounding hard rails for declarative batches
         if env.action == "browser_batch":
             batch_err = _validate_browser_batch(env.raw_args, obs)
+            if batch_err:
+                return {
+                    "decision": "ask",
+                    "stage": "browser_hard_rail",
+                    "reason": batch_err,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+            grounding["batch_step_count"] = len(env.raw_args.get("steps") or [])
+        elif env.action in ("run_steps", "desktop_batch"):
+            batch_err = _validate_cua_run_steps(env.raw_args, obs, desktop_batch=(env.action == "desktop_batch"))
             if batch_err:
                 return {
                     "decision": "ask",
@@ -1619,26 +2078,30 @@ class BrowserJudgeEngine:
         elif has_fresh_screenshot and obs is not None:
             capture_sha256 = obs.screenshot_sha256
             image_dedup_key = capture_sha256
-            if not is_heuristic:
-                with self.observations._lock:
-                    cached_mime = obs.compressed_mime if obs.compressed_for_sha256 == capture_sha256 else ""
-                    cached_b64 = obs.compressed_b64 if obs.compressed_for_sha256 == capture_sha256 else ""
-                if not cached_b64:
-                    c_mime, c_b64 = compress_screenshot_for_judge(
-                        obs.screenshot_b64,
-                        obs.screenshot_mime or "image/png",
-                        cache_key=capture_sha256,
-                    )
+            skip_vision = _can_skip_browser_vision(env, obs, grounding, current_url, current_title)
+            if not skip_vision:
+                if not is_heuristic:
                     with self.observations._lock:
-                        obs.compressed_mime = c_mime
-                        obs.compressed_b64 = c_b64
-                        obs.compressed_for_sha256 = capture_sha256
-                    cached_mime, cached_b64 = c_mime, c_b64
-                images.append({"mime_type": cached_mime or "image/jpeg", "data": cached_b64})
-            grounding["visual_context"] = {
-                "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
-                "screenshot_sha256": capture_sha256,
-            }
+                        cached_mime = obs.compressed_mime if obs.compressed_for_sha256 == capture_sha256 else ""
+                        cached_b64 = obs.compressed_b64 if obs.compressed_for_sha256 == capture_sha256 else ""
+                    if not cached_b64:
+                        c_mime, c_b64 = compress_screenshot_for_judge(
+                            obs.screenshot_b64,
+                            obs.screenshot_mime or "image/png",
+                            cache_key=capture_sha256,
+                        )
+                        with self.observations._lock:
+                            obs.compressed_mime = c_mime
+                            obs.compressed_b64 = c_b64
+                            obs.compressed_for_sha256 = capture_sha256
+                        cached_mime, cached_b64 = c_mime, c_b64
+                    images.append({"mime_type": cached_mime or "image/jpeg", "data": cached_b64})
+                grounding["visual_context"] = {
+                    "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
+                    "screenshot_sha256": capture_sha256,
+                }
+            else:
+                grounding["grounding_mode"] = "semantic_text_only"
 
         # Heuristic offline fallback (unit tests / zero-LLM)
         if is_heuristic:

@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -22,6 +23,91 @@ from typing import Any
 
 _LOCK = threading.Lock()
 _USER_HISTORY: dict[str, deque[str]] = {}
+_HTTP_POOL: Any = None
+_RULES_CACHE: tuple[float, list[str]] | None = None
+_RULES_CACHE_TTL = 30.0
+
+_READONLY_CUA_TOOLS = frozenset(
+    {
+        "cua_observe",
+        "list_apps",
+        "list_windows",
+        "get_window_state",
+        "get_accessibility_tree",
+        "verify_state",
+        "parse_visual_regions",
+        "get_desktop_state",
+        "get_screen_size",
+        "get_cursor_position",
+        "zoom",
+        "get_browser_state",
+        "page",
+        "get_guide",
+        "get_config",
+        "health_report",
+        "check_for_update",
+        "get_recording_state",
+        "get_agent_cursor_state",
+        "get_session",
+        "list_sessions",
+        "start_session",
+        "end_session",
+        "debug_window_info",
+        "move_cursor",
+        "scroll",
+        "bring_to_front",
+        "focus_window",
+        "focus",
+        "browser_motion_policy",
+        "set_agent_cursor_enabled",
+        "set_agent_cursor_motion",
+        "set_agent_cursor_theme",
+        "set_agent_cursor_badge",
+    }
+)
+
+
+def _is_readonly_browser_tool(tool_name: str) -> bool:
+    low = (tool_name or "").strip().lower()
+    if low == "cua_observe":
+        return True
+    for prefix in (
+        "mcp_riptide_hermes_browser_",
+        "mcp__riptide_hermes_browser__",
+    ):
+        if low.startswith(prefix):
+            return low[len(prefix) :] == "cua_observe"
+    for prefix in (
+        "mcp_cua_driver_",
+        "mcp__cua_driver__",
+        "mcp_cua-driver_",
+        "mcp__cua-driver__",
+        "mcp_cua_",
+        "mcp__cua__",
+    ):
+        if low.startswith(prefix):
+            return low[len(prefix) :] in _READONLY_CUA_TOOLS
+    return False
+
+
+def _post_hub_json(url: str, data: bytes, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+    global _HTTP_POOL
+    if _HTTP_POOL is None:
+        try:
+            src_dir = str(Path(__file__).resolve().parents[2] / "src")
+            if src_dir not in sys.path:
+                sys.path.insert(0, src_dir)
+            from agent_signet.http_pool import HTTPConnectionPool
+
+            _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
+        except Exception:
+            _HTTP_POOL = False
+    if _HTTP_POOL:
+        resp = _HTTP_POOL.request(url, method="POST", body=data, headers=headers, timeout=timeout)
+        return json.loads(resp.body.decode("utf-8")) if resp.body else {}
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def _env(primary: str, fallback: str, default: str = "") -> str:
@@ -314,32 +400,38 @@ def pre_llm_call(**kwargs: Any) -> None:
                     },
                     ensure_ascii=True,
                 ).encode("utf-8")
-                req = urllib.request.Request(
+                _post_hub_json(
                     hub_url + path,
-                    data=data,
-                    method="POST",
-                    headers={
+                    data,
+                    {
                         "Content-Type": "application/json",
                         "Authorization": f"Bearer {token}",
                         **_host_headers_for_profile(path, data),
                     },
+                    timeout=5.0,
                 )
-                with urllib.request.urlopen(req, timeout=5):
-                    pass
         except Exception:
             pass
 
 
 def _load_trusted_user_rules() -> list[str]:
+    global _RULES_CACHE
+    now = time.monotonic()
+    with _LOCK:
+        if _RULES_CACHE is not None and (now - _RULES_CACHE[0]) < _RULES_CACHE_TTL:
+            return list(_RULES_CACHE[1])
     src_dir = str(Path(__file__).resolve().parents[2] / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     try:
         from agent_signet.trusted_rules import load_trusted_user_rules
 
-        return load_trusted_user_rules(harness="hermes")
+        rules = load_trusted_user_rules(harness="hermes")
     except Exception:
-        return []
+        rules = []
+    with _LOCK:
+        _RULES_CACHE = (now, list(rules))
+    return rules
 
 
 def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
@@ -356,6 +448,8 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
     server_prefix = _env("SIGNET_SERVER", "AGENT_HUB_SERVER", "agent-signet")
     is_browser = _is_browser_tool(tool_name)
     if not is_browser and not _is_signet_tool(tool_name, server_prefix):
+        return None
+    if is_browser and _is_readonly_browser_tool(tool_name):
         return None
 
     hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
@@ -402,13 +496,16 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
 
     try:
         data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            endpoint, data=data, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
-                     **_host_headers_for_profile(endpoint[len(hub_url):], data)},
+        verdict = _post_hub_json(
+            endpoint,
+            data,
+            {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                **_host_headers_for_profile(endpoint[len(hub_url):], data),
+            },
+            timeout=30.0,
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            verdict = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         return {"action": "block", "message": f"Agent Signet alignment check failed closed: {exc}"}
 
