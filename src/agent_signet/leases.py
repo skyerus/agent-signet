@@ -194,7 +194,7 @@ class ExecutionContextStore:
     retry memory without persisting chat transcripts to SQLite.
     """
 
-    def __init__(self, default_ttl_seconds: float = 90.0, max_items: int = 512) -> None:
+    def __init__(self, default_ttl_seconds: float = 300.0, max_items: int = 512) -> None:
         self._ttl = default_ttl_seconds
         self._max_items = max(16, int(max_items))
         self._lock = threading.Lock()
@@ -269,6 +269,10 @@ class ExecutionContextStore:
                     "trusted_user_rules": [],
                 }
             ctx = entry[1]
+            # Keep active multi-call Code Mode runs alive while the same run_id is still executing.
+            if run_id and not execution_id.startswith("turn:"):
+                self._contexts[key] = (max(entry[0], now + self._ttl), ctx)
+                self._contexts.move_to_end(key)
             return {
                 "user_messages": list(ctx.get("user_messages") or []),
                 "conversation_id": str(ctx.get("conversation_id") or ""),

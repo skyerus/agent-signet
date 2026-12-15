@@ -30,7 +30,18 @@ BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 TOOLS: list[dict[str, Any]] = [
     {"name": "get_profile", "description": "Get verified Gmail mailbox address and message counts.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "list_messages", "description": "List recent Gmail messages with metadata (from, subject, date, snippet, attachments).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}}},
+    {
+        "name": "list_messages",
+        "description": "Search and list recent Gmail messages using Gmail query syntax with metadata (from, subject, date, snippet, attachments).",
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional Gmail search query (e.g. 'from:alice subject:invoice has:attachment')."},
+                "max_results": {"type": "integer", "description": "Max messages to return (default 20, max 50)."},
+            },
+        },
+    },
     {"name": "read_message", "description": "Read a specific Gmail message body, headers, and attachment metadata by ID.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
     {"name": "list_attachments", "description": "List attachments on a Gmail message with attachment_id, filename, mime_type, size, and part_id.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}}, "required": ["message_id"]}},
     {"name": "get_attachment", "description": "Download a Gmail message attachment by message_id and attachment_id (or filename/part_id). Returns metadata, sha256, standard base64 data (data_base64), and UTF-8 text for text MIME types.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}, "attachment_id": {"type": "string", "description": "Gmail attachment ID from read_message or list_attachments."}, "filename": {"type": "string", "description": "Attachment filename to match if attachment_id is omitted."}, "part_id": {"type": "string", "description": "MIME part ID to match if attachment_id is omitted."}, "max_bytes": {"type": "integer", "description": "Optional safety cap on decoded attachment bytes (default 10485760 = 10 MiB, max 26214400 = 25 MiB)."}}, "required": ["message_id"]}},

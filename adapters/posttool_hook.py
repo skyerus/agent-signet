@@ -146,6 +146,36 @@ def _coerce_text(val: Any) -> str:
     return ""
 
 
+def _normalize_page_id(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return "default"
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, float) and raw.is_integer():
+        return str(int(raw))
+    s = str(raw).strip()
+    if not s:
+        return "default"
+    if re.fullmatch(r"\d+\.0+", s):
+        return s.split(".", 1)[0]
+    return s
+
+
+def _maybe_read_snapshot_file(file_path: str) -> str:
+    fp = (file_path or "").strip()
+    if not fp:
+        return ""
+    p = Path(fp).expanduser()
+    try:
+        if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+            text = p.read_text("utf-8", errors="replace")
+            if "uid=" in text:
+                return text[:200000]
+    except OSError:
+        pass
+    return ""
+
+
 def _maybe_expand_truncated_output(text: str) -> str:
     """If a harness truncated a large snapshot to an output file on disk, read the full snapshot."""
     if not text or ("uid=" in text and len(text) > 2000):
@@ -281,13 +311,21 @@ def main(argv: list[str] | None = None) -> int:
     if driver == "cua_driver":
         page_id = _extract_cua_surface_id(tool_args)
     else:
-        page_id = str(tool_args.get("pageId") if tool_args.get("pageId") is not None else "default")
+        page_id = _normalize_page_id(tool_args.get("pageId"))
     obs_body: dict[str, Any] = {"scope_key": conv_id, "page_id": page_id}
 
     if action in ("navigate_page", "new_page", "browser_navigate") and isinstance(tool_args.get("url"), str) and tool_args["url"].strip():
         obs_body["url"] = tool_args["url"].strip()
 
-    raw_out = payload.get("tool_response") or payload.get("toolResult")
+    raw_out = (
+        payload.get("tool_response")
+        or payload.get("toolResult")
+        or payload.get("tool_result")
+        or payload.get("toolOutput")
+        or payload.get("result")
+        or payload.get("output")
+        or tc.get("result")
+    )
     tool_out = _maybe_expand_truncated_output(_coerce_text(raw_out)) if raw_out else ""
     if not tool_out:
         tool_out = _read_last_tool_output(transcript_path, step_idx)
@@ -311,9 +349,14 @@ def main(argv: list[str] | None = None) -> int:
                 if m_sel:
                     obs_body["page_id"] = m_sel.group(1)
 
-        # Extract accessibility snapshot whenever present (take_snapshot or click/fill with includeSnapshot=true)
-        if tool_out and (action == "take_snapshot" or "uid=" in tool_out):
-            obs_body["snapshot_text"] = tool_out[:200000]
+        # Extract accessibility snapshot whenever present (take_snapshot, filePath snapshot, or click/fill with includeSnapshot=true)
+        snap_text = ""
+        if action == "take_snapshot" and isinstance(tool_args.get("filePath"), str) and tool_args["filePath"].strip():
+            snap_text = _maybe_read_snapshot_file(tool_args["filePath"])
+        if not snap_text and tool_out and (action == "take_snapshot" or "uid=" in tool_out):
+            snap_text = tool_out[:200000]
+        if snap_text:
+            obs_body["snapshot_text"] = snap_text
 
         if action == "take_screenshot":
             fp = str(tool_args.get("filePath") or "").strip()

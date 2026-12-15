@@ -44,9 +44,52 @@ from typing import Any, Callable
 
 
 SAFE_IMPORTS = frozenset(
-    {"json", "math", "re", "datetime", "collections", "itertools", "statistics", "decimal", "functools", "operator", "string"}
+    {
+        "base64",
+        "collections",
+        "datetime",
+        "decimal",
+        "functools",
+        "hashlib",
+        "itertools",
+        "json",
+        "math",
+        "operator",
+        "re",
+        "statistics",
+        "string",
+    }
 )
-FORBIDDEN_CALLS = frozenset({"open", "eval", "exec", "compile", "__import__", "input", "breakpoint", "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "type"})
+SAFE_DUNDER_ATTRS = frozenset({"__name__"})
+SAFE_DUNDER_NAMES = frozenset({"__name__"})
+FORBIDDEN_CALLS = frozenset(
+    {
+        "open",
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "input",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+    }
+)
+SEARCH_WILDCARD_QUERIES = frozenset({"*", ".*", "all"})
+SEARCH_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "search": ("query", "find", "list", "filter", "lookup"),
+    "find": ("search", "query", "list", "lookup"),
+    "query": ("search", "find", "list", "sql"),
+    "email": ("mail", "gmail", "message", "messages", "inbox"),
+    "emails": ("email", "mail", "gmail", "message", "messages", "inbox"),
+    "mail": ("email", "gmail", "message", "messages", "inbox"),
+    "message": ("messages", "email", "mail", "gmail"),
+    "messages": ("message", "email", "mail", "gmail"),
+}
 MAX_STDOUT_CHARS = 32_000
 DEFAULT_EXEC_TIMEOUT = float(os.environ.get("SIGNET_EXEC_TIMEOUT") or 60.0)
 DEFAULT_UPSTREAM_TIMEOUT = float(os.environ.get("SIGNET_UPSTREAM_TIMEOUT") or 200.0)
@@ -55,12 +98,74 @@ DEFAULT_UPSTREAM_TIMEOUT = float(os.environ.get("SIGNET_UPSTREAM_TIMEOUT") or 20
 # Communicates tool calls with the parent bridge over stdin/stdout JSON frames;
 # user `print()` output is captured into an internal buffer and returned at the end.
 CHILD_RUNNER_CODE = r"""
-import builtins, io, json, math, re, datetime, collections, itertools, statistics, decimal, sys, traceback
+import base64 as _raw_base64, builtins, collections, datetime, decimal, functools as _raw_functools, hashlib as _raw_hashlib, io, itertools, json, math, operator as _raw_operator, re, statistics, string as _raw_string, sys, traceback, types
+
+def _make_safe_module(name, source, attr_names):
+    mod = types.ModuleType(name)
+    for attr in attr_names:
+        if hasattr(source, attr):
+            setattr(mod, attr, getattr(source, attr))
+    return mod
+
+base64 = _make_safe_module(
+    "base64",
+    _raw_base64,
+    (
+        "b64encode", "b64decode", "standard_b64encode", "standard_b64decode",
+        "urlsafe_b64encode", "urlsafe_b64decode", "b32encode", "b32decode",
+        "b32hexencode", "b32hexdecode", "b16encode", "b16decode",
+        "a85encode", "a85decode", "b85encode", "b85decode",
+        "encodebytes", "decodebytes",
+    ),
+)
+hashlib = _make_safe_module(
+    "hashlib",
+    _raw_hashlib,
+    (
+        "md5", "sha1", "sha224", "sha256", "sha384", "sha512",
+        "blake2b", "blake2s", "sha3_224", "sha3_256", "sha3_384", "sha3_512",
+        "shake_128", "shake_256", "new", "pbkdf2_hmac", "scrypt",
+        "algorithms_available", "algorithms_guaranteed",
+    ),
+)
+functools = _make_safe_module(
+    "functools",
+    _raw_functools,
+    ("reduce", "partial", "cmp_to_key", "lru_cache"),
+)
+operator = _make_safe_module(
+    "operator",
+    _raw_operator,
+    (
+        "add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "neg", "pos", "abs",
+        "eq", "ne", "lt", "le", "gt", "ge", "not_", "truth", "is_", "is_not",
+        "and_", "or_", "xor", "inv", "lshift", "rshift", "concat", "contains",
+        "getitem", "itemgetter", "index", "countOf", "indexOf",
+    ),
+)
+string = _make_safe_module(
+    "string",
+    _raw_string,
+    (
+        "ascii_letters", "ascii_lowercase", "ascii_uppercase", "digits",
+        "hexdigits", "octdigits", "punctuation", "whitespace", "printable", "capwords",
+    ),
+)
 
 _SAFE_IMPORTS = {
-    "json": json, "math": math, "re": re, "datetime": datetime,
-    "collections": collections, "itertools": itertools,
-    "statistics": statistics, "decimal": decimal,
+    "base64": base64,
+    "collections": collections,
+    "datetime": datetime,
+    "decimal": decimal,
+    "functools": functools,
+    "hashlib": hashlib,
+    "itertools": itertools,
+    "json": json,
+    "math": math,
+    "operator": operator,
+    "re": re,
+    "statistics": statistics,
+    "string": string,
 }
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -68,6 +173,16 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if root not in _SAFE_IMPORTS:
         raise ImportError(f"Import of '{name}' is blocked in Agent Signet Code Mode sandbox.")
     return _SAFE_IMPORTS[root]
+
+def _safe_type(*args):
+    if len(args) != 1:
+        raise TypeError("type() in Agent Signet Code Mode sandbox only supports the read-only 1-argument form type(obj).")
+    return builtins.type(args[0])
+
+def _safe_dir(*args):
+    if len(args) != 1:
+        raise TypeError("dir() in Agent Signet Code Mode sandbox only supports the 1-argument form dir(obj).")
+    return [name for name in builtins.dir(args[0]) if not name.startswith("_")]
 
 class SignetBlockedError(RuntimeError):
     pass
@@ -120,13 +235,16 @@ def _safe_print(*args, sep=" ", end="\n", **kwargs):
     _out.write(sep.join(str(a) for a in args) + end)
 
 _allowed_builtin_names = (
-    "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float", "frozenset",
-    "int", "isinstance", "len", "list", "map", "max", "min", "pow", "range", "repr",
+    "abs", "all", "any", "bin", "bool", "bytearray", "bytes", "chr", "dict", "divmod",
+    "enumerate", "filter", "float", "frozenset", "hash", "hex", "int", "isinstance",
+    "len", "list", "map", "max", "min", "oct", "ord", "pow", "range", "repr",
     "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip",
     "Exception", "ValueError", "KeyError", "TypeError", "RuntimeError", "IndexError",
 )
 _safe_builtins = {k: getattr(builtins, k) for k in _allowed_builtin_names}
 _safe_builtins["print"] = _safe_print
+_safe_builtins["type"] = _safe_type
+_safe_builtins["dir"] = _safe_dir
 _safe_builtins["__import__"] = _safe_import
 
 _init = json.loads(sys.__stdin__.readline())
@@ -134,8 +252,11 @@ _code = _init["code"]
 
 _env = {
     "__builtins__": _safe_builtins,
+    "__name__": "__main__",
     "signet": SignetClient(),
     "SignetBlockedError": SignetBlockedError,
+    "base64": base64,
+    "hashlib": hashlib,
     "json": json,
     "math": math,
     "re": re,
@@ -175,12 +296,18 @@ def validate_code_ast(code: str) -> str | None:
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in FORBIDDEN_CALLS:
                 return f"Blocked call to '{node.func.id}()' in Code Mode sandbox."
+            if node.func.id == "type" and (len(node.args) != 1 or node.keywords):
+                return "Blocked call to 'type()' with != 1 argument in Code Mode sandbox (only read-only type(obj) is allowed)."
+            if node.func.id == "dir" and (len(node.args) != 1 or node.keywords):
+                return "Blocked call to 'dir()' with != 1 argument in Code Mode sandbox (only read-only dir(obj) is allowed)."
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("__") and node.attr.endswith("__"):
-                return f"Blocked dunder attribute access '{node.attr}' in Code Mode sandbox."
+                if not (node.attr in SAFE_DUNDER_ATTRS and isinstance(node.ctx, ast.Load)):
+                    return f"Blocked dunder attribute access '{node.attr}' in Code Mode sandbox."
         elif isinstance(node, ast.Name):
             if node.id.startswith("__") and node.id.endswith("__"):
-                return f"Blocked dunder name '{node.id}' in Code Mode sandbox."
+                if not (node.id in SAFE_DUNDER_NAMES and isinstance(node.ctx, ast.Load)):
+                    return f"Blocked dunder name '{node.id}' in Code Mode sandbox."
     return None
 
 
@@ -250,10 +377,14 @@ class _KeepAliveClient:
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
-            if path == "/v1/evaluate" and (os.environ.get("SIGNET_HOST_KEY_FILE") or os.environ.get("SIGNET_HOST_KEY_CREDENTIAL")):
-                from agent_signet.host_auth import host_headers
+            if path == "/v1/evaluate":
+                src_dir = str(Path(__file__).resolve().parents[1] / "src")
+                if src_dir not in sys.path:
+                    sys.path.insert(0, src_dir)
+                from agent_signet.host_auth import has_host_key, host_headers
 
-                headers.update(host_headers(path, body))
+                if has_host_key():
+                    headers.update(host_headers(path, body))
 
         last_exc: Exception | None = None
         for attempt in range(2):
@@ -458,10 +589,24 @@ class CodeModeBridge:
             if name:
                 self._wire_index[name] = (expires_at, t)
 
+    @staticmethod
+    def _normalize_integration_filter(raw: Any) -> str:
+        val = str(raw or "").strip().lower()
+        if val.startswith("mcp:"):
+            val = val[4:].strip()
+        if val.endswith(":"):
+            val = val[:-1].strip()
+        if "/" not in val and "__" in val:
+            parts = [p for p in val.split("__") if p]
+            if len(parts) >= 2:
+                val = f"{parts[0]}/{parts[1]}"
+        return val
+
     def fetch_downstream_tools(self, force: bool = False, upstream_filter: str = "") -> list[dict[str, Any]]:
         now = time.monotonic()
-        if upstream_filter:
-            key = upstream_filter.strip().lower()
+        norm_filter = self._normalize_integration_filter(upstream_filter)
+        if norm_filter:
+            key = norm_filter
             if not force:
                 cached = self._upstream_cache.get(key)
                 if cached and now < cached[0]:
@@ -469,23 +614,25 @@ class CodeModeBridge:
             self._rpc_id += 1
             res = self._post(
                 "/mcp",
-                {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {"upstream": upstream_filter}},
+                {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {"upstream": norm_filter}},
                 timeout=45,
             )
             tools = list((res.get("result") or {}).get("tools") or [])
-            exp = now + 120.0
-            self._upstream_cache[key] = (exp, tools)
-            self._index_tools(tools, exp)
+            if tools:
+                exp = now + 120.0
+                self._upstream_cache[key] = (exp, tools)
+                self._index_tools(tools, exp)
             return tools
         if not force and self._cached_tools and now < self._cache_expires:
             return self._cached_tools
         self._rpc_id += 1
         res = self._post("/mcp", {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {}}, timeout=45)
         tools = list((res.get("result") or {}).get("tools") or [])
-        exp = now + 120.0
-        self._cached_tools = tools
-        self._cache_expires = exp
-        self._index_tools(tools, exp)
+        if tools:
+            exp = now + 120.0
+            self._cached_tools = tools
+            self._cache_expires = exp
+            self._index_tools(tools, exp)
         return tools
 
     @staticmethod
@@ -624,8 +771,8 @@ class CodeModeBridge:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Keyword or capability/trait filter (e.g. 'invoice', 'email', 'xcode', 'ios'). Leave empty to list all."},
-                        "integration": {"type": "string", "description": "Optional filter by '<integration>/<instance>' (e.g. 'github/personal', 'peer/macbook', or 'peer')."},
+                        "query": {"type": "string", "description": "Keyword or capability/trait filter (e.g. 'invoice', 'email', 'search', 'xcode', 'ios'). Leave empty or pass '*' to list all tools in scope."},
+                        "integration": {"type": "string", "description": "Optional filter by '<integration>/<instance>' (e.g. 'github/personal', 'supabase/rack', 'peer/macbook', or 'peer')."},
                         "limit": {"type": "integer", "description": "Max tools to return (default 20)."},
                         "refresh": {"type": "boolean", "description": "Bypass local bridge cache and query the Hub live (default false)."},
                         "intent": {"type": "string", "description": "Optional brief note on what you are trying to accomplish (diagnostic telemetry only; never used for authorization)."},
@@ -640,7 +787,11 @@ class CodeModeBridge:
                     "inspect this agent's active/missing standing cron mandates via `signet.cron_mandates()`, "
                     "and `print(...)` only the concise result. "
                     "Prefer batching API reads/writes here in a single turn over multi-turn browser UI automation. "
-                    "Every write/external call is checked by Agent Signet's Alignment Judge with concrete runtime arguments."
+                    "Every write/external call is checked by Agent Signet's Alignment Judge with concrete runtime arguments.\n"
+                    f"Sandbox allowlist: pure-data stdlib imports ({', '.join(sorted(SAFE_IMPORTS))}), "
+                    "read-only introspection (`type(obj)`, `dir(obj)`, `.__name__`), and standard data builtins (`bytes`, `json`, `base64`, `hashlib`, `re`, `datetime`, `math` pre-imported). "
+                    "Blocked: `os`, `sys`, `subprocess`, `pathlib`, file I/O (`open`), network modules, `eval`/`exec`/`getattr`, and dunder escapes. "
+                    "Tool results: single text blocks unwrap to parsed JSON or `str`; multi-block, `resource` (e.g. `resource['text']`/`resource['blob']`), or `structuredContent` results return the full MCP result dict (`{'content': [...]}`)."
                 ),
                 "annotations": {"readOnlyHint": False},
                 "inputSchema": {
@@ -710,12 +861,15 @@ class CodeModeBridge:
     def handle_search(self, args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
         query = str(args.get("query") or "").strip().lower()
-        integ_filter = str(args.get("integration") or "").strip().lower()
+        integ_filter = self._normalize_integration_filter(args.get("integration"))
         intent = str(args.get("intent") or "").strip()
         limit = max(1, min(int(args.get("limit") or 20), 60))
         force = bool(args.get("refresh"))
 
-        tokens = [tok for tok in query.split() if tok]
+        if query in SEARCH_WILDCARD_QUERIES:
+            tokens: list[str] = []
+        else:
+            tokens = [tok for tok in query.split() if tok and tok not in ("*", ".*")]
         matched_peers: list[str] = []
         matched_peer_scopes: set[str] = set()
 
@@ -760,13 +914,16 @@ class CodeModeBridge:
 
         # Collect all matching downstream tools before truncating so multi-account queries
         # diversify round-robin across matching accounts instead of saturating on the first one.
-        tiers: dict[tuple[int, int], dict[str, list[tuple[str, str, str, str, dict[str, Any]]]]] = {}
+        tiers: dict[tuple[int, int, int], dict[str, list[tuple[str, str, str, str, dict[str, Any]]]]] = {}
         # scope_low -> [display_scope, total_count, best_score, first_seen_idx]
         scope_meta: dict[str, list[Any]] = {}
         total_tools = 0
 
         if tool_slots > 0:
-            for t in self.fetch_downstream_tools(force=force, upstream_filter=integ_filter):
+            downstream = self.fetch_downstream_tools(force=force, upstream_filter=integ_filter)
+            if not downstream and integ_filter and not force:
+                downstream = self.fetch_downstream_tools(force=True, upstream_filter=integ_filter)
+            for t in downstream:
                 wire = str(t.get("name") or "")
                 integ, inst, tool_name = self._parse_wire(wire)
                 scope = f"{integ}/{inst}"
@@ -774,17 +931,34 @@ class CodeModeBridge:
                 if integ_filter and integ_filter not in scope_low:
                     continue
                 desc = str(t.get("description") or "")
+                schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+                props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+                param_text = " ".join(
+                    f"{k} {str(v.get('description') or '') if isinstance(v, dict) else ''}"
+                    for k, v in props.items()
+                )
                 haystack = f"{scope} {tool_name} {desc}".lower()
+                extended_haystack = f"{haystack} {param_text}".lower() if param_text else haystack
                 peer_matched = scope_low in matched_peer_scopes
                 # Also surface tools belonging to a peer that matched by capability/trait
                 if tokens:
                     matched_toks = sum(1 for tok in tokens if tok in haystack)
-                    if matched_toks == 0 and not peer_matched:
+                    syn_toks = 0
+                    for tok in tokens:
+                        if tok in haystack:
+                            continue
+                        if tok in extended_haystack:
+                            syn_toks += 1
+                            continue
+                        syns = SEARCH_TOKEN_SYNONYMS.get(tok)
+                        if syns and any(s in extended_haystack for s in syns):
+                            syn_toks += 1
+                    if matched_toks == 0 and syn_toks == 0 and not peer_matched:
                         continue
                     scope_hit = 1 if (peer_matched or any(tok in scope_low for tok in tokens)) else 0
-                    score = (max(matched_toks, 1 if peer_matched else 0), scope_hit)
+                    score = (max(matched_toks, 1 if peer_matched else 0), scope_hit, syn_toks)
                 else:
-                    score = (0, 0)
+                    score = (0, 0, 0)
 
                 total_tools += 1
                 meta_entry = scope_meta.get(scope_low)
@@ -803,7 +977,7 @@ class CodeModeBridge:
                 buckets = tiers[score]
                 ordered_scopes = sorted(
                     buckets.keys(),
-                    key=lambda s: (-scope_meta[s][2][0], -scope_meta[s][2][1], scope_meta[s][3]),
+                    key=lambda s: (-scope_meta[s][2][0], -scope_meta[s][2][1], -scope_meta[s][2][2], scope_meta[s][3]),
                 )
                 queues = [deque(buckets[s]) for s in ordered_scopes]
                 while len(selected_tool_lines) < tool_slots and queues:

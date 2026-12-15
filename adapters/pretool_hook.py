@@ -106,6 +106,161 @@ READONLY_CUA_ACTIONS = frozenset(
 )
 
 
+def _is_chrome_devtools_tool(tool_name: str) -> bool:
+    low = (tool_name or "").strip().lower()
+    return low.startswith(
+        (
+            "mcp_chrome_devtools_",
+            "mcp__chrome_devtools__",
+            "mcp_chrome-devtools_",
+            "mcp__chrome-devtools__",
+        )
+    )
+
+
+def _normalize_page_id(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return "default"
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, float) and raw.is_integer():
+        return str(int(raw))
+    s = str(raw).strip()
+    if not s:
+        return "default"
+    if re.fullmatch(r"\d+\.0+", s):
+        return s.split(".", 1)[0]
+    return s
+
+
+def _coerce_tool_result_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        return "\n".join(parts)
+    if isinstance(val, dict):
+        for k in ("output", "text", "content", "result"):
+            if k in val:
+                txt = _coerce_tool_result_text(val[k])
+                if txt:
+                    return txt
+    return ""
+
+
+def _expand_transcript_snapshot_text(text: str) -> str:
+    if not text:
+        return ""
+    if "uid=" in text and len(text) > 2000:
+        return text[:200000]
+    for pat in (r"file://(/[^\s\"'<>]+\.txt)", r"Saved snapshot to\s+([^\s\"'<>]+)"):
+        m = re.search(pat, text)
+        if not m:
+            continue
+        p = Path(m.group(1)).expanduser()
+        try:
+            if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+                loaded = p.read_text("utf-8", errors="replace")
+                if "uid=" in loaded:
+                    return loaded[:200000]
+        except OSError:
+            pass
+    return text[:200000]
+
+
+def extract_chrome_devtools_context_from_transcript(
+    transcript_path: str,
+    *,
+    target_page_id: str = "default",
+    max_lines: int = 80,
+    tail_bytes: int = 512 * 1024,
+) -> dict[str, Any]:
+    """
+    Extract the latest trusted chrome_devtools pages list and a11y snapshot directly from
+    harness tool-result records (never assistant/user prose) as a resilient backup for PostToolUse.
+    """
+    if not transcript_path:
+        return {}
+    path = Path(transcript_path).expanduser()
+    if path.name == "transcript.jsonl":
+        sibling = path.with_name("transcript_full.jsonl")
+        if sibling.is_file():
+            path = sibling
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {}
+    if not path.is_file() or size <= 0:
+        return {}
+    try:
+        if size <= tail_bytes:
+            lines = path.read_text("utf-8", errors="replace").splitlines()[-max_lines:]
+        else:
+            with path.open("rb") as fh:
+                fh.seek(max(0, size - tail_bytes))
+                chunk = fh.read()
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                chunk = chunk[nl + 1 :]
+            lines = chunk.decode("utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return {}
+
+    pages_text = ""
+    snapshot_text = ""
+    page_line_re = re.compile(r"^\s*\d+:\s+(?:https?://|about:|chrome://|file://)", re.IGNORECASE | re.MULTILINE)
+
+    for line in reversed(lines):
+        if pages_text and snapshot_text:
+            break
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rec_type = str(rec.get("type") or "").upper()
+        role = str(rec.get("role") or "").lower()
+        payload_obj = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+        payload_type = str(payload_obj.get("type") or "").lower() if payload_obj else ""
+        # Strictly inspect tool-result records only (never USER_INPUT or assistant prose)
+        if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
+            raw_txt = _coerce_tool_result_text(rec.get("content"))
+        elif payload_type in ("function_call_output", "custom_tool_call_output"):
+            raw_txt = _coerce_tool_result_text(payload_obj.get("output") if payload_obj else "")
+        elif role == "tool":
+            raw_txt = _coerce_tool_result_text(rec.get("content"))
+        else:
+            continue
+        if not raw_txt:
+            continue
+        if not pages_text and ("## Pages" in raw_txt or page_line_re.search(raw_txt)):
+            pages_text = raw_txt[:20000]
+        if not snapshot_text and ("uid=" in raw_txt or "Saved snapshot to" in raw_txt or ".txt" in raw_txt):
+            expanded = _expand_transcript_snapshot_text(raw_txt)
+            if "uid=" in expanded:
+                snapshot_text = expanded
+
+    if not pages_text and not snapshot_text:
+        return {}
+    out: dict[str, Any] = {"page_id": _normalize_page_id(target_page_id)}
+    if pages_text:
+        out["pages_text"] = pages_text
+    if snapshot_text:
+        out["snapshot_text"] = snapshot_text
+    return out
+
+
 def _is_readonly_chrome_tool(tool_name: str) -> bool:
     low = (tool_name or "").strip().lower()
     if low == "cua_observe":
@@ -887,6 +1042,7 @@ def _eval_local_guard(
     artifact_dir: str = "",
     preceding_assistant_proposal: str = "",
     trusted_user_rules: list[str] | None = None,
+    browser_observation: dict[str, Any] | None = None,
 ) -> int:
     target = guard_url.rstrip("/")
     cache = _load_hook_cache() if media_items else {}
@@ -915,6 +1071,8 @@ def _eval_local_guard(
             req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
         if trusted_user_rules:
             req_body["trusted_user_rules"] = trusted_user_rules
+        if browser_observation:
+            req_body["browser_observation"] = browser_observation
         req = urllib.request.Request(
             f"{target}/v1/guard/evaluate",
             data=json.dumps(req_body).encode("utf-8"),
@@ -1169,6 +1327,12 @@ def main(argv: list[str] | None = None) -> int:
     # Route 2: Non-Signet local tool (including chrome_devtools & guarded remote commands) -> Local Guard daemon (if configured)
     if server_filter and not _is_signet_hub_tool(tool_name, server_filter):
         if guard_url:
+            browser_obs: dict[str, Any] | None = None
+            if _is_chrome_devtools_tool(tool_name) and not _is_readonly_chrome_tool(tool_name):
+                browser_obs = extract_chrome_devtools_context_from_transcript(
+                    transcript_path,
+                    target_page_id=_normalize_page_id(tool_args.get("pageId")),
+                ) or None
             return _eval_local_guard(
                 guard_url,
                 harness,
@@ -1182,6 +1346,7 @@ def main(argv: list[str] | None = None) -> int:
                 artifact_dir=artifact_dir,
                 preceding_assistant_proposal=preceding_assistant_proposal,
                 trusted_user_rules=trusted_user_rules,
+                browser_observation=browser_obs,
             )
         return 0
 

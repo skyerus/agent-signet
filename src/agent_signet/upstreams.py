@@ -415,9 +415,10 @@ class UpstreamManager:
                     if dt["name"] not in seen_names:
                         tools.append(dt)
                         seen_names.add(dt["name"])
-        by_name = {str(t.get("name") or ""): t for t in tools if isinstance(t, dict)}
-        with self._lock:
-            self._tool_cache[uid] = (time.monotonic() + 300.0, by_name)
+        by_name = {str(t.get("name") or ""): t for t in tools if isinstance(t, dict) and t.get("name")}
+        if by_name:
+            with self._lock:
+                self._tool_cache[uid] = (time.monotonic() + 300.0, by_name)
         if self._schema_cache_ttl > 0 and transport != "builtin_demo" and tools:
             try:
                 self._store.set_cached_tools(uid, tools)
