@@ -474,5 +474,27 @@ class TestInstagramMCP(unittest.TestCase):
                     stream.close()
 
 
+    def test_web_ui_dashboard_script_parses_cleanly(self) -> None:
+        import re
+        import shutil
+        from agent_signet.web_ui import DASHBOARD_HTML
+
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", DASHBOARD_HTML, re.S)
+        self.assertGreaterEqual(len(scripts), 1)
+        combined = "\n;\n".join(scripts)
+        self.assertNotIn("split(/[\n", combined)
+        self.assertIn("'instagram':", combined)
+        node_bin = shutil.which("node")
+        if node_bin:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(combined)
+                js_path = tf.name
+            try:
+                proc = subprocess.run([node_bin, "--check", js_path], capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, f"DASHBOARD_HTML JS syntax error: {proc.stderr}")
+            finally:
+                Path(js_path).unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main()

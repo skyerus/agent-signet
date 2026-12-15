@@ -3581,12 +3581,22 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if path == "/admin/api/accounts":
+                provider_name = str(body["provider"])
+                sec_payload = dict(body.get("secrets") or {})
+                if provider_name.strip().lower() == "instagram":
+                    raw_tok = str(sec_payload.get("access_token") or sec_payload.get("token") or "").strip()
+                    if raw_tok.startswith("IG"):
+                        now_ts = time.time()
+                        sec_payload.setdefault("access_token", raw_tok)
+                        sec_payload.setdefault("token_refresh_style", "instagram_long_lived")
+                        sec_payload.setdefault("issued_at", now_ts)
+                        sec_payload.setdefault("expires_at", now_ts + 55.0 * 86400.0)
                 acct = ctx.store.upsert_account(
                     account_id=str(body["id"]),
-                    provider=str(body["provider"]),
+                    provider=provider_name,
                     label=str(body.get("label") or body["id"]),
                     auth_type=str(body["auth_type"]),
-                    secrets_dict=dict(body.get("secrets") or {}),
+                    secrets_dict=sec_payload,
                     metadata=dict(body.get("metadata") or {}),
                 )
                 self._send_json(200, {"account": acct})
