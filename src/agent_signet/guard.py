@@ -1200,6 +1200,7 @@ class LocalGuardEngine:
                 trusted_user_rules=_load_merged_rules(),
                 user_images=user_images,
                 user_audio=untranscribed_audio or None,
+                preceding_assistant_proposal=preceding_assistant_proposal,
             )
             if verdict["decision"] in ("deny", "ask"):
                 if conversation_id:
