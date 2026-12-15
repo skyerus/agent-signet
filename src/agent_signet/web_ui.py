@@ -124,11 +124,54 @@ DASHBOARD_HTML = _HEAD + """
         <p class="sec-desc">Manage account grants, protection tiers, and Touch ID policy lock.</p>
       </div>
       <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center;">
+        <button type="button" id="toggle-bulk-grant-btn" class="primary subtle" onclick="toggleBulkGrantPanel()">Bulk apply grants</button>
         <span id="owner-lock-pill" class="tag cap">Policy lock: checking...</span>
         <button type="button" class="subtle" onclick="enrollOwnerPasskey()">+ Enroll Touch ID Passkey</button>
       </div>
     </div>
     <div id="owner-lock-msg" class="empty" style="margin-bottom:10px;"></div>
+    <div id="bulk-grant-panel" class="sheet bulk-sheet" hidden>
+      <div class="bulk-head">
+        <div class="tabs" role="tablist" aria-label="Bulk grant action">
+          <button type="button" id="bg-mode-grant" class="tab active" role="tab" aria-selected="true" onclick="setBulkGrantMode('grant')">Grant access</button>
+          <button type="button" id="bg-mode-revoke" class="tab" role="tab" aria-selected="false" onclick="setBulkGrantMode('revoke')">Revoke access</button>
+        </div>
+        <button type="button" class="quiet" onclick="closeBulkGrantPanel()" aria-label="Close bulk apply">Close</button>
+      </div>
+      <div class="bulk-cols">
+        <div class="bulk-col">
+          <div class="bulk-col-head">
+            <h3>Agents <span id="bg-agents-count" class="grant-count"></span></h3>
+            <div class="row" style="gap:6px;">
+              <button type="button" id="bg-agents-all-btn" class="mini-btn" onclick="bulkSelectAgents('all')">All</button>
+              <button type="button" id="bg-agents-needed-btn" class="mini-btn" onclick="bulkSelectAgents('needed')">Missing</button>
+              <button type="button" class="mini-btn" onclick="bulkSelectAgents('none')">Clear</button>
+            </div>
+          </div>
+          <input id="bg-agent-filter" type="search" aria-label="Filter agents" placeholder="Filter agents (e.g. vps, hermes, codex)..." oninput="onBulkAgentFilter(this)" />
+          <div id="bg-agents-list" class="bulk-list"></div>
+        </div>
+        <div class="bulk-col">
+          <div class="bulk-col-head">
+            <h3>Vault accounts <span id="bg-accounts-count" class="grant-count"></span></h3>
+            <div class="row" style="gap:6px;">
+              <button type="button" id="bg-accounts-all-btn" class="mini-btn" onclick="bulkSelectAccounts('all')">All</button>
+              <button type="button" class="mini-btn" onclick="bulkSelectAccounts('none')">Clear</button>
+            </div>
+          </div>
+          <input id="bg-account-filter" type="search" aria-label="Filter accounts" placeholder="Filter accounts (e.g. instagram, github)..." oninput="onBulkAccountFilter(this)" />
+          <div id="bg-accounts-list" class="bulk-list"></div>
+        </div>
+      </div>
+      <div class="bulk-foot">
+        <div class="row" style="gap:10px;align-items:center;">
+          <button type="button" id="bg-apply-btn" class="approve" onclick="applyBulkGrants()" disabled>Select agents and accounts</button>
+          <button type="button" onclick="closeBulkGrantPanel()">Cancel</button>
+          <span id="bg-summary" class="bulk-summary" role="status"></span>
+        </div>
+        <span id="bg-msg" class="empty" role="status"></span>
+      </div>
+    </div>
     <div class="sec-body">
       <div id="agents-list">—</div>
     </div>
@@ -183,6 +226,7 @@ DASHBOARD_HTML = _HEAD + """
         <div class="row">
           <button class="approve" onclick="startOAuthFlow()">Continue in browser</button>
           <span id="oa-msg" class="empty"></span>
+          <button type="button" id="oa-bulk-btn" class="subtle hidden" onclick="openBulkGrantForSaved('oauth')">Grant to agents →</button>
         </div>
       </div>
 
@@ -204,6 +248,7 @@ DASHBOARD_HTML = _HEAD + """
         <div class="row">
           <button class="approve" onclick="saveSecretAccount()">Save to vault</button>
           <span id="tk-msg" class="empty"></span>
+          <button type="button" id="tk-bulk-btn" class="subtle hidden" onclick="openBulkGrantForSaved('token')">Grant to agents →</button>
         </div>
       </div>
     </div>
@@ -385,6 +430,8 @@ document.addEventListener('keydown', ev => {
   } else if (nav.classList.contains('open')) {
     setMenu(false);
     menu.focus();
+  } else if (bulkGrantOpen) {
+    closeBulkGrantPanel();
   }
 });
 window.addEventListener('hashchange', showSection);
@@ -417,8 +464,16 @@ let editingCronDraft = null;
 let editingDraft = [];
 let grantFilterText = '';
 let lastSavedAgent = null;
+let lastBulkSavedIds = {};
 let lastAgentsDigest = '';
 let lastPeersDigest = '';
+let bulkGrantOpen = false;
+let bulkGrantMode = 'grant';
+let bulkSelectedAgents = new Set();
+let bulkSelectedAccounts = new Set();
+let bulkAgentFilter = '';
+let bulkAccountFilter = '';
+let lastSavedUpstreamTargets = { oauth: '', token: '' };
 
 const OAUTH_PRESETS = {
   'google-workspace': {
@@ -968,6 +1023,9 @@ async function startOAuthFlow() {
       redirect_uri: document.getElementById('oa-redirect').value.trim(),
     };
     const res = await api('/admin/api/oauth/start', { method: 'POST', body: JSON.stringify(payload) });
+    lastSavedUpstreamTargets.oauth = `${payload.integration_id}/${payload.instance_id}`;
+    const obtn = document.getElementById('oa-bulk-btn');
+    if (obtn) obtn.classList.add('hidden');
     window.open(res.authorize_url, 'signet_oauth', 'width=640,height=760');
     msg.textContent = `Opened browser consent for ${res.account_id}. Complete login in the popup.`;
   } catch (err) {
@@ -996,7 +1054,13 @@ async function saveSecretAccount() {
     if (mcpUrl) upBody.config = { url: mcpUrl };
     await api('/admin/api/upstreams', { method: 'POST', body: JSON.stringify(upBody) });
     document.getElementById('tk-secret').value = '';
+    lastSavedUpstreamTargets.token = `${integ}/${inst}`;
     msg.textContent = `Encrypted '${acctId}' into Vault and wired mcp:${integ}/${inst}.`;
+    const tbtn = document.getElementById('tk-bulk-btn');
+    if (tbtn) {
+      tbtn.textContent = `Grant mcp:${integ}/${inst} to agents →`;
+      tbtn.classList.remove('hidden');
+    }
     await refreshAll();
   } catch (err) {
     msg.textContent = 'Error: ' + err.message;
@@ -1008,6 +1072,11 @@ window.addEventListener('message', (ev) => {
     document.getElementById('oa-msg').textContent = ev.data.ok
       ? 'OAuth connected and encrypted into Vault.'
       : 'OAuth flow did not complete.';
+    const obtn = document.getElementById('oa-bulk-btn');
+    if (obtn && ev.data.ok && lastSavedUpstreamTargets.oauth) {
+      obtn.textContent = `Grant mcp:${lastSavedUpstreamTargets.oauth} to agents →`;
+      obtn.classList.remove('hidden');
+    }
     refreshAll();
   }
 });
@@ -1102,10 +1171,363 @@ function findGrantIndex(list, integration, instance) {
   );
 }
 
+function toggleBulkGrantPanel(forceOpen) {
+  const next = typeof forceOpen === 'boolean' ? forceOpen : !bulkGrantOpen;
+  if (!next) {
+    closeBulkGrantPanel();
+    return;
+  }
+  bulkGrantOpen = true;
+  editingAgentId = null;
+  editingCronAgentId = null;
+  const panel = document.getElementById('bulk-grant-panel');
+  if (panel) panel.hidden = false;
+  const msg = document.getElementById('bg-msg');
+  if (msg) msg.textContent = '';
+  syncBulkGrantModeTabs();
+  renderBulkGrantLists();
+}
+
+function closeBulkGrantPanel() {
+  bulkGrantOpen = false;
+  bulkAgentFilter = '';
+  bulkAccountFilter = '';
+  const af = document.getElementById('bg-agent-filter');
+  const uf = document.getElementById('bg-account-filter');
+  if (af) af.value = '';
+  if (uf) uf.value = '';
+  const panel = document.getElementById('bulk-grant-panel');
+  if (panel) panel.hidden = true;
+  const msg = document.getElementById('bg-msg');
+  if (msg) msg.textContent = '';
+}
+
+function openBulkGrantForTarget(upstreamKey) {
+  const clean = String(upstreamKey || '').trim();
+  if (!clean) return;
+  bulkGrantMode = 'grant';
+  bulkSelectedAccounts = new Set([clean]);
+  bulkSelectedAgents = new Set();
+  bulkAgentFilter = '';
+  bulkAccountFilter = '';
+  const af = document.getElementById('bg-agent-filter');
+  const uf = document.getElementById('bg-account-filter');
+  if (af) af.value = '';
+  if (uf) uf.value = '';
+  if (location.hash !== '#agents') location.hash = '#agents';
+  toggleBulkGrantPanel(true);
+  const panel = document.getElementById('bulk-grant-panel');
+  if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function openBulkGrantForSaved(kind) {
+  const key = lastSavedUpstreamTargets[kind];
+  if (key) openBulkGrantForTarget(key);
+}
+
+function syncBulkGrantModeTabs() {
+  const gTab = document.getElementById('bg-mode-grant');
+  const rTab = document.getElementById('bg-mode-revoke');
+  const neededBtn = document.getElementById('bg-agents-needed-btn');
+  if (gTab) {
+    gTab.classList.toggle('active', bulkGrantMode === 'grant');
+    gTab.setAttribute('aria-selected', String(bulkGrantMode === 'grant'));
+  }
+  if (rTab) {
+    rTab.classList.toggle('active', bulkGrantMode === 'revoke');
+    rTab.setAttribute('aria-selected', String(bulkGrantMode === 'revoke'));
+  }
+  if (neededBtn) {
+    neededBtn.textContent = bulkGrantMode === 'grant' ? 'Missing' : 'Has selected';
+  }
+}
+
+function setBulkGrantMode(mode) {
+  bulkGrantMode = mode === 'revoke' ? 'revoke' : 'grant';
+  const msg = document.getElementById('bg-msg');
+  if (msg) msg.textContent = '';
+  syncBulkGrantModeTabs();
+  renderBulkGrantLists();
+}
+
+function onBulkAgentFilter(el) {
+  bulkAgentFilter = (el.value || '').trim().toLowerCase();
+  renderBulkGrantLists();
+}
+
+function onBulkAccountFilter(el) {
+  bulkAccountFilter = (el.value || '').trim().toLowerCase();
+  renderBulkGrantLists();
+}
+
+function agentGrantKeySet(agent) {
+  return new Set((agent.grants || []).map(g => grantKey(g)));
+}
+
+function bulkAgentDeltaCount(agent, selectedAccountKeys) {
+  if (!selectedAccountKeys.length) return 0;
+  const have = agentGrantKeySet(agent);
+  let delta = 0;
+  for (const key of selectedAccountKeys) {
+    if (bulkGrantMode === 'grant' && !have.has(key)) delta += 1;
+    if (bulkGrantMode === 'revoke' && have.has(key)) delta += 1;
+  }
+  return delta;
+}
+
+function visibleBulkAgents() {
+  return agentsCache.filter(a => {
+    if (!a.active) return false;
+    if (!bulkAgentFilter) return true;
+    const hay = `${a.id} ${a.name || ''} ${a.description || ''}`.toLowerCase();
+    return hay.includes(bulkAgentFilter);
+  });
+}
+
+function visibleBulkUpstreams() {
+  return upstreamsCache.filter(u => {
+    if (!bulkAccountFilter) return true;
+    const hay = `${u.id} ${u.integration_id} ${u.instance_id} ${u.description || ''}`.toLowerCase();
+    return hay.includes(bulkAccountFilter);
+  });
+}
+
+function toggleBulkAgent(cb) {
+  const id = cb.dataset.agentId;
+  if (!id) return;
+  if (cb.checked) bulkSelectedAgents.add(id);
+  else bulkSelectedAgents.delete(id);
+  renderBulkGrantLists();
+}
+
+function toggleBulkAccount(cb) {
+  const key = cb.dataset.upstreamKey;
+  if (!key) return;
+  if (cb.checked) bulkSelectedAccounts.add(key);
+  else bulkSelectedAccounts.delete(key);
+  renderBulkGrantLists();
+}
+
+function bulkSelectAgents(mode) {
+  const msg = document.getElementById('bg-msg');
+  if (msg) msg.textContent = '';
+  const vis = visibleBulkAgents();
+  if (mode === 'all') {
+    for (const a of vis) bulkSelectedAgents.add(a.id);
+  } else if (mode === 'none') {
+    for (const a of vis) bulkSelectedAgents.delete(a.id);
+  } else if (mode === 'needed') {
+    const keys = Array.from(bulkSelectedAccounts);
+    if (!keys.length) {
+      if (msg) msg.textContent = 'Select one or more accounts first.';
+      return;
+    }
+    bulkSelectedAgents.clear();
+    for (const a of vis) {
+      if (bulkAgentDeltaCount(a, keys) > 0) bulkSelectedAgents.add(a.id);
+    }
+  }
+  renderBulkGrantLists();
+}
+
+function bulkSelectAccounts(mode) {
+  const msg = document.getElementById('bg-msg');
+  if (msg) msg.textContent = '';
+  const vis = visibleBulkUpstreams();
+  if (mode === 'all') {
+    for (const u of vis) bulkSelectedAccounts.add(`${u.integration_id}/${u.instance_id}`);
+  } else if (mode === 'none') {
+    for (const u of vis) bulkSelectedAccounts.delete(`${u.integration_id}/${u.instance_id}`);
+  }
+  renderBulkGrantLists();
+}
+
+function renderBulkGrantLists() {
+  if (!bulkGrantOpen) return;
+  const activeAgents = agentsCache.filter(a => a.active);
+  const activeIds = new Set(activeAgents.map(a => a.id));
+  for (const id of Array.from(bulkSelectedAgents)) {
+    if (!activeIds.has(id)) bulkSelectedAgents.delete(id);
+  }
+  const knownKeys = new Set(upstreamsCache.map(u => `${u.integration_id}/${u.instance_id}`));
+  for (const key of Array.from(bulkSelectedAccounts)) {
+    if (!knownKeys.has(key)) bulkSelectedAccounts.delete(key);
+  }
+
+  const visAgents = visibleBulkAgents();
+  const visUpstreams = visibleBulkUpstreams();
+  const selectedKeys = Array.from(bulkSelectedAccounts);
+  const isRevoke = bulkGrantMode === 'revoke';
+
+  const allAgentsBtn = document.getElementById('bg-agents-all-btn');
+  if (allAgentsBtn) allAgentsBtn.textContent = bulkAgentFilter ? 'All visible' : 'All';
+  const allAccountsBtn = document.getElementById('bg-accounts-all-btn');
+  if (allAccountsBtn) allAccountsBtn.textContent = bulkAccountFilter ? 'All visible' : 'All';
+
+  const aCountEl = document.getElementById('bg-agents-count');
+  if (aCountEl) aCountEl.textContent = `${bulkSelectedAgents.size} of ${activeAgents.length}`;
+  const uCountEl = document.getElementById('bg-accounts-count');
+  if (uCountEl) uCountEl.textContent = `${bulkSelectedAccounts.size} of ${upstreamsCache.length}`;
+
+  const aListEl = document.getElementById('bg-agents-list');
+  if (aListEl) {
+    aListEl.innerHTML = visAgents.length ? visAgents.map(a => {
+      const checked = bulkSelectedAgents.has(a.id);
+      const delta = bulkAgentDeltaCount(a, selectedKeys);
+      let badge = '';
+      if (selectedKeys.length) {
+        if (!isRevoke) {
+          badge = delta > 0
+            ? `<span class="tag allow">+${delta}</span>`
+            : `<span class="tag">has all</span>`;
+        } else {
+          badge = delta > 0
+            ? `<span class="tag deny">-${delta}</span>`
+            : `<span class="tag">none</span>`;
+        }
+      } else {
+        const total = (a.grants || []).length;
+        badge = `<span class="tag">${total}</span>`;
+      }
+      return `
+        <label class="bulk-row${checked ? ' checked' : ''}${checked && isRevoke ? ' revoke-mode' : ''}">
+          <span class="bulk-row-main">
+            <input type="checkbox" data-agent-id="${escHtml(a.id)}" ${checked ? 'checked' : ''} onchange="toggleBulkAgent(this)" />
+            <span class="bulk-row-text">
+              <strong style="font-size:13.5px;">${escHtml(a.id)}</strong>
+              ${a.name && a.name !== a.id ? `<span class="bulk-row-sub">${escHtml(a.name)}</span>` : ''}
+            </span>
+          </span>
+          ${badge}
+        </label>`;
+    }).join('') : '<div class="empty">No matching active agents.</div>';
+  }
+
+  const coverageByKey = {};
+  for (const a of activeAgents) {
+    for (const k of agentGrantKeySet(a)) {
+      coverageByKey[k] = (coverageByKey[k] || 0) + 1;
+    }
+  }
+
+  const uListEl = document.getElementById('bg-accounts-list');
+  if (uListEl) {
+    uListEl.innerHTML = visUpstreams.length ? visUpstreams.map(u => {
+      const key = `${u.integration_id}/${u.instance_id}`;
+      const checked = bulkSelectedAccounts.has(key);
+      const cov = coverageByKey[key] || 0;
+      return `
+        <label class="bulk-row${checked ? ' checked' : ''}${checked && isRevoke ? ' revoke-mode' : ''}">
+          <span class="bulk-row-main">
+            <input type="checkbox" data-upstream-key="${escHtml(key)}" ${checked ? 'checked' : ''} onchange="toggleBulkAccount(this)" />
+            <span class="bulk-row-text">
+              <span class="grant-item-id">mcp:${escHtml(key)}</span>
+              ${u.description ? `<span class="bulk-row-sub">${escHtml(u.description)}</span>` : ''}
+            </span>
+          </span>
+          <span class="tag">${cov}/${activeAgents.length}</span>
+        </label>`;
+    }).join('') : '<div class="empty">No matching Vault accounts.</div>';
+  }
+
+  let willChange = 0;
+  let alreadyDone = 0;
+  for (const a of activeAgents) {
+    if (!bulkSelectedAgents.has(a.id)) continue;
+    if (bulkAgentDeltaCount(a, selectedKeys) > 0) willChange += 1;
+    else alreadyDone += 1;
+  }
+
+  const applyBtn = document.getElementById('bg-apply-btn');
+  const sumEl = document.getElementById('bg-summary');
+  if (applyBtn) {
+    applyBtn.classList.toggle('approve', !isRevoke);
+    applyBtn.classList.toggle('deny-solid', isRevoke);
+    if (!bulkSelectedAgents.size || !selectedKeys.length) {
+      applyBtn.disabled = true;
+      applyBtn.textContent = 'Select agents and accounts';
+    } else if (!willChange) {
+      applyBtn.disabled = true;
+      applyBtn.textContent = isRevoke ? 'Nothing to revoke' : 'Already granted';
+    } else {
+      applyBtn.disabled = false;
+      const acctWord = selectedKeys.length === 1 ? 'account' : 'accounts';
+      const agWord = willChange === 1 ? 'agent' : 'agents';
+      applyBtn.textContent = isRevoke
+        ? `Revoke ${selectedKeys.length} ${acctWord} from ${willChange} ${agWord}`
+        : `Grant ${selectedKeys.length} ${acctWord} to ${willChange} ${agWord}`;
+    }
+  }
+  if (sumEl) {
+    const notes = [];
+    if (willChange && alreadyDone) {
+      notes.push(isRevoke ? `${alreadyDone} already without` : `${alreadyDone} already granted`);
+    }
+    if (willChange && ownerKeysState.owner_policy_lock_active) {
+      notes.push('1 Touch ID confirmation');
+    }
+    sumEl.textContent = notes.join(' · ');
+  }
+}
+
+async function applyBulkGrants() {
+  const applyBtn = document.getElementById('bg-apply-btn');
+  const msgEl = document.getElementById('bg-msg');
+  const lockMsg = document.getElementById('owner-lock-msg');
+  const agentIds = Array.from(bulkSelectedAgents);
+  const grants = Array.from(bulkSelectedAccounts).map(key => {
+    const idx = key.indexOf('/');
+    return idx === -1
+      ? { integration: key, instance: '*' }
+      : { integration: key.slice(0, idx), instance: key.slice(idx + 1) || '*' };
+  });
+  if (!agentIds.length || !grants.length) return;
+  if (applyBtn) applyBtn.disabled = true;
+  if (msgEl) msgEl.textContent = ownerKeysState.owner_policy_lock_active ? 'Waiting for Touch ID...' : 'Applying...';
+  try {
+    const res = await api('/admin/api/agents/bulk-grants', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: bulkGrantMode,
+        agent_ids: agentIds,
+        grants,
+      }),
+    });
+    const updated = res.agents || [];
+    const now = Date.now();
+    for (const ua of updated) {
+      const idx = agentsCache.findIndex(a => a.id === ua.id);
+      if (idx !== -1) agentsCache[idx] = ua;
+      lastBulkSavedIds[ua.id] = { count: (ua.grants || []).length, at: now };
+    }
+    const updCount = (res.updated_ids || []).length;
+    const unchCount = (res.unchanged_ids || []).length;
+    const verb = bulkGrantMode === 'revoke' ? 'Revoked' : 'Granted';
+    const acctWord = grants.length === 1 ? 'account' : 'accounts';
+    const agWord = updCount === 1 ? 'agent' : 'agents';
+    const suffix = unchCount ? ` (${unchCount} unchanged)` : '';
+    if (lockMsg) {
+      lockMsg.textContent = updCount
+        ? `${verb} ${grants.length} ${acctWord} across ${updCount} ${agWord}${suffix}.`
+        : 'No changes needed — selected agents already matched.';
+    }
+    bulkSelectedAgents.clear();
+    bulkSelectedAccounts.clear();
+    closeBulkGrantPanel();
+    lastAgentsDigest = '';
+    renderAgents();
+    await refreshAll();
+  } catch (err) {
+    if (msgEl) msgEl.textContent = 'Error: ' + err.message;
+    renderBulkGrantLists();
+  }
+}
+
 function openGrantEditor(btn) {
   const id = btn.dataset.agentId;
   const agent = agentsCache.find(a => a.id === id);
   if (!agent) return;
+  if (bulkGrantOpen) closeBulkGrantPanel();
   editingAgentId = id;
   editingDraft = JSON.parse(JSON.stringify(agent.grants || []));
   grantFilterText = '';
@@ -1289,8 +1711,14 @@ function renderAgents() {
   agentsEl.innerHTML = agentsCache.length ? agentsCache.map(a => {
     const isEditing = editingAgentId === a.id;
     const isEditingCron = editingCronAgentId === a.id;
-    const savedRecently = lastSavedAgent && lastSavedAgent.id === a.id && (Date.now() - lastSavedAgent.at) < 12000;
     const grants = a.grants || [];
+    const savedRecently =
+      (lastSavedAgent && lastSavedAgent.id === a.id && (Date.now() - lastSavedAgent.at) < 12000) ||
+      (lastBulkSavedIds[a.id] && (Date.now() - lastBulkSavedIds[a.id].at) < 12000);
+    const savedCount =
+      (lastSavedAgent && lastSavedAgent.id === a.id && (Date.now() - lastSavedAgent.at) < 12000)
+        ? lastSavedAgent.count
+        : (lastBulkSavedIds[a.id] ? lastBulkSavedIds[a.id].count : grants.length);
     const customNotes = grants.filter(g => g.plain_english || g.hard_confirm?.length || g.deny?.length || g.allow?.length);
     const agentMandates = cronMandatesCache.filter(m => m.agent_id === a.id);
     const cronDraft = isEditingCron ? (editingCronDraft || {}) : {};
@@ -1306,7 +1734,7 @@ function renderAgents() {
           <span>escalation: <code>${escHtml(a.escalation_mode)}</code></span>
           <span>strict lease: <code>${a.enforce_lease}</code></span>
           <span><code>${grants.length}</code> ${grants.length === 1 ? 'account' : 'accounts'}</span>
-          ${savedRecently ? `<span class="grant-saved">Saved (${lastSavedAgent.count})</span>` : ''}
+          ${savedRecently ? `<span class="grant-saved">Saved (${savedCount})</span>` : ''}
         </div>
         ${!isEditing ? `
           ${grants.length ? `
@@ -1741,12 +2169,14 @@ async function refreshAll() {
     }
     if (!editingAgentId && !editingCronAgentId) {
       const savedActive = lastSavedAgent && (Date.now() - lastSavedAgent.at) < 12000 ? `${lastSavedAgent.id}:${lastSavedAgent.count}` : '';
-      const digest = JSON.stringify([agentsCache, cronMandatesCache, upstreamsCache.map(u => [u.id, u.description || '']), savedActive]);
+      const bulkSavedActive = Object.entries(lastBulkSavedIds).filter(([, v]) => (Date.now() - v.at) < 12000).map(([k, v]) => `${k}:${v.count}`).join(',');
+      const digest = JSON.stringify([agentsCache, cronMandatesCache, upstreamsCache.map(u => [u.id, u.description || '']), savedActive, bulkSavedActive]);
       if (digest !== lastAgentsDigest) {
         lastAgentsDigest = digest;
         renderAgents();
       }
     }
+    if (bulkGrantOpen) renderBulkGrantLists();
 
     const intDigest = JSON.stringify([integrations.integrations || [], upstreamsCache.map(u => [u.integration_id, u.id])]);
     if (intDigest !== lastIntegrationsDigest) {
@@ -1767,7 +2197,7 @@ async function refreshAll() {
             </div>
             <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">${escHtml(i.description || '')}</div>
             ${i.plain_english_guidance ? `<div style="font-size:12.5px;color:var(--subtle);margin-bottom:6px;">${escHtml(i.plain_english_guidance)}</div>` : ''}
-            <div style="font-size:12px;color:var(--subtle);">Active instances: ${insts.length ? insts.map(u => `<code>${escHtml(u.id)}</code>`).join(', ') : 'none yet'}</div>
+            <div style="font-size:12px;color:var(--subtle);display:flex;flex-wrap:wrap;gap:6px;align-items:center;"><span>Active instances:</span> ${insts.length ? insts.map(u => `<button type="button" class="inst-chip" data-upstream-key="${escHtml(u.id)}" onclick="openBulkGrantForTarget(this.dataset.upstreamKey)" title="Bulk grant mcp:${escHtml(u.id)} to agents">${escHtml(u.id)}</button>`).join('') : '<span>none yet</span>'}</div>
           </div>
         `;
       }).join('') + `</div>`;

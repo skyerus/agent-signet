@@ -71,8 +71,10 @@ from .touchid import (
     OwnerPolicyChallengeManager,
     TouchIdChallengeManager,
     canonical_agent_policy_payload,
+    canonical_batch_agent_policy_payload,
     canonical_cron_mandate_payload,
     canonical_owner_admin_payload,
+    encode_batch_policy_seal_nonce,
     verify_sealed_agent_policy,
     verify_sealed_cron_mandate,
 )
@@ -3631,6 +3633,182 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 )
                 ctx.upstreams.invalidate_tool_cache(up["id"])
                 self._send_json(200, {"upstream": up})
+                return
+
+            if path == "/admin/api/agents/bulk-grants":
+                action = str(body.get("action") or "grant").strip().lower()
+                if action not in ("grant", "revoke"):
+                    self._send_json(400, {"error": "'action' must be 'grant' or 'revoke'"})
+                    return
+                raw_agent_ids = body.get("agent_ids")
+                raw_grants = body.get("grants")
+                if not isinstance(raw_agent_ids, list) or not raw_agent_ids:
+                    self._send_json(400, {"error": "'agent_ids' must be a non-empty list of agent IDs"})
+                    return
+                if not isinstance(raw_grants, list) or not raw_grants or not all(isinstance(g, dict) for g in raw_grants):
+                    self._send_json(400, {"error": "'grants' must be a non-empty list of grant objects"})
+                    return
+
+                agent_ids: list[str] = []
+                seen_aids: set[str] = set()
+                for raw_aid in raw_agent_ids:
+                    aid = str(raw_aid or "").strip()
+                    if not aid:
+                        self._send_json(400, {"error": "'agent_ids' cannot contain empty strings"})
+                        return
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        agent_ids.append(aid)
+
+                def _grant_key(g: dict[str, Any]) -> str:
+                    if g.get("integration"):
+                        return f"{str(g['integration']).strip()}/{str(g.get('instance') or '*').strip() or '*'}"
+                    return str(g.get("upstream") or "*").strip()
+
+                normalized_grants: list[dict[str, Any]] = []
+                seen_gkeys: set[str] = set()
+                for raw_g in raw_grants:
+                    g = dict(raw_g)
+                    integ = str(g.get("integration") or "").strip()
+                    upstream = str(g.get("upstream") or "").strip()
+                    if integ:
+                        inst = str(g.get("instance") or "*").strip() or "*"
+                        g["integration"] = integ
+                        g["instance"] = inst
+                        g.pop("upstream", None)
+                    elif upstream:
+                        g["upstream"] = upstream
+                    else:
+                        self._send_json(400, {"error": "Each grant object requires 'integration' or 'upstream'"})
+                        return
+                    gk = _grant_key(g)
+                    if gk not in seen_gkeys:
+                        seen_gkeys.add(gk)
+                        normalized_grants.append(g)
+
+                override_fields = ("hard_confirm", "deny", "allow", "plain_english")
+                existing_agents: list[dict[str, Any]] = []
+                for aid in agent_ids:
+                    existing = ctx.store.get_agent(aid)
+                    if existing is None:
+                        self._send_json(404, {"error": f"Agent not found: {aid}"})
+                        return
+                    if not existing.get("active", True):
+                        self._send_json(400, {"error": f"Cannot update grants for revoked agent: {aid}"})
+                        return
+                    existing_agents.append(existing)
+
+                changed_entries: list[dict[str, Any]] = []
+                unchanged_ids: list[str] = []
+                target_keys = {_grant_key(g) for g in normalized_grants}
+                for existing in existing_agents:
+                    cur_grants = [dict(g) for g in (existing.get("grants") or [])]
+                    if action == "grant":
+                        next_grants = list(cur_grants)
+                        for g in normalized_grants:
+                            gk = _grant_key(g)
+                            idx = next((i for i, cg in enumerate(next_grants) if _grant_key(cg) == gk), -1)
+                            has_overrides = any(g.get(f) for f in override_fields)
+                            if idx == -1:
+                                next_grants.append(dict(g))
+                            elif has_overrides:
+                                next_grants[idx] = dict(g)
+                    else:
+                        next_grants = [cg for cg in cur_grants if _grant_key(cg) not in target_keys]
+
+                    cur_canon = json.dumps(cur_grants, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                    next_canon = json.dumps(next_grants, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                    if next_canon == cur_canon:
+                        unchanged_ids.append(str(existing["id"]))
+                    else:
+                        changed_entries.append(
+                            {
+                                "agent_id": str(existing["id"]),
+                                "assurance_tier": str(existing["assurance_tier"]),
+                                "enforce_lease": bool(existing["enforce_lease"]),
+                                "grants": next_grants,
+                            }
+                        )
+
+                if not changed_entries:
+                    self._send_json(
+                        200,
+                        {
+                            "action": action,
+                            "updated_ids": [],
+                            "unchanged_ids": unchanged_ids,
+                            "agents": [],
+                        },
+                    )
+                    return
+
+                batch_manifest = ""
+                if len(changed_entries) == 1:
+                    only = changed_entries[0]
+                    target_id = only["agent_id"]
+                    payload_fn = lambda n, _e=only: canonical_agent_policy_payload(
+                        agent_id=_e["agent_id"],
+                        assurance_tier=_e["assurance_tier"],
+                        enforce_lease=_e["enforce_lease"],
+                        grants=_e["grants"],
+                        nonce=n,
+                    )
+                else:
+                    _, batch_manifest = canonical_batch_agent_policy_payload(entries=changed_entries, nonce="preview")
+                    sorted_ids = sorted(e["agent_id"] for e in changed_entries)
+                    target_id = "batch:" + hashlib.sha256(",".join(sorted_ids).encode("utf-8")).hexdigest()[:16]
+                    payload_fn = lambda n, _es=changed_entries: canonical_batch_agent_policy_payload(
+                        entries=_es,
+                        nonce=n,
+                    )[0]
+
+                ok_auth, key_id, sig_hex, seal_nonce = _require_owner_auth(
+                    action="bulk_update_grants",
+                    target_id=target_id,
+                    payload_fn=payload_fn,
+                    reason=(
+                        f"Signet Admin: bulk {action} {len(normalized_grants)} account(s) "
+                        f"across {len(changed_entries)} agent(s)"
+                    ),
+                )
+                if not ok_auth:
+                    return
+
+                stored_nonce = ""
+                if sig_hex and seal_nonce and key_id:
+                    stored_nonce = (
+                        encode_batch_policy_seal_nonce(batch_manifest, seal_nonce)
+                        if len(changed_entries) >= 2
+                        else seal_nonce
+                    )
+
+                updated_agents = ctx.store.bulk_update_agent_grants(
+                    [(e["agent_id"], e["grants"]) for e in changed_entries],
+                    policy_sig_hex=sig_hex,
+                    policy_sig_nonce=stored_nonce,
+                    policy_sig_key_id=key_id,
+                )
+                targets_preview = ", ".join(sorted(target_keys)[:12]) + ("..." if len(target_keys) > 12 else "")
+                verb = "Bulk granted" if action == "grant" else "Bulk revoked"
+                for ua in updated_agents:
+                    ctx.store.record_audit(
+                        ua["id"],
+                        "grants_updated",
+                        f"agent:{ua['id']}",
+                        "allow",
+                        f"{verb} ({len(normalized_grants)}): {targets_preview} -> {len(ua.get('grants') or [])} total",
+                        "admin",
+                        0,
+                    )
+                self._send_json(
+                    200,
+                    {
+                        "action": action,
+                        "updated_ids": [ua["id"] for ua in updated_agents],
+                        "unchanged_ids": unchanged_ids,
+                        "agents": updated_agents,
+                    },
+                )
                 return
 
             if path == "/admin/api/agents":
