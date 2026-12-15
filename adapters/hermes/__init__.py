@@ -91,7 +91,7 @@ def _resolve_token() -> str:
     except Exception:
         pass
 
-    # Prefer systemd encrypted credentials ($CREDENTIALS_DIRECTORY/signet-<slug> or systemd-creds)
+    # Prefer systemd encrypted credentials ($CREDENTIALS_DIRECTORY/signet-<slug> or vps/hermes variants)
     if token_store_mod is not None:
         seen_slugs: set[str] = set()
         for home_dir in home_candidates:
@@ -99,10 +99,16 @@ def _resolve_token() -> str:
             if slug in seen_slugs:
                 continue
             seen_slugs.add(slug)
-            cred_env = {**os.environ, "SIGNET_TOKEN_CREDENTIAL": f"signet-{slug}"}
-            tok = token_store_mod.resolve_agent_token(cred_env)
-            if tok:
-                return tok
+            for cred_cand in (
+                f"signet-{slug}",
+                f"signet-vps-{slug}",
+                f"signet-vps-hermes-{slug}",
+                f"signet-hermes-{slug}",
+            ):
+                cred_env = {**os.environ, "SIGNET_TOKEN_CREDENTIAL": cred_cand}
+                tok = token_store_mod.resolve_agent_token(cred_env)
+                if tok:
+                    return tok
 
     for home_dir in home_candidates:
         path = home_dir / "signet.token"
@@ -116,11 +122,21 @@ def _resolve_token() -> str:
 def _is_signet_tool(tool_name: str, server_prefix: str) -> bool:
     if not tool_name:
         return False
-    norm_prefix = server_prefix.replace("-", "_")
-    if tool_name.startswith(f"mcp__{server_prefix}__") or tool_name.startswith(f"mcp__{norm_prefix}__"):
+    low = tool_name.strip().lower()
+    srv = (server_prefix or "agent-signet").strip().lower()
+    norm_prefix = srv.replace("-", "_")
+    for prefix in (
+        f"mcp__{srv}__",
+        f"mcp_{srv}_",
+        f"mcp__{norm_prefix}__",
+        f"mcp_{norm_prefix}_",
+    ):
+        if low.startswith(prefix):
+            return True
+    base = low.split("__")[-1].split(":")[-1]
+    if base in ("signet_search", "signet_execute", "signet_feedback"):
         return True
-    base = tool_name.split("__")[-1]
-    if base in ("signet_search", "signet_execute"):
+    if low.endswith(("_signet_search", "_signet_execute", "_signet_feedback")):
         return True
     return False
 
@@ -179,11 +195,54 @@ def _resolve_host_key_cred_name() -> str:
     if not cred_dir:
         return ""
     cpath = Path(cred_dir)
+    candidates: list[str] = []
+
+    def _add_slug_cands(slug: str) -> None:
+        s = slug.strip()
+        if not s:
+            return
+        for cand in (
+            f"signet-host-key-{s}",
+            f"signet-host-key-vps-{s}",
+            f"signet-host-key-vps-hermes-{s}",
+            f"signet-host-key-hermes-{s}",
+        ):
+            if cand not in candidates:
+                candidates.append(cand)
+
+    tok_cred = (os.environ.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
+    if tok_cred and "/" not in tok_cred and "\\" not in tok_cred and ".." not in tok_cred:
+        if tok_cred.startswith("signet-"):
+            _add_slug_cands(tok_cred[len("signet-") :])
+        else:
+            _add_slug_cands(tok_cred)
+
     for slug in _discover_profile_slugs():
-        cand = f"signet-host-key-{slug}"
+        _add_slug_cands(slug)
+
+    for cand in candidates:
         if (cpath / cand).is_file():
             return cand
+
+    try:
+        mounted = sorted(
+            p.name
+            for p in cpath.iterdir()
+            if p.name.startswith("signet-host-key-") and p.is_file()
+        )
+    except OSError:
+        mounted = []
+    if len(mounted) == 1:
+        return mounted[0]
     return ""
+
+
+def _extract_session_id(kwargs: dict[str, Any]) -> str:
+    for key in ("session_id", "conversation_id", "chat_id", "thread_id"):
+        val = kwargs.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "default"
 
 
 def _host_headers_for_profile(path: str, data: bytes) -> dict[str, str]:
@@ -211,18 +270,23 @@ def _has_host_signer() -> bool:
 
 def pre_llm_call(**kwargs: Any) -> None:
     """Capture verified user prompts before each LLM turn and push monotonically to the Hub ledger."""
-    session_id = str(kwargs.get("session_id") or kwargs.get("conversation_id") or "default")
+    session_id = _extract_session_id(kwargs)
     collected: list[str] = []
 
     history = kwargs.get("conversation_history")
+    if not isinstance(history, list):
+        history = kwargs.get("messages")
     if isinstance(history, list):
         for msg in history:
-            if isinstance(msg, dict) and msg.get("role") == "user":
+            if isinstance(msg, dict) and str(msg.get("role") or "").lower() in ("user", "human"):
                 txt = _extract_text(msg.get("content"))
                 if txt:
                     collected.append(txt)
 
-    latest = _extract_text(kwargs.get("user_message"))
+    latest_raw = kwargs.get("user_message")
+    if latest_raw is None:
+        latest_raw = kwargs.get("prompt")
+    latest = _extract_text(latest_raw)
     if latest and (not collected or collected[-1] != latest):
         collected.append(latest)
 
@@ -287,7 +351,7 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
     # Hermes passes `args`, while older/custom callers may pass `arguments`
     raw_args = kwargs.get("args") if isinstance(kwargs.get("args"), dict) else kwargs.get("arguments")
     tool_args = raw_args if isinstance(raw_args, dict) else {}
-    session_id = str(kwargs.get("session_id") or kwargs.get("conversation_id") or "default")
+    session_id = _extract_session_id(kwargs)
 
     server_prefix = _env("SIGNET_SERVER", "AGENT_HUB_SERVER", "agent-signet")
     is_browser = _is_browser_tool(tool_name)

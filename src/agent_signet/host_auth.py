@@ -37,20 +37,79 @@ def execution_key(code: str, ticket: str) -> str:
     return "call:" + hashlib.sha256(bytes.fromhex(ticket) + code.encode("utf-8")).hexdigest()
 
 
+def _candidate_host_key_cred_names(cred_dir: Path) -> list[str]:
+    """Derive deterministic systemd credential name candidates from token cred or Hermes profile."""
+    cands: list[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in cands:
+            cands.append(name)
+
+    def _add_slug_variants(slug: str) -> None:
+        clean = slug.strip()
+        if not clean:
+            return
+        _add(f"signet-host-key-{clean}")
+        if not clean.startswith("vps-"):
+            _add(f"signet-host-key-vps-{clean}")
+        if not clean.startswith(("vps-hermes-", "hermes-")):
+            _add(f"signet-host-key-vps-hermes-{clean}")
+            _add(f"signet-host-key-hermes-{clean}")
+
+    tok_cred = (os.environ.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
+    if tok_cred and "/" not in tok_cred and "\\" not in tok_cred and ".." not in tok_cred:
+        if tok_cred.startswith("signet-host-key-"):
+            _add(tok_cred)
+        elif tok_cred.startswith("signet-"):
+            _add_slug_variants(tok_cred[len("signet-") :])
+        else:
+            _add_slug_variants(tok_cred)
+
+    hermes_home = (os.environ.get("HERMES_HOME") or "").strip()
+    if hermes_home:
+        hp = Path(hermes_home).expanduser()
+        slug = hp.name if (hp.parent.name == "profiles" and hp.name) else "main"
+        _add_slug_variants(slug)
+
+    for cand in cands:
+        if (cred_dir / cand).is_file():
+            return [cand]
+
+    # Single-agent systemd unit fallback: if exactly one host key credential is mounted, use it unambiguously.
+    try:
+        mounted = sorted(
+            p.name
+            for p in cred_dir.iterdir()
+            if p.name.startswith("signet-host-key-") and p.is_file()
+        )
+    except OSError:
+        mounted = []
+    if len(mounted) == 1:
+        return mounted
+    return []
+
+
 def _resolve_host_key_path() -> Path | None:
     filename = (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
     if filename:
         return Path(filename).expanduser()
-    cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
     cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
-    if not cred_name or not cred_dir:
+    if not cred_dir:
         return None
-    if "/" in cred_name or "\\" in cred_name or ".." in cred_name:
-        raise ValueError("Invalid Signet host key credential name")
-    cred_path = Path(cred_dir) / cred_name
-    if not cred_path.is_file():
-        return None
-    return cred_path
+    cdir_path = Path(cred_dir)
+    cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+    if cred_name:
+        if "/" in cred_name or "\\" in cred_name or ".." in cred_name:
+            raise ValueError("Invalid Signet host key credential name")
+        cred_path = cdir_path / cred_name
+        if not cred_path.is_file():
+            return None
+        return cred_path
+    for cand in _candidate_host_key_cred_names(cdir_path):
+        cred_path = cdir_path / cand
+        if cred_path.is_file():
+            return cred_path
+    return None
 
 
 def _load_host_key() -> bytes | None:
@@ -78,9 +137,10 @@ def has_host_key() -> bool:
     """Return True if a host signing key path or systemd credential is configured."""
     if (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip():
         return True
-    cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
-    cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
-    return bool(cred_name and cred_dir and (Path(cred_dir) / cred_name).is_file())
+    try:
+        return _resolve_host_key_path() is not None
+    except ValueError:
+        return False
 
 
 def host_headers(path: str, body: bytes) -> dict[str, str]:

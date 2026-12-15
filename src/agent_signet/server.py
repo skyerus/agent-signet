@@ -2164,6 +2164,11 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 code_str = str(tool_args.get("code") or "")
                 exec_id = execution_id or hashlib.sha256(code_str.encode("utf-8")).hexdigest()[:32]
+                if not user_messages and conversation_id:
+                    ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
+                    if ledger_ctx and ledger_ctx["user_messages"]:
+                        user_messages = list(ledger_ctx["user_messages"])
+                        conversation_id = ledger_ctx["session_id"]
                 raw_ttl = body.get("ttl_seconds")
                 ctx_ttl: float | None = None
                 if isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
@@ -2639,6 +2644,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             if method == "tools/list":
                 upstream_filter = str(params.get("upstream") or "").strip().lower()
+                if upstream_filter.startswith("mcp:"):
+                    upstream_filter = upstream_filter[4:].strip()
+                if upstream_filter.endswith(":"):
+                    upstream_filter = upstream_filter[:-1].strip()
+                if "/" not in upstream_filter and "__" in upstream_filter:
+                    uf_parts = [p for p in upstream_filter.split("__") if p]
+                    if len(uf_parts) >= 2:
+                        upstream_filter = f"{uf_parts[0]}/{uf_parts[1]}"
                 disabled_peers = {p["id"] for p in ctx.store.list_peers() if not p["enabled"]}
                 granted_upstreams: list[dict[str, Any]] = []
                 for up in ctx.store.list_upstreams():

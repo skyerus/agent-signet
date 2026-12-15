@@ -330,6 +330,56 @@ def _is_protected_write_path(path_str: str) -> bool:
     return False
 
 
+_SENSITIVE_READ_FRAGMENTS = (
+    "/.agent-signet/",
+    "/etc/shadow",
+    "/etc/passwd",
+    "/library/keychains/",
+    "/.docker/config.json",
+    "/.kube/config",
+)
+_SENSITIVE_READ_BASENAMES = frozenset(
+    {
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials.json",
+        "token.json",
+        "secrets.json",
+        "secret.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+    }
+)
+_SENSITIVE_READ_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
+_SAFE_ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def _is_sensitive_read_secret_path(path_str: str) -> bool:
+    """Return True if a path points to credentials, private keys, env secrets, or protected rules."""
+    if _is_protected_path(path_str) or _is_protected_write_path(path_str):
+        return True
+    expanded = os.path.expanduser(path_str)
+    home = _HOME_STR
+    candidates = (path_str, expanded, "~" + expanded[len(home) :]) if expanded.startswith(home) else (path_str, expanded)
+    for cand in candidates:
+        norm = cand.replace("\\", "/").lower()
+        for frag in _SENSITIVE_READ_FRAGMENTS:
+            if frag in norm or norm.endswith(frag.rstrip("/")):
+                return True
+        base = norm.rsplit("/", 1)[-1]
+        if base in _SENSITIVE_READ_BASENAMES:
+            return True
+        if base.startswith(".env.") and base not in _SAFE_ENV_EXAMPLES:
+            return True
+        if any(base.endswith(suf) for suf in _SENSITIVE_READ_SUFFIXES):
+            return True
+    return False
+
+
 def _inside_workspace(path_str: str, workspace_root: str) -> bool:
     if not workspace_root:
         return False
@@ -898,6 +948,21 @@ class LocalGuardEngine:
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
     ) -> dict[str, Any]:
+        # Exempt read-only local file reads (outside protected credential/secret/rule paths)
+        # from the write/external prompt-verification gate when no verified user prompt is attached.
+        clean_user_msgs = [str(m).strip() for m in user_messages if str(m).strip()]
+        if not clean_user_msgs and not hard_rail_reason and tool_name in READ_TOOLS:
+            read_paths = _extract_paths(tool_args)
+            if not any(_is_sensitive_read_secret_path(p) for p in read_paths):
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_readonly_no_prompt",
+                    "reason": (
+                        f"Read-only local tool ({tool_name}) outside protected credential/secret/rule paths "
+                        "is exempt from the write/external prompt-verification gate."
+                    ),
+                }
+
         cfg = self.judge.config
         if cfg.provider == "heuristic":
             return self._heuristic_guard(
@@ -1248,6 +1313,58 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                 return
             self._send_json(404, {"error": "Not found"})
 
+        @staticmethod
+        def _ingest_browser_observation(obs_payload: dict[str, Any], *, default_scope: str = "default") -> Any:
+            scope_key = str(obs_payload.get("scope_key") or obs_payload.get("conversation_id") or default_scope or "default").strip()
+            page_id = str(obs_payload.get("page_id") if obs_payload.get("page_id") is not None else "default")
+            url = str(obs_payload.get("url") or "").strip()
+            title = str(obs_payload.get("title") or "").strip()
+            elements = obs_payload.get("elements") if isinstance(obs_payload.get("elements"), dict) else None
+            pages = obs_payload.get("pages") if isinstance(obs_payload.get("pages"), dict) else None
+            screenshot_b64 = str(obs_payload.get("screenshot_b64") or "")
+            screenshot_mime = str(obs_payload.get("screenshot_mime") or "")
+            width = int(obs_payload.get("width") or 0)
+            height = int(obs_payload.get("height") or 0)
+
+            cua_raw = obs_payload.get("cua_observation")
+            if cua_raw is None and isinstance(obs_payload.get("snapshot_text"), str) and obs_payload["snapshot_text"].lstrip().startswith("{"):
+                cua_raw = obs_payload["snapshot_text"]
+            if cua_raw:
+                parsed_cua = parse_cua_observation(cua_raw)
+                if parsed_cua:
+                    if page_id == "default" and parsed_cua.get("page_id"):
+                        page_id = str(parsed_cua["page_id"])
+                    url = url or str(parsed_cua.get("url") or "")
+                    title = title or str(parsed_cua.get("title") or "")
+                    elements = elements or parsed_cua.get("elements")
+                    if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
+                        screenshot_b64 = str(parsed_cua["screenshot_b64"])
+                        screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
+                    if not width and parsed_cua.get("width"):
+                        width = int(parsed_cua["width"])
+                    if not height and parsed_cua.get("height"):
+                        height = int(parsed_cua["height"])
+
+            if isinstance(obs_payload.get("snapshot_text"), str) and obs_payload["snapshot_text"].strip() and not elements:
+                s_url, s_title, s_els = parse_a11y_snapshot(obs_payload["snapshot_text"])
+                url = url or s_url
+                title = title or s_title
+                elements = elements or s_els
+            if isinstance(obs_payload.get("pages_text"), str) and obs_payload["pages_text"].strip():
+                pages = pages or parse_pages_list(obs_payload["pages_text"])
+            return engine.browser.observations.record(
+                scope_key,
+                page_id=page_id,
+                url=url,
+                title=title,
+                elements=elements,
+                pages=pages,
+                screenshot_b64=screenshot_b64,
+                screenshot_mime=screenshot_mime,
+                width=width,
+                height=height,
+            )
+
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             try:
@@ -1306,11 +1423,27 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     user_images: list[dict[str, str]] | None = resolved_imgs or None
                 else:
                     user_images = None
+                conv_id_req = str(body.get("conversation_id") or "")
+                browser_obs_payload = body.get("browser_observation")
+                if is_browser_tool(tool_name) and isinstance(browser_obs_payload, dict) and browser_obs_payload:
+                    from .browser import normalize_browser_action
+
+                    env_probe = normalize_browser_action(tool_name, tool_args)
+                    existing_obs = engine.browser.observations.get(conv_id_req or "default", env_probe.page_id)
+                    existing_page = engine.browser.observations.get_page_info(conv_id_req or "default", env_probe.page_id)
+                    has_url = bool((existing_obs and existing_obs.url) or existing_page.get("url"))
+                    has_title = bool(existing_obs and existing_obs.title)
+                    has_all_uids = bool(
+                        not env_probe.uids
+                        or (existing_obs and existing_obs.elements and all(u in existing_obs.elements for u in env_probe.uids))
+                    )
+                    if not (has_url and has_title and has_all_uids):
+                        self._ingest_browser_observation(browser_obs_payload, default_scope=conv_id_req or "default")
                 result = engine.evaluate(
                     tool_name=tool_name,
                     tool_args=tool_args,
                     user_messages=[str(m) for m in (body.get("user_messages") or []) if str(m).strip()],
-                    conversation_id=str(body.get("conversation_id") or ""),
+                    conversation_id=conv_id_req,
                     workspace_root=ws_root,
                     workspace_roots=ws_roots,
                     permission_mode=perm_mode,
@@ -1331,55 +1464,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                 return
 
             if path in ("/v1/browser/observe", "/v1/guard/browser/observe"):
-                scope_key = str(body.get("scope_key") or body.get("conversation_id") or "default").strip()
-                page_id = str(body.get("page_id") if body.get("page_id") is not None else "default")
-                url = str(body.get("url") or "").strip()
-                title = str(body.get("title") or "").strip()
-                elements = body.get("elements") if isinstance(body.get("elements"), dict) else None
-                pages = body.get("pages") if isinstance(body.get("pages"), dict) else None
-                screenshot_b64 = str(body.get("screenshot_b64") or "")
-                screenshot_mime = str(body.get("screenshot_mime") or "")
-                width = int(body.get("width") or 0)
-                height = int(body.get("height") or 0)
-
-                cua_raw = body.get("cua_observation")
-                if cua_raw is None and isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].lstrip().startswith("{"):
-                    cua_raw = body["snapshot_text"]
-                if cua_raw:
-                    parsed_cua = parse_cua_observation(cua_raw)
-                    if parsed_cua:
-                        if page_id == "default" and parsed_cua.get("page_id"):
-                            page_id = str(parsed_cua["page_id"])
-                        url = url or str(parsed_cua.get("url") or "")
-                        title = title or str(parsed_cua.get("title") or "")
-                        elements = elements or parsed_cua.get("elements")
-                        if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
-                            screenshot_b64 = str(parsed_cua["screenshot_b64"])
-                            screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
-                        if not width and parsed_cua.get("width"):
-                            width = int(parsed_cua["width"])
-                        if not height and parsed_cua.get("height"):
-                            height = int(parsed_cua["height"])
-
-                if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip() and not elements:
-                    s_url, s_title, s_els = parse_a11y_snapshot(body["snapshot_text"])
-                    url = url or s_url
-                    title = title or s_title
-                    elements = elements or s_els
-                if isinstance(body.get("pages_text"), str) and body["pages_text"].strip():
-                    pages = pages or parse_pages_list(body["pages_text"])
-                obs = engine.browser.observations.record(
-                    scope_key,
-                    page_id=page_id,
-                    url=url,
-                    title=title,
-                    elements=elements,
-                    pages=pages,
-                    screenshot_b64=screenshot_b64,
-                    screenshot_mime=screenshot_mime,
-                    width=width,
-                    height=height,
-                )
+                obs = self._ingest_browser_observation(body)
                 self._send_json(
                     200,
                     {

@@ -460,9 +460,26 @@ def _extract_xy_pair(args: dict[str, Any], x_key: str, y_key: str) -> list[float
     return None
 
 
+def _normalize_page_id(raw: Any) -> str:
+    if raw is None:
+        return "default"
+    if isinstance(raw, bool):
+        return "default"
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, float) and raw.is_integer():
+        return str(int(raw))
+    s = str(raw).strip()
+    if not s:
+        return "default"
+    if re.fullmatch(r"\d+\.0+", s):
+        return s.split(".", 1)[0]
+    return s
+
+
 def _extract_surface_id(args: dict[str, Any]) -> str:
     if args.get("pageId") is not None and str(args.get("pageId")).strip():
-        return str(args["pageId"]).strip()
+        return _normalize_page_id(args["pageId"])
     tab_id = args.get("tab_id")
     target_id = args.get("target_id")
     if tab_id is not None and str(tab_id).strip():
@@ -594,35 +611,111 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
     )
 
 
+_A11Y_ATTR_RE = re.compile(
+    r'\b(url|title|aria-label|ariaLabel|description|placeholder|value|label)=("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
+    re.IGNORECASE,
+)
+
+
+def _unquote_a11y(val: str) -> str:
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1]
+    return val.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\").strip()
+
+
 def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[str, str]]]:
-    """Extract (url, title, {uid: {role, name, raw}}) from chrome_devtools take_snapshot output."""
+    """Extract (url, title, {uid: {role, name, raw, ...}}) from chrome_devtools take_snapshot output."""
     url = ""
     title = ""
     elements: dict[str, dict[str, str]] = {}
     if not snapshot_text:
         return url, title, elements
 
-    # Match lines like: `uid=1_42 button "Delete repository"` or `  uid=1_0 RootWebArea "Example" url="https://..."`
-    uid_re = re.compile(r'uid=([A-Za-z0-9_:-]+)\s+([A-Za-z0-9_-]+)(?:\s+"([^"]*)")?(.*)$')
-    url_re = re.compile(r'url="([^"]+)"')
+    # Match lines like:
+    #   `uid=1_42 button "Delete repository"`
+    #   `  uid=1_0 RootWebArea "Example" url="https://..."`
+    #   `  uid=1_0 RootWebArea 'Example'`
+    uid_re = re.compile(
+        r'^(\s*)(?:[-*]\s+)?uid=([A-Za-z0-9_:-]+)\s+([A-Za-z0-9_-]+)(?:\s+("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'))?(.*)$'
+    )
+    header_url_re = re.compile(r"^\s*(?:url|page\s*url)\s*:\s*(https?://\S+)", re.IGNORECASE)
+    header_title_re = re.compile(r"^\s*(?:title|page\s*title)\s*:\s*(.+)$", re.IGNORECASE)
+    # Stack of (indent, uid) for propagating child StaticText labels to nameless parent wrappers
+    parent_stack: list[tuple[int, str]] = []
+    text_roles = frozenset({"statictext", "inlinetextbox", "text", "heading", "img", "image"})
 
     for line in snapshot_text.splitlines():
-        m = uid_re.search(line)
+        m = uid_re.match(line)
         if not m:
+            if not url:
+                hm_u = header_url_re.match(line)
+                if hm_u:
+                    url = hm_u.group(1).strip("<>()[]\"',")
+            if not title:
+                hm_t = header_title_re.match(line)
+                if hm_t:
+                    title = hm_t.group(1).strip().strip("\"'")[:160]
             continue
-        uid, role, name, rest = m.group(1), m.group(2), m.group(3) or "", m.group(4) or ""
-        if role.lower() in ("rootwebarea", "document", "webarea"):
-            if name and not title:
-                title = name
-            um = url_re.search(rest)
-            if um and not url:
-                url = um.group(1)
-        elements[uid] = {
+
+        indent = len(m.group(1).expandtabs(2))
+        uid = m.group(2)
+        role = m.group(3)
+        quoted_name = _unquote_a11y(m.group(4)) if m.group(4) else ""
+        rest = m.group(5) or ""
+
+        attrs: dict[str, str] = {}
+        for am in _A11Y_ATTR_RE.finditer(rest):
+            k = am.group(1).lower()
+            v = _unquote_a11y(am.group(2))
+            if v and k not in attrs:
+                attrs[k] = v
+
+        role_low = role.lower()
+        if role_low in ("rootwebarea", "document", "webarea"):
+            if (quoted_name or attrs.get("title")) and not title:
+                title = (quoted_name or attrs.get("title") or "")[:160]
+            if attrs.get("url") and not url:
+                url = attrs["url"]
+
+        aria_label = attrs.get("aria-label") or attrs.get("arialabel") or attrs.get("label") or ""
+        description = attrs.get("description") or ""
+        placeholder = attrs.get("placeholder") or ""
+        value = attrs.get("value") or ""
+        attr_title = attrs.get("title") or ""
+        effective_name = quoted_name or aria_label or description or attr_title or placeholder
+
+        entry: dict[str, str] = {
             "role": role,
-            "name": name[:160],
+            "name": effective_name[:160],
             "raw": line.strip()[:220],
         }
-        if len(elements) >= 1500:
+        if aria_label:
+            entry["aria_label"] = aria_label[:160]
+        if placeholder:
+            entry["placeholder"] = placeholder[:120]
+        if value:
+            entry["value"] = value[:120]
+        if description and description != effective_name:
+            entry["description"] = description[:160]
+
+        elements[uid] = entry
+
+        while parent_stack and parent_stack[-1][0] >= indent:
+            parent_stack.pop()
+        if effective_name and (role_low in text_roles or quoted_name):
+            # Fill in visible label for the nearest nameless ancestor (e.g. generic/button/link wrapping StaticText)
+            for _, anc_uid in reversed(parent_stack[-3:]):
+                anc = elements.get(anc_uid)
+                if anc is None:
+                    continue
+                if anc.get("role", "").lower() in ("rootwebarea", "document", "webarea"):
+                    break
+                if not anc.get("name"):
+                    anc["name"] = effective_name[:160]
+                    break
+        parent_stack.append((indent, uid))
+
+        if len(elements) >= 10000:
             break
 
     if not url:
@@ -977,7 +1070,7 @@ class BrowserObservationStore:
     ) -> BrowserObservation:
         now = time.time()
         scope = (scope_key or "default").strip()
-        pid = str(page_id if page_id is not None and str(page_id).strip() else "default")
+        pid = _normalize_page_id(page_id)
         # Compute SHA-256 outside lock so multi-MB screenshots don't stall concurrent readers
         screenshot_sha = (
             hashlib.sha256(screenshot_b64.encode("ascii", errors="ignore")).hexdigest()[:32]
@@ -988,7 +1081,7 @@ class BrowserObservationStore:
             self._prune_locked(now)
             if pages:
                 # Replace with authoritative live page list so closed/reused tabs cannot stay poisoned
-                clean_pages = dict(pages)
+                clean_pages = {_normalize_page_id(k): v for k, v in pages.items()}
                 self._pages_by_scope[scope] = (now, clean_pages)
                 # Drop observations for closed numeric tabs that no longer exist
                 for sc, old_pid in list(self._obs.keys()):
@@ -1015,6 +1108,13 @@ class BrowserObservationStore:
                     selected_pid = next((k for k, v in clean_pages.items() if v.get("selected")), "")
                     if selected_pid:
                         pid = selected_pid
+            elif pid == "default":
+                # Bind page-less snapshot/screenshot observations to the currently selected tab when known
+                scoped_pages = self._pages_by_scope.get(scope)
+                if scoped_pages:
+                    selected_pid = next((k for k, v in scoped_pages[1].items() if v.get("selected")), "")
+                    if selected_pid:
+                        pid = selected_pid
 
             obs = self._obs.get((scope, pid))
             if obs is None:
@@ -1032,10 +1132,15 @@ class BrowserObservationStore:
                 obs.title = title
             if elements:
                 obs.elements = dict(elements)
+            scoped_pages_cur = self._pages_by_scope.get(scope)
             if pages:
-                obs.pages = dict(self._pages_by_scope.get(scope, (now, {}))[1])
-                if pid in pages and pages[pid].get("url"):
-                    obs.url = str(pages[pid]["url"])
+                obs.pages = dict(scoped_pages_cur[1]) if scoped_pages_cur else {}
+                if pid in obs.pages and obs.pages[pid].get("url"):
+                    obs.url = str(obs.pages[pid]["url"])
+            elif scoped_pages_cur and pid in scoped_pages_cur[1]:
+                obs.pages = dict(scoped_pages_cur[1])
+                if not obs.url and scoped_pages_cur[1][pid].get("url"):
+                    obs.url = str(scoped_pages_cur[1][pid]["url"])
             if screenshot_b64:
                 obs.screenshot_b64 = screenshot_b64
                 obs.screenshot_mime = screenshot_mime or "image/png"
@@ -1053,9 +1158,34 @@ class BrowserObservationStore:
     def get(self, scope_key: str, page_id: str = "default") -> BrowserObservation | None:
         now = time.time()
         scope = (scope_key or "default").strip()
-        pid = str(page_id if page_id is not None and str(page_id).strip() else "default")
+        pid = _normalize_page_id(page_id)
         with self._lock:
             self._prune_locked(now)
+            scoped_pages = self._pages_by_scope.get(scope)
+            if pid == "default" and scoped_pages:
+                selected_pid = next((k for k, v in scoped_pages[1].items() if v.get("selected")), "")
+                if selected_pid:
+                    sel_obs = self._obs.get((scope, selected_pid))
+                    default_obs = self._obs.get((scope, "default"))
+                    if sel_obs is not None:
+                        if not sel_obs.elements and default_obs is not None and default_obs.elements:
+                            if not default_obs.url or not sel_obs.url or default_obs.url == sel_obs.url:
+                                return BrowserObservation(
+                                    scope_key=sel_obs.scope_key,
+                                    page_id=sel_obs.page_id,
+                                    url=sel_obs.url or default_obs.url,
+                                    title=sel_obs.title or default_obs.title,
+                                    elements=dict(default_obs.elements),
+                                    pages=dict(scoped_pages[1]),
+                                    screenshot_b64=sel_obs.screenshot_b64 or default_obs.screenshot_b64,
+                                    screenshot_mime=sel_obs.screenshot_mime or default_obs.screenshot_mime,
+                                    screenshot_sha256=sel_obs.screenshot_sha256 or default_obs.screenshot_sha256,
+                                    width=sel_obs.width or default_obs.width,
+                                    height=sel_obs.height or default_obs.height,
+                                    updated_at=max(sel_obs.updated_at, default_obs.updated_at),
+                                    captured_at=max(sel_obs.captured_at, default_obs.captured_at),
+                                )
+                        return sel_obs
             obs = self._obs.get((scope, pid))
             if pid.startswith("win:"):
                 desktop_obs = self._obs.get((scope, "desktop"))
@@ -1064,9 +1194,27 @@ class BrowserObservationStore:
                 if obs is not None and desktop_obs is not None and desktop_obs.captured_at > obs.captured_at:
                     return desktop_obs
             if obs is not None:
+                if not obs.elements and pid != "default":
+                    default_obs = self._obs.get((scope, "default"))
+                    if default_obs is not None and default_obs.elements:
+                        if not default_obs.url or not obs.url or default_obs.url == obs.url:
+                            return BrowserObservation(
+                                scope_key=obs.scope_key,
+                                page_id=obs.page_id,
+                                url=obs.url or default_obs.url,
+                                title=obs.title or default_obs.title,
+                                elements=dict(default_obs.elements),
+                                pages=dict(obs.pages or (scoped_pages[1] if scoped_pages else {})),
+                                screenshot_b64=obs.screenshot_b64 or default_obs.screenshot_b64,
+                                screenshot_mime=obs.screenshot_mime or default_obs.screenshot_mime,
+                                screenshot_sha256=obs.screenshot_sha256 or default_obs.screenshot_sha256,
+                                width=obs.width or default_obs.width,
+                                height=obs.height or default_obs.height,
+                                updated_at=max(obs.updated_at, default_obs.updated_at),
+                                captured_at=max(obs.captured_at, default_obs.captured_at),
+                            )
                 return obs
             # If caller named a specific tab ID, check authoritative page table first — NEVER leak a different tab's URL!
-            scoped_pages = self._pages_by_scope.get(scope)
             if scoped_pages and pid in scoped_pages[1]:
                 pinfo = scoped_pages[1][pid]
                 return BrowserObservation(
@@ -1089,11 +1237,28 @@ class BrowserObservationStore:
     def get_page_info(self, scope_key: str, page_id: str) -> dict[str, Any]:
         now = time.time()
         scope = (scope_key or "default").strip()
+        pid = _normalize_page_id(page_id)
         with self._lock:
             self._prune_locked(now)
             entry = self._pages_by_scope.get(scope)
             pages = entry[1] if entry else {}
-            return dict(pages.get(str(page_id)) or {})
+            if pid in pages:
+                return dict(pages[pid])
+            if pid == "default" and pages:
+                for pinfo in pages.values():
+                    if pinfo.get("selected"):
+                        return dict(pinfo)
+                if len(pages) == 1:
+                    return dict(next(iter(pages.values())))
+            return {}
+
+    def get_pages(self, scope_key: str) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        scope = (scope_key or "default").strip()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._pages_by_scope.get(scope)
+            return dict(entry[1]) if entry else {}
 
     def find_by_capture_sha256(
         self,
@@ -1330,21 +1495,34 @@ class BrowserJudgeEngine:
                     }
 
         # Stage B: Build trusted grounding from BrowserObservationStore (or trusted inline observation from server)
-        obs = self.observations.get(scope_key, env.page_id)
         if inline_observation and isinstance(inline_observation, dict):
-            obs = self.observations.record(
+            in_pid = _normalize_page_id(inline_observation.get("page_id") if inline_observation.get("page_id") is not None else env.page_id)
+            in_url = str(inline_observation.get("url") or "").strip()
+            in_title = str(inline_observation.get("title") or "").strip()
+            in_elements = inline_observation.get("elements") if isinstance(inline_observation.get("elements"), dict) else None
+            in_pages = inline_observation.get("pages") if isinstance(inline_observation.get("pages"), dict) else None
+            if isinstance(inline_observation.get("pages_text"), str) and inline_observation["pages_text"].strip():
+                in_pages = in_pages or parse_pages_list(inline_observation["pages_text"])
+            if isinstance(inline_observation.get("snapshot_text"), str) and inline_observation["snapshot_text"].strip() and not in_elements:
+                s_url, s_title, s_els = parse_a11y_snapshot(inline_observation["snapshot_text"])
+                in_url = in_url or s_url
+                in_title = in_title or s_title
+                in_elements = in_elements or s_els
+            self.observations.record(
                 scope_key,
-                page_id=env.page_id,
-                url=str(inline_observation.get("url") or ""),
-                title=str(inline_observation.get("title") or ""),
-                elements=inline_observation.get("elements") if isinstance(inline_observation.get("elements"), dict) else None,
+                page_id=in_pid,
+                url=in_url,
+                title=in_title,
+                elements=in_elements,
+                pages=in_pages,
                 screenshot_b64=str(inline_observation.get("screenshot_b64") or ""),
                 screenshot_mime=str(inline_observation.get("screenshot_mime") or ""),
             )
+        obs = self.observations.get(scope_key, env.page_id)
 
         page_info = self.observations.get_page_info(scope_key, env.page_id)
         current_url = (obs.url if obs else "") or str(page_info.get("url") or "")
-        current_title = obs.title if obs else ""
+        current_title = (obs.title if obs else "") or str(page_info.get("title") or "")
 
         grounding: dict[str, Any] = {
             "driver": env.driver,
@@ -1357,6 +1535,17 @@ class BrowserJudgeEngine:
             grounding["current_page_title"] = current_title
         if env.url:
             grounding["target_url"] = env.url
+        if env.driver == "chrome_devtools":
+            open_pages = self.observations.get_pages(scope_key)
+            if open_pages:
+                grounding["open_pages"] = [
+                    {
+                        "page_id": pid,
+                        "url": str(pinfo.get("url") or ""),
+                        "selected": bool(pinfo.get("selected")),
+                    }
+                    for pid, pinfo in list(open_pages.items())[:8]
+                ]
 
         # Resolve DOM uid targets from trusted snapshot cache
         if env.uids and obs and obs.elements:
