@@ -43,6 +43,7 @@ class _FastGuardHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
+from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber
 from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
 from .leases import ImageBlobCache
 from .token_store import resolve_agent_token
@@ -727,6 +728,13 @@ class LocalGuardEngine:
             hub_token=resolved_hub_token,
         )
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
+        self.audio_cache = ImageBlobCache(
+            max_items=32,
+            ttl_seconds=3600.0,
+            allowed_prefixes=("audio/",),
+            instance_id=self.image_cache.instance_id,
+        )
+        self.audio_transcripts = AudioTranscriptCache(max_items=128, ttl_seconds=3600.0)
 
     @staticmethod
     def _resolve_hub_telemetry_config(
@@ -755,8 +763,32 @@ class LocalGuardEngine:
         return url, tok
 
     def close(self) -> None:
+        self.audio_transcripts.close()
         self.telemetry.close()
         self.judge.close()
+
+    def prewarm_audio(self, user_audio: list[dict[str, str]] | None) -> int:
+        """Asynchronously transcribe trusted voice attachments into the ephemeral SHA-256 cache."""
+        if not user_audio:
+            return 0
+        return self.audio_transcripts.prewarm_async(user_audio, build_audio_transcriber(self.judge))
+
+    def _resolve_audio_context(
+        self,
+        user_messages: list[str],
+        user_audio: list[dict[str, str]] | None,
+        *,
+        pre_resolved_audio_refs: list[str] | None = None,
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        if not user_audio and not pre_resolved_audio_refs:
+            return user_messages, []
+        return self.audio_transcripts.resolve_audio_messages(
+            user_messages,
+            user_audio,
+            build_audio_transcriber(self.judge),
+            pre_resolved_refs=pre_resolved_audio_refs,
+            timeout_seconds=max(float(self.judge.config.timeout_seconds or 25.0), 15.0),
+        )
 
     def _stat_config_mtime_ns(self) -> int | None:
         try:
@@ -944,6 +976,7 @@ class LocalGuardEngine:
         prior_denials: list[dict[str, Any]],
         conversation_id: str = "",
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         hard_rail_reason: str = "",
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
@@ -951,7 +984,7 @@ class LocalGuardEngine:
         # Exempt read-only local file reads (outside protected credential/secret/rule paths)
         # from the write/external prompt-verification gate when no verified user prompt is attached.
         clean_user_msgs = [str(m).strip() for m in user_messages if str(m).strip()]
-        if not clean_user_msgs and not hard_rail_reason and tool_name in READ_TOOLS:
+        if not clean_user_msgs and not user_audio and not hard_rail_reason and tool_name in READ_TOOLS:
             read_paths = _extract_paths(tool_args)
             if not any(_is_sensitive_read_secret_path(p) for p in read_paths):
                 return {
@@ -964,6 +997,23 @@ class LocalGuardEngine:
                 }
 
         cfg = self.judge.config
+        if user_audio and not self.judge.supports_audio():
+            reason = (
+                f"Voice attachment could not be transcribed and judge provider '{cfg.provider}' "
+                "does not support native audio."
+            )
+            mapped = self.escalation_action
+            if mapped == "deny":
+                reason = (
+                    f"{reason} Explain the exact command/action and why you need it to the user in plain English "
+                    "and ask for their explicit approval before retrying."
+                )
+            return {
+                "decision": mapped,
+                "stage": f"guard_judge:{cfg.provider}",
+                "reason": reason,
+            }
+
         if cfg.provider == "heuristic":
             return self._heuristic_guard(
                 tool_name,
@@ -993,6 +1043,10 @@ class LocalGuardEngine:
             policy_parts.append(
                 f"NOTE: The human user attached {len(user_images)} screenshot/image(s) directly in their message(s). Inspect the attached image(s) to understand what issue, error, or request the user is showing."
             )
+        if user_audio:
+            policy_parts.append(
+                f"NOTE: The human user attached {len(user_audio)} voice note(s) directly in their message(s). Listen to the attached audio to understand what issue or action the user requested."
+            )
         if preceding_assistant_proposal:
             policy_parts.append(
                 "UNTRUSTED ASSISTANT MESSAGE SHOWN RIGHT BEFORE THE USER'S LATEST MESSAGE "
@@ -1013,6 +1067,7 @@ class LocalGuardEngine:
             tool_uri=f"local:{tool_name}",
             tool_args=tool_args,
             user_images=user_images or None,
+            user_audio=user_audio or None,
             trusted_user_rules=(None if hard_rail_reason else trusted_user_rules),
             session_key=f"guard:{conversation_id}" if conversation_id else "",
         )
@@ -1042,6 +1097,9 @@ class LocalGuardEngine:
         if not user_messages:
             return {"decision": "deny", "stage": "guard_judge:heuristic", "reason": "No trusted user request found; ask the user to confirm."}
         latest = user_messages[-1].strip().lower()
+        prefix_low = AUDIO_TRANSCRIPT_PREFIX.lower()
+        if latest.startswith(prefix_low):
+            latest = latest[len(prefix_low) :].strip()
         affirmatives = {"yes", "y", "go ahead", "proceed", "ok", "okay", "do it", "approved", "approve", "sure"}
         if prior_denials and (latest in affirmatives or any(latest.startswith(a + " ") or latest.startswith(a + ",") for a in affirmatives)):
             if any(d.get("tool_name") == tool_name for d in prior_denials):
@@ -1100,6 +1158,8 @@ class LocalGuardEngine:
         workspace_roots: list[str] | None = None,
         permission_mode: str = "",
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
+        pre_resolved_audio_refs: list[str] | None = None,
         artifact_dir: str = "",
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
@@ -1125,14 +1185,21 @@ class LocalGuardEngine:
                     "reason": f"Harness permission_mode={permission_mode}; bypassing browser Stage B check.",
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                 }
+            resolved_msgs, untranscribed_audio = self._resolve_audio_context(
+                user_messages,
+                user_audio,
+                pre_resolved_audio_refs=pre_resolved_audio_refs,
+            )
             prior = self.denials.recent(conversation_id)
             verdict = self.browser.evaluate(
                 tool_name=tool_name,
                 tool_args=tool_args,
-                user_messages=user_messages,
+                user_messages=resolved_msgs,
                 scope_key=conversation_id or "default",
                 prior_denials=prior,
                 trusted_user_rules=_load_merged_rules(),
+                user_images=user_images,
+                user_audio=untranscribed_audio or None,
             )
             if verdict["decision"] in ("deny", "ask"):
                 if conversation_id:
@@ -1182,14 +1249,20 @@ class LocalGuardEngine:
                         "latency_ms": lat,
                     }
                 # User had a chance to respond in chat — verify explicit confirmation in Stage B!
+                resolved_msgs, untranscribed_audio = self._resolve_audio_context(
+                    user_messages,
+                    user_audio,
+                    pre_resolved_audio_refs=pre_resolved_audio_refs,
+                )
                 verdict = self._stage_b_judge(
                     tool_name,
                     tool_args,
-                    user_messages,
+                    resolved_msgs,
                     roots,
                     prior,
                     conversation_id=conversation_id,
                     user_images=user_images,
+                    user_audio=untranscribed_audio or None,
                     hard_rail_reason=fast["reason"],
                     preceding_assistant_proposal=preceding_assistant_proposal,
                     trusted_user_rules=None,
@@ -1218,15 +1291,21 @@ class LocalGuardEngine:
                 )
             return fast
 
+        resolved_msgs, untranscribed_audio = self._resolve_audio_context(
+            user_messages,
+            user_audio,
+            pre_resolved_audio_refs=pre_resolved_audio_refs,
+        )
         prior = self.denials.recent(conversation_id)
         verdict = self._stage_b_judge(
             tool_name,
             tool_args,
-            user_messages,
+            resolved_msgs,
             roots,
             prior,
             conversation_id=conversation_id,
             user_images=user_images,
+            user_audio=untranscribed_audio or None,
             preceding_assistant_proposal=preceding_assistant_proposal,
             trusted_user_rules=_load_merged_rules(),
         )
@@ -1294,6 +1373,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     {
                         "judge": engine.judge.config.to_public_dict(),
                         "cache_stats": engine.judge.cache_stats(),
+                        "audio_transcript_cache": engine.audio_transcripts.stats(),
                         "available_providers": detect_available_providers(),
                     },
                 )
@@ -1423,6 +1503,47 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     user_images: list[dict[str, str]] | None = resolved_imgs or None
                 else:
                     user_images = None
+
+                raw_audio = body.get("user_audio")
+                inline_audio = [
+                    a for a in (raw_audio[:4] if isinstance(raw_audio, list) else [])
+                    if isinstance(a, dict) and isinstance(a.get("data"), str) and 0 < len(a["data"]) <= 24 * 1024 * 1024
+                ]
+                raw_arefs = body.get("user_audio_refs")
+                audio_refs = [
+                    str(r).strip().lower()
+                    for r in (raw_arefs[:8] if isinstance(raw_arefs, list) else [])
+                    if str(r or "").strip()
+                ]
+                cached_audio_hashes: list[str] = []
+                pre_resolved_audio_refs: list[str] = []
+                if inline_audio or audio_refs:
+                    resolved_audio, cached_audio_hashes, missing_audio = engine.audio_cache.resolve_and_merge(inline_audio, audio_refs)
+                    # If a ref's transcript is already cached or in-flight in AudioTranscriptCache, no blob re-upload is needed.
+                    still_missing_audio: list[str] = []
+                    for mh in missing_audio:
+                        if engine.audio_transcripts.has_or_inflight(mh):
+                            pre_resolved_audio_refs.append(mh)
+                            if mh not in cached_audio_hashes:
+                                cached_audio_hashes.append(mh)
+                        else:
+                            still_missing_audio.append(mh)
+                    if still_missing_audio:
+                        self._send_json(
+                            200,
+                            {
+                                "decision": "ask",
+                                "stage": "audio_cache_miss",
+                                "needs_audio": still_missing_audio,
+                                "server_instance_id": engine.image_cache.instance_id,
+                                "reason": "Re-uploading uncached user audio.",
+                                "latency_ms": 0,
+                            },
+                        )
+                        return
+                    user_audio: list[dict[str, str]] | None = resolved_audio or None
+                else:
+                    user_audio = None
                 conv_id_req = str(body.get("conversation_id") or "")
                 browser_obs_payload = body.get("browser_observation")
                 if is_browser_tool(tool_name) and isinstance(browser_obs_payload, dict) and browser_obs_payload:
@@ -1448,12 +1569,17 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     workspace_roots=ws_roots,
                     permission_mode=perm_mode,
                     user_images=user_images,
+                    user_audio=user_audio,
+                    pre_resolved_audio_refs=pre_resolved_audio_refs or None,
                     artifact_dir=art_dir,
                     preceding_assistant_proposal=str(body.get("preceding_assistant_proposal") or ""),
                     trusted_user_rules=body.get("trusted_user_rules") if isinstance(body.get("trusted_user_rules"), list) else None,
                 )
                 if cached_hashes:
                     result["cached_image_hashes"] = cached_hashes
+                if cached_audio_hashes:
+                    result["cached_audio_hashes"] = cached_audio_hashes
+                if cached_hashes or cached_audio_hashes:
                     result["server_instance_id"] = engine.image_cache.instance_id
                 print(
                     f"[guard] tool={tool_name} stage={result.get('stage')} decision={result.get('decision')} "
@@ -1461,6 +1587,32 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     flush=True,
                 )
                 self._send_json(200, result)
+                return
+
+            if path == "/v1/guard/prewarm-audio":
+                raw_audio = body.get("user_audio")
+                inline_audio = [
+                    a for a in (raw_audio[:4] if isinstance(raw_audio, list) else [])
+                    if isinstance(a, dict) and isinstance(a.get("data"), str) and 0 < len(a["data"]) <= 24 * 1024 * 1024
+                ]
+                raw_arefs = body.get("user_audio_refs")
+                audio_refs = [
+                    str(r).strip().lower()
+                    for r in (raw_arefs[:8] if isinstance(raw_arefs, list) else [])
+                    if str(r or "").strip()
+                ]
+                resolved_audio, cached_audio_hashes, missing_audio = engine.audio_cache.resolve_and_merge(inline_audio, audio_refs)
+                queued = engine.prewarm_audio(resolved_audio)
+                self._send_json(
+                    202,
+                    {
+                        "ok": True,
+                        "queued": queued,
+                        "cached_audio_hashes": cached_audio_hashes,
+                        "missing_audio": [h for h in missing_audio if not engine.audio_transcripts.has_or_inflight(h)],
+                        "server_instance_id": engine.image_cache.instance_id,
+                    },
+                )
                 return
 
             if path in ("/v1/browser/observe", "/v1/guard/browser/observe"):

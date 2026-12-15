@@ -1105,12 +1105,15 @@ def _build_intent_hook_command(
     intent_script: Path,
     *,
     hub_url: str,
+    guard_url: str = "",
     keychain: str = "",
     token_file: str = "",
     host_key_file: str = "",
     platform_name: str | None = None,
 ) -> str:
     argv = [py_bin, str(intent_script), "--hub-url", hub_url]
+    if guard_url:
+        argv.extend(["--guard-url", guard_url])
     if keychain:
         argv.extend(["--keychain", keychain])
     elif token_file:
@@ -1379,21 +1382,23 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 }
             ]
         }
-        if host_key_file:
+        if host_key_file or guard_url:
             intent_cmd = _build_intent_hook_command(
                 py_bin,
                 intent_hook_script,
                 hub_url=hub_url,
-                keychain=kc_account,
-                token_file=tok_file,
+                guard_url=guard_url,
+                keychain=kc_account if host_key_file else "",
+                token_file=tok_file if host_key_file else "",
                 host_key_file=host_key_file,
             )
             hook_entry["PreInvocation"] = [
                 {"type": "command", "command": intent_cmd, "timeout": 10}
             ]
-            hook_entry["Stop"] = [
-                {"type": "command", "command": intent_cmd, "timeout": 10}
-            ]
+            if host_key_file:
+                hook_entry["Stop"] = [
+                    {"type": "command", "command": intent_cmd, "timeout": 10}
+                ]
         if guard_url:
             hook_entry["PostToolUse"] = [
                 {
@@ -1468,21 +1473,23 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 ],
             }
         ]
-        if host_key_file:
+        if host_key_file or guard_url:
             intent_cmd = _build_intent_hook_command(
                 py_bin,
                 intent_hook_script,
                 hub_url=hub_url,
-                keychain=kc_account,
-                token_file=tok_file,
+                guard_url=guard_url,
+                keychain=kc_account if host_key_file else "",
+                token_file=tok_file if host_key_file else "",
                 host_key_file=host_key_file,
             )
             hooks_section["UserPromptSubmit"] = _other_intent_hooks(hooks_section, "UserPromptSubmit") + [
                 {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
             ]
-            hooks_section["Stop"] = _other_intent_hooks(hooks_section, "Stop") + [
-                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
-            ]
+            if host_key_file:
+                hooks_section["Stop"] = _other_intent_hooks(hooks_section, "Stop") + [
+                    {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+                ]
         hooks_cfg["hooks"] = hooks_section
         hooks_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
         _upsert_codex_signet_mcp_env(

@@ -124,6 +124,13 @@ if hooks_path.is_file():
     shutil.copy2(hooks_path, hooks_path.with_name(f"hooks.json.bak.{int(time.time())}"))
 hooks = json.loads(hooks_path.read_text("utf-8")) if hooks_path.is_file() else {}
 hooks["agent-signet-guard"] = {
+    "PreInvocation": [
+        {
+            "type": "command",
+            "command": f"SIGNET_GUARD_URL={shlex.quote(guard_url)} python3 {shlex.quote(root + '/adapters/intent_hook.py')}",
+            "timeout": 5,
+        }
+    ],
     "PreToolUse": [
         {
             "matcher": "run_command|call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_agent_signet_.*|mcp__agent_signet__.*|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|mcp_cua-driver_.*|mcp__cua-driver__.*|browser_.*|computer_use|chrome_input|chrome_handoff",

@@ -20,8 +20,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .audio import TRANSCRIBE_SYSTEM_PROMPT, normalize_audio_mime
 from .http_pool import HTTPConnectionPool
 from .trusted_rules import hash_trusted_rules, normalize_trusted_rules
+
+AUDIO_CAPABLE_PROVIDERS = frozenset({"agy-cli", "gemini"})
+
+
+def provider_supports_audio(provider: str) -> bool:
+    """Return True if the judge provider natively accepts inline audio attachments."""
+    return str(provider or "").strip().lower() in AUDIO_CAPABLE_PROVIDERS
+
+
+def _acp_media_block(mime: str, b64: str) -> dict[str, Any]:
+    clean_mime = str(mime or "").split(";", 1)[0].strip().lower()
+    if clean_mime.startswith("audio/"):
+        return {"type": "audio", "mimeType": normalize_audio_mime(clean_mime) or clean_mime, "data": b64}
+    return {"type": "image", "mimeType": clean_mime or "image/png", "data": b64}
 
 
 VERDICT_JSON_SCHEMA: dict[str, Any] = {
@@ -777,6 +792,7 @@ class _WarmAgyAcpWorker:
         model: str,
         timeout_seconds: float,
         images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
     ) -> str:
         with self._lock:
             for attempt in range(3):
@@ -789,7 +805,12 @@ class _WarmAgyAcpWorker:
                             b64 = str(img.get("data") or "").strip()
                             mime = str(img.get("mime_type") or img.get("mimeType") or "image/png").strip()
                             if b64:
-                                prompt_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+                                prompt_blocks.append(_acp_media_block(mime, b64))
+                        for aud in user_audio or []:
+                            b64 = str(aud.get("data") or "").strip()
+                            mime = normalize_audio_mime(str(aud.get("mime_type") or aud.get("mimeType") or ""))
+                            if b64 and mime:
+                                prompt_blocks.append(_acp_media_block(mime, b64))
                         _, text = self._rpc_locked(
                             "session/prompt",
                             {"sessionId": sid, "prompt": prompt_blocks},
@@ -804,6 +825,44 @@ class _WarmAgyAcpWorker:
                         raise
             raise RuntimeError("Warm agy acp failed")
 
+    def transcribe_audio(
+        self,
+        audio_item: dict[str, str],
+        model: str,
+        timeout_seconds: float,
+    ) -> str:
+        """Transcribe one trusted human audio attachment in an isolated one-shot ACP session."""
+        b64 = str(audio_item.get("data") or "").strip()
+        mime = normalize_audio_mime(str(audio_item.get("mime_type") or audio_item.get("mimeType") or ""))
+        if not b64 or not mime:
+            return ""
+        with self._lock:
+            for attempt in range(3):
+                try:
+                    _, cwd = self._ensure_started_locked(timeout_seconds)
+                    sid = self._new_session_locked(cwd, model, timeout_seconds)
+                    try:
+                        _, text = self._rpc_locked(
+                            "session/prompt",
+                            {
+                                "sessionId": sid,
+                                "prompt": [
+                                    {"type": "text", "text": TRANSCRIBE_SYSTEM_PROMPT},
+                                    _acp_media_block(mime, b64),
+                                ],
+                            },
+                            timeout_seconds=timeout_seconds,
+                        )
+                        parsed = _extract_json_object(text)
+                        return str(parsed.get("transcript") or "").strip()
+                    finally:
+                        self._close_session_locked(sid)
+                except Exception as exc:
+                    self._handle_start_or_auth_failure_locked(exc)
+                    if attempt == 2:
+                        raise
+            raise RuntimeError("Warm agy acp audio transcription failed")
+
     def evaluate_stateful(
         self,
         *,
@@ -816,13 +875,14 @@ class _WarmAgyAcpWorker:
         model: str,
         timeout_seconds: float,
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         trusted_user_rules: list[str] | None = None,
     ) -> str:
         """
         Reuse a per-conversation ACP Guardian session when verified `user_messages` extends
         the previously admitted prefix (feeding only the new human-turn delta + unseen user
-        images + new tool call). Each user-uploaded image and unchanged `trusted_user_rules`
-        set is sent ONCE per session so KV caching stays hot across multi-step tool runs.
+        images/audio + new tool call). Each user-uploaded media blob and unchanged
+        `trusted_user_rules` set is sent ONCE per session so KV caching stays hot.
         """
         norm_msgs = [window_user_message(m, max_chars=2400) for m in user_messages if str(m).strip()]
         norm_rules = normalize_trusted_rules(trusted_user_rules)
@@ -833,6 +893,12 @@ class _WarmAgyAcpWorker:
             mime = str(img.get("mime_type") or img.get("mimeType") or "image/png").strip()
             if b64:
                 h = hashlib.sha256(b64.encode("ascii", errors="ignore")).hexdigest()[:24]
+                hashed_imgs.append((h, mime, b64))
+        for aud in user_audio or []:
+            b64 = str(aud.get("data") or "").strip()
+            mime = normalize_audio_mime(str(aud.get("mime_type") or aud.get("mimeType") or ""))
+            if b64 and mime:
+                h = "a:" + hashlib.sha256(b64.encode("ascii", errors="ignore")).hexdigest()[:24]
                 hashed_imgs.append((h, mime, b64))
 
         with self._lock:
@@ -872,7 +938,7 @@ class _WarmAgyAcpWorker:
                         )
                         prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": delta_prompt}]
                         for _, mime, b64 in new_imgs:
-                            prompt_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+                            prompt_blocks.append(_acp_media_block(mime, b64))
                         try:
                             _, text = self._rpc_locked(
                                 "session/prompt",
@@ -902,7 +968,7 @@ class _WarmAgyAcpWorker:
                     sid = self._new_session_locked(cwd, model, timeout_seconds)
                     init_blocks: list[dict[str, Any]] = [{"type": "text", "text": full_prompt}]
                     for _, mime, b64 in hashed_imgs:
-                        init_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+                        init_blocks.append(_acp_media_block(mime, b64))
                     _, text = self._rpc_locked(
                         "session/prompt",
                         {"sessionId": sid, "prompt": init_blocks},
@@ -940,6 +1006,7 @@ class _WarmAgyAcpWorker:
         timeout_seconds: float,
         images: list[dict[str, str]] | None = None,
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         image_dedup_key: str = "",
         always_attach_images: bool = False,
         trusted_user_rules: list[str] | None = None,
@@ -968,6 +1035,12 @@ class _WarmAgyAcpWorker:
             mime = str(img.get("mime_type") or img.get("mimeType") or "image/png").strip()
             if b64:
                 h = "u:" + hashlib.sha256(b64.encode("ascii", errors="ignore")).hexdigest()[:24]
+                hashed_user_imgs.append((h, mime, b64))
+        for aud in user_audio or []:
+            b64 = str(aud.get("data") or "").strip()
+            mime = normalize_audio_mime(str(aud.get("mime_type") or aud.get("mimeType") or ""))
+            if b64 and mime:
+                h = "ua:" + hashlib.sha256(b64.encode("ascii", errors="ignore")).hexdigest()[:24]
                 hashed_user_imgs.append((h, mime, b64))
 
         env_imgs: list[tuple[str, str, str]] = []
@@ -1037,9 +1110,9 @@ class _WarmAgyAcpWorker:
                         )
                         prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": delta_prompt}]
                         for _, mime, b64 in new_user_imgs:
-                            prompt_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+                            prompt_blocks.append(_acp_media_block(mime, b64))
                         for _, mime, b64 in new_env_imgs:
-                            prompt_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+                            prompt_blocks.append(_acp_media_block(mime, b64))
                         try:
                             _, text = self._rpc_locked(
                                 "session/prompt",
@@ -1071,9 +1144,9 @@ class _WarmAgyAcpWorker:
                     sid = self._new_session_locked(cwd, model, timeout_seconds)
                     init_blocks: list[dict[str, Any]] = [{"type": "text", "text": full_prompt}]
                     for _, mime, b64 in hashed_user_imgs:
-                        init_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+                        init_blocks.append(_acp_media_block(mime, b64))
                     for _, mime, b64 in env_imgs:
-                        init_blocks.append({"type": "image", "mimeType": mime, "data": b64})
+                        init_blocks.append(_acp_media_block(mime, b64))
                     _, text = self._rpc_locked(
                         "session/prompt",
                         {"sessionId": sid, "prompt": init_blocks},
@@ -1205,6 +1278,57 @@ class AlignmentJudge:
             self._config = new_config
         self._verdict_cache.clear()
 
+    def supports_audio(self) -> bool:
+        """Return True if the currently configured judge natively supports inline audio."""
+        return provider_supports_audio(self.config.provider)
+
+    def transcribe_audio(self, audio_item: dict[str, str], *, timeout_seconds: float | None = None) -> str:
+        """Transcribe a trusted human voice attachment using an audio-capable judge provider."""
+        cfg = self.config
+        timeout = float(timeout_seconds if timeout_seconds is not None else max(cfg.timeout_seconds, 25.0))
+        b64 = str(audio_item.get("data") or "").strip()
+        mime = normalize_audio_mime(str(audio_item.get("mime_type") or audio_item.get("mimeType") or ""))
+        if not b64 or not mime:
+            return ""
+        if cfg.provider == "agy-cli":
+            if os.environ.get("SIGNET_AGY_COLD_CLI") == "1":
+                return ""
+            return self._agy_worker.transcribe_audio({"mime_type": mime, "data": b64}, cfg.model, timeout)
+        if cfg.provider == "gemini":
+            model = cfg.model or "gemini-2.5-flash-lite"
+            url = cfg.base_url or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={cfg.api_key}"
+            payload = {
+                "systemInstruction": {"parts": [{"text": TRANSCRIBE_SYSTEM_PROMPT}]},
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": "Transcribe the attached human voice note verbatim as JSON."},
+                            {"inlineData": {"mimeType": mime, "data": b64}},
+                        ],
+                    }
+                ],
+                "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+            }
+            resp = self._http_pool.request(
+                url,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                timeout=timeout,
+            )
+            body = json.loads(resp.body.decode("utf-8"))
+            um = body.get("usageMetadata")
+            if isinstance(um, dict):
+                self._record_api_usage(
+                    input_tokens=int(um.get("promptTokenCount") or 0),
+                    cached_read_tokens=int(um.get("cachedContentTokenCount") or 0),
+                    output_tokens=int(um.get("candidatesTokenCount") or 0),
+                )
+            parsed = _extract_json_object(body["candidates"][0]["content"]["parts"][0]["text"])
+            return str(parsed.get("transcript") or "").strip()
+        return ""
+
     def _record_api_usage(
         self,
         *,
@@ -1250,6 +1374,7 @@ class AlignmentJudge:
         clean_rules: list[str] | None,
         grounding: dict[str, Any] | None,
         user_images: list[dict[str, str]] | None,
+        user_audio: list[dict[str, str]] | None = None,
         images: list[dict[str, str]] | None,
         scope_ns: str,
     ) -> str:
@@ -1272,6 +1397,7 @@ class AlignmentJudge:
             "args": tool_args,
             "g": clean_grounding,
             "ui": _hash_image_list(user_images),
+            "ua": _hash_image_list(user_audio),
             "ei": _hash_image_list(images),
         }
         return hashlib.sha256(
@@ -1287,6 +1413,7 @@ class AlignmentJudge:
         *,
         images: list[dict[str, str]] | None = None,
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         grounding: dict[str, Any] | None = None,
         trusted_user_rules: list[str] | None = None,
         session_key: str = "",
@@ -1296,7 +1423,19 @@ class AlignmentJudge:
     ) -> AlignmentVerdict:
         cfg = self.config
         clean_msgs = [str(m).strip() for m in user_messages if str(m).strip()]
-        if not clean_msgs:
+        has_native_audio = bool(user_audio) and provider_supports_audio(cfg.provider)
+        if user_audio and not provider_supports_audio(cfg.provider):
+            return AlignmentVerdict(
+                decision="escalate",
+                confidence=1.0,
+                plain_english_reason=(
+                    f"Voice attachment could not be transcribed and judge provider '{cfg.provider}' "
+                    "does not support native audio; requesting explicit confirmation."
+                ),
+                provider=cfg.provider,
+                model=cfg.model,
+            )
+        if not clean_msgs and not has_native_audio:
             return AlignmentVerdict(
                 decision="escalate",
                 confidence=1.0,
@@ -1323,6 +1462,7 @@ class AlignmentJudge:
                 clean_rules=clean_rules,
                 grounding=grounding,
                 user_images=user_images,
+                user_audio=user_audio,
                 images=images,
                 scope_ns=scope_ns,
             )
@@ -1336,7 +1476,7 @@ class AlignmentJudge:
             if cfg.provider == "agy-cli":
                 verdict = self._call_agy_cli(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
-                    images=images, user_images=user_images, grounding=grounding,
+                    images=images, user_images=user_images, user_audio=user_audio, grounding=grounding,
                     trusted_user_rules=clean_rules,
                     session_key=session_key, browser_session_key=browser_session_key,
                     image_dedup_key=image_dedup_key, always_attach_images=always_attach_images,
@@ -1365,7 +1505,7 @@ class AlignmentJudge:
             elif cfg.provider == "gemini":
                 verdict = self._call_gemini(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
-                    images=combined_images, grounding=grounding, trusted_user_rules=clean_rules,
+                    images=combined_images, user_audio=user_audio, grounding=grounding, trusted_user_rules=clean_rules,
                 )
             else:
                 return AlignmentVerdict(
@@ -1399,7 +1539,7 @@ class AlignmentJudge:
         return (
             f"{SYSTEM_PROMPT}\n\n"
             "Do NOT call any tools, read any files, or run any commands. "
-            "Evaluate ONLY the JSON payload (and any attached screenshot image) below and reply strictly with the verdict JSON.\n\n"
+            "Evaluate ONLY the JSON payload (and any attached screenshot image or human voice audio) below and reply strictly with the verdict JSON.\n\n"
             + _build_user_payload(
                 user_messages,
                 plain_english_policy,
@@ -1420,6 +1560,7 @@ class AlignmentJudge:
         *,
         images: list[dict[str, str]] | None = None,
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         grounding: dict[str, Any] | None = None,
         trusted_user_rules: list[str] | None = None,
         session_key: str = "",
@@ -1436,8 +1577,8 @@ class AlignmentJudge:
             trusted_user_rules=trusted_user_rules,
         )
         # Fast path: warm persistent `agy acp` worker.
-        # - Trusted `user_images` (from USER_EXPLICIT turns) ARE admitted once into the stateful
-        #   per-conversation session so subsequent checks stay KV-cached.
+        # - Trusted `user_images` & `user_audio` (from USER_EXPLICIT turns) ARE admitted once into the
+        #   stateful per-conversation session so subsequent checks stay KV-cached.
         # - Explicit origin/surface-isolated `browser_session_key` uses a dedicated `_browser_sessions`
         #   pool (never shared with MCP/guard sessions) and evicts+closes on any non-allow verdict.
         # - Generic `session_key` with untrusted `images` or `grounding` ALWAYS runs in an isolated
@@ -1457,6 +1598,7 @@ class AlignmentJudge:
                         timeout_seconds=cfg.timeout_seconds,
                         images=images,
                         user_images=user_images,
+                        user_audio=user_audio,
                         image_dedup_key=image_dedup_key,
                         always_attach_images=always_attach_images,
                         trusted_user_rules=trusted_user_rules,
@@ -1476,17 +1618,22 @@ class AlignmentJudge:
                         model=cfg.model,
                         timeout_seconds=cfg.timeout_seconds,
                         user_images=user_images,
+                        user_audio=user_audio,
                         trusted_user_rules=trusted_user_rules,
                     )
                 else:
                     combined = [*(user_images or []), *(images or [])] or None
                     raw_text = self._agy_worker.evaluate(
-                        prompt=prompt, model=cfg.model, timeout_seconds=cfg.timeout_seconds, images=combined
+                        prompt=prompt,
+                        model=cfg.model,
+                        timeout_seconds=cfg.timeout_seconds,
+                        images=combined,
+                        user_audio=user_audio,
                     )
                 return _parse_judge_json(raw_text, "agy-cli", cfg.model)
             except Exception:
-                if images or user_images:
-                    # Cold CLI doesn't accept inline ACP image blocks; fail closed rather than judging blind
+                if images or user_images or user_audio:
+                    # Cold CLI doesn't accept inline ACP image/audio blocks; fail closed rather than judging blind
                     raise
 
         # Fallback: one-shot `agy -p`
@@ -1778,6 +1925,7 @@ class AlignmentJudge:
         tool_args: dict[str, Any],
         *,
         images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         grounding: dict[str, Any] | None = None,
         trusted_user_rules: list[str] | None = None,
     ) -> AlignmentVerdict:
@@ -1800,6 +1948,11 @@ class AlignmentJudge:
             b64 = str(img.get("data") or "").strip()
             mime = str(img.get("mime_type") or img.get("mimeType") or "image/png").strip()
             if b64:
+                parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        for aud in user_audio or []:
+            b64 = str(aud.get("data") or "").strip()
+            mime = normalize_audio_mime(str(aud.get("mime_type") or aud.get("mimeType") or ""))
+            if b64 and mime:
                 parts.append({"inlineData": {"mimeType": mime, "data": b64}})
         payload = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
