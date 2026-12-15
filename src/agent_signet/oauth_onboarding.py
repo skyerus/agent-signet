@@ -160,6 +160,22 @@ OAUTH_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "use_pkce": False,
         "env_prefix": "INSTAGRAM",
     },
+    "youtube": {
+        "id": "youtube",
+        "name": "YouTube Data & Analytics API",
+        "description": "Upload and schedule Shorts/videos, inspect channel & video retention analytics, and manage comments via Signet's YouTube MCP.",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "default_scopes": (
+            "https://www.googleapis.com/auth/youtube.upload "
+            "https://www.googleapis.com/auth/youtube.force-ssl "
+            "https://www.googleapis.com/auth/yt-analytics.readonly "
+            "https://www.googleapis.com/auth/userinfo.email"
+        ),
+        "token_auth_style": "post",
+        "use_pkce": True,
+        "env_prefix": "GOOGLE",
+    },
 }
 
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -257,13 +273,23 @@ def _infer_instance_hint(account_id: str, provider: str, upstreams: list[dict[st
     return hints
 
 
+def _oauth_provider_family(integration_id: str) -> str:
+    integ = str(integration_id or "").strip().lower()
+    if not integ:
+        return ""
+    preset = OAUTH_PROVIDER_PRESETS.get(integ) or {}
+    if integ == "google" or integ.startswith("google-") or str(preset.get("env_prefix") or "").strip().upper() == "GOOGLE":
+        return "google"
+    return integ
+
+
 def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict[str, Any]]:
     """Collect deduplicated reusable OAuth app candidates for an integration or provider family."""
     integ = str(integration_id or "").strip().lower()
     if not integ:
         return []
 
-    family = "google" if integ.startswith("google-") else integ
+    family = _oauth_provider_family(integ)
     candidates: list[dict[str, Any]] = []
     by_client_id: dict[str, dict[str, Any]] = {}
 
@@ -311,7 +337,7 @@ def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict
             if "google" not in keys_to_try:
                 keys_to_try.append("google")
             for k in sorted(saved.keys()):
-                if str(k).startswith("google-") and k not in keys_to_try:
+                if _oauth_provider_family(str(k)) == "google" and k not in keys_to_try:
                     keys_to_try.append(str(k))
         for key in keys_to_try:
             entry = saved.get(key)
@@ -360,7 +386,7 @@ def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict
     matching_accounts: list[dict[str, Any]] = []
     for acct in ctx.store.list_accounts():
         prov = str(acct.get("provider") or "").strip().lower()
-        if prov == integ or (family == "google" and (prov == "google" or prov.startswith("google-"))):
+        if prov == integ or (family == "google" and _oauth_provider_family(prov) == "google"):
             matching_accounts.append(acct)
     # Prefer accounts already linked to an upstream of this integration so their labels/hints win deduplication.
     matching_accounts.sort(key=lambda a: 0 if str(a.get("id") or "") in direct_acct_ids else 1)

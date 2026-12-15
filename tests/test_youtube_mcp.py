@@ -1,0 +1,418 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agent_signet import server
+from agent_signet.oauth_onboarding import (
+    OAUTH_PROVIDER_PRESETS,
+    list_oauth_client_choices,
+    resolve_oauth_client_credentials,
+)
+from agent_signet.registry import IntegrationRegistry
+from agent_signet.servers import youtube_mcp
+
+
+class _FakeResp:
+    def __init__(
+        self,
+        payload: dict | list | str = "",
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ):
+        self.status = status
+        self.headers = headers or {}
+        if isinstance(payload, (dict, list)):
+            self.body = json.dumps(payload).encode("utf-8")
+        else:
+            self.body = payload.encode("utf-8")
+
+
+class TestYouTubeMCP(unittest.TestCase):
+    def setUp(self) -> None:
+        youtube_mcp._CHANNEL_CACHE.clear()
+
+    def test_manifest_preset_and_google_oauth_family_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            manifest = IntegrationRegistry(data_dir).get("youtube")
+            self.assertIsNotNone(manifest)
+            assert manifest is not None
+            self.assertEqual(manifest["id"], "youtube")
+            self.assertEqual(manifest["category"], "social")
+            self.assertEqual(manifest["default_transport"]["args"], ["-m", "agent_signet.servers.youtube_mcp"])
+            self.assertIn("https://www.googleapis.com/auth/youtube.upload", manifest["auth"]["scopes"])
+            self.assertIn("https://www.googleapis.com/auth/youtube.force-ssl", manifest["auth"]["scopes"])
+            self.assertIn("https://www.googleapis.com/auth/yt-analytics.readonly", manifest["auth"]["scopes"])
+
+            self.assertIn("youtube", OAUTH_PROVIDER_PRESETS)
+            preset = OAUTH_PROVIDER_PRESETS["youtube"]
+            self.assertEqual(preset["env_prefix"], "GOOGLE")
+            self.assertTrue(preset["use_pkce"])
+
+            # Verify 'youtube' automatically inherits existing Google OAuth app credentials from Vault
+            ctx = server.SignetContext(data_dir)
+            try:
+                ctx.store.upsert_account(
+                    account_id="google-workspace-sable-house",
+                    provider="google-workspace",
+                    label="Sable House Workspace",
+                    auth_type="oauth2",
+                    secrets_dict={
+                        "access_token": "ya29.ws_tok",
+                        "refresh_token": "1//ws_ref",
+                        "client_id": "123456789-sablehouse.apps.googleusercontent.com",
+                        "client_secret": "GOCSPX-sablehouse-secret",
+                        "token_url": "https://oauth2.googleapis.com/token",
+                    },
+                )
+                cid, csec, source = resolve_oauth_client_credentials(ctx, "youtube")
+                self.assertEqual(cid, "123456789-sablehouse.apps.googleusercontent.com")
+                self.assertEqual(csec, "GOCSPX-sablehouse-secret")
+                self.assertEqual(source, "vault_account")
+
+                choices = list_oauth_client_choices(ctx, "youtube")
+                self.assertEqual(len(choices), 1)
+                self.assertEqual(choices[0]["id"], "vault:google-workspace-sable-house")
+            finally:
+                ctx.upstreams.shutdown()
+
+    def test_channel_profile_list_videos_and_get_video(self) -> None:
+        def fake_request(url, method="GET", headers=None, body=None, timeout=45.0, raise_for_status=False):
+            self.assertEqual(headers["Authorization"], "Bearer ya29.YT_SECRET_TEST")
+            if "/youtube/v3/channels?" in url:
+                return _FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": "UCvipNPWtiyG1J5mCaWEQG0A",
+                                "snippet": {
+                                    "title": "Sable House Dev",
+                                    "customUrl": "@sablehousedev",
+                                    "country": "GB",
+                                },
+                                "statistics": {
+                                    "subscriberCount": "42",
+                                    "videoCount": "2",
+                                    "viewCount": "3150",
+                                },
+                                "contentDetails": {"relatedPlaylists": {"uploads": "UUvipNPWtiyG1J5mCaWEQG0A"}},
+                                "status": {"privacyStatus": "public"},
+                            }
+                        ]
+                    }
+                )
+            if "/youtube/v3/playlistItems?" in url:
+                self.assertIn("playlistId=UUvipNPWtiyG1J5mCaWEQG0A", url)
+                return _FakeResp(
+                    {
+                        "pageInfo": {"totalResults": 2},
+                        "items": [
+                            {"contentDetails": {"videoId": "WrQuXnIM28Y"}},
+                            {"contentDetails": {"videoId": "LongVid9999"}},
+                        ],
+                    }
+                )
+            if "/youtube/v3/videos?" in url and "id=WrQuXnIM28Y%2CLongVid9999" in url:
+                return _FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": "WrQuXnIM28Y",
+                                "snippet": {"title": "I turned my gym app into a 3D gym", "categoryId": "28"},
+                                "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+                                "statistics": {"viewCount": "1420", "likeCount": "35", "commentCount": "4"},
+                                "contentDetails": {"duration": "PT34S"},
+                            },
+                            {
+                                "id": "LongVid9999",
+                                "snippet": {"title": "Deep dive build log", "categoryId": "28"},
+                                "status": {"privacyStatus": "private", "publishAt": "2026-12-20T18:00:00Z"},
+                                "statistics": {"viewCount": "0", "likeCount": "0", "commentCount": "0"},
+                                "contentDetails": {"duration": "PT12M5S"},
+                            },
+                        ]
+                    }
+                )
+            if "/youtube/v3/videos?" in url and "id=WrQuXnIM28Y" in url:
+                return _FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": "WrQuXnIM28Y",
+                                "snippet": {"title": "I turned my gym app into a 3D gym", "categoryId": "28"},
+                                "status": {"privacyStatus": "public"},
+                                "statistics": {"viewCount": "1420", "likeCount": "35", "commentCount": "4"},
+                                "contentDetails": {"duration": "PT34S"},
+                            }
+                        ]
+                    }
+                )
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        with mock.patch.dict(os.environ, {"access_token": "ya29.YT_SECRET_TEST"}, clear=True), \
+             mock.patch.object(youtube_mcp._HTTP_POOL, "request", side_effect=fake_request):
+            prof_res = youtube_mcp._handle_call("get_channel_profile", {})
+            self.assertFalse(prof_res.get("isError", False))
+            prof = json.loads(prof_res["content"][0]["text"])
+            self.assertEqual(prof["channel_id"], "UCvipNPWtiyG1J5mCaWEQG0A")
+            self.assertEqual(prof["custom_url"], "@sablehousedev")
+            self.assertEqual(prof["subscriber_count"], 42)
+
+            list_res = youtube_mcp._handle_call("list_videos", {"max_results": 10})
+            self.assertFalse(list_res.get("isError", False))
+            listed = json.loads(list_res["content"][0]["text"])
+            self.assertEqual(len(listed["videos"]), 2)
+            self.assertEqual(listed["videos"][0]["duration_seconds"], 34)
+            self.assertEqual(listed["videos"][0]["shorts_url"], "https://www.youtube.com/shorts/WrQuXnIM28Y")
+            self.assertEqual(listed["videos"][1]["duration_seconds"], 725)
+            self.assertNotIn("shorts_url", listed["videos"][1])
+
+            vid_res = youtube_mcp._handle_call("get_video", {"video_id": "WrQuXnIM28Y"})
+            self.assertFalse(vid_res.get("isError", False))
+            vid = json.loads(vid_res["content"][0]["text"])
+            self.assertEqual(vid["views"], 1420)
+
+    def test_analytics_normalization(self) -> None:
+        def fake_request(url, method="GET", headers=None, body=None, timeout=45.0, raise_for_status=False):
+            self.assertTrue(url.startswith("https://youtubeanalytics.googleapis.com/v2/reports?"))
+            self.assertIn("ids=channel%3D%3DMINE", url)
+            if "filters=video%3D%3DWrQuXnIM28Y" in url:
+                return _FakeResp(
+                    {
+                        "columnHeaders": [
+                            {"name": "views"},
+                            {"name": "averageViewDuration"},
+                            {"name": "averageViewPercentage"},
+                        ],
+                        "rows": [[1420, 29, 86.4]],
+                    }
+                )
+            return _FakeResp(
+                {
+                    "columnHeaders": [{"name": "day"}, {"name": "views"}],
+                    "rows": [["2026-12-14", 600], ["2026-12-15", 820]],
+                }
+            )
+
+        with mock.patch.dict(os.environ, {"access_token": "ya29.ANALYTICS_TOK"}, clear=True), \
+             mock.patch.object(youtube_mcp._HTTP_POOL, "request", side_effect=fake_request):
+            vres = youtube_mcp._handle_call(
+                "get_video_analytics",
+                {"video_id": "WrQuXnIM28Y", "start_date": "2026-12-01", "end_date": "2026-12-15"},
+            )
+            self.assertFalse(vres.get("isError", False))
+            vdata = json.loads(vres["content"][0]["text"])
+            self.assertEqual(vdata["summary"]["views"], 1420)
+            self.assertEqual(vdata["summary"]["averageViewPercentage"], 86.4)
+
+            cres = youtube_mcp._handle_call(
+                "get_channel_analytics",
+                {"start_date": "2026-12-14", "end_date": "2026-12-15", "dimensions": "day", "metrics": "views"},
+            )
+            self.assertFalse(cres.get("isError", False))
+            cdata = json.loads(cres["content"][0]["text"])
+            self.assertEqual(len(cdata["records"]), 2)
+            self.assertEqual(cdata["records"][1]["views"], 820)
+
+    def test_resumable_upload_session_scheduling_and_host_validation(self) -> None:
+        seen_bodies: list[dict] = []
+
+        def fake_request(url, method="GET", headers=None, body=None, timeout=45.0, raise_for_status=False):
+            if "/upload/youtube/v3/videos?" in url:
+                parsed = json.loads(body.decode("utf-8"))
+                seen_bodies.append(parsed)
+                self.assertEqual(headers["X-Upload-Content-Type"], "video/mp4")
+                self.assertEqual(headers["X-Upload-Content-Length"], "41865411")
+                if parsed["snippet"]["title"] == "Bad Location":
+                    return _FakeResp("", status=200, headers={"Location": "https://evil.example.com/upload/youtube/v3/videos"})
+                return _FakeResp(
+                    "",
+                    status=200,
+                    headers={"Location": "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=ADPycdTest123"},
+                )
+            if "/upload/youtube/v3/thumbnails/set?" in url:
+                self.assertIn("videoId=WrQuXnIM28Y", url)
+                self.assertEqual(headers["X-Upload-Content-Type"], "image/jpeg")
+                return _FakeResp(
+                    "",
+                    status=200,
+                    headers={"Location": "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?uploadType=resumable&upload_id=Thumb123"},
+                )
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        with mock.patch.dict(os.environ, {"access_token": "ya29.UPLOAD_TOK"}, clear=True), \
+             mock.patch.object(youtube_mcp._HTTP_POOL, "request", side_effect=fake_request):
+            # When publish_at is provided, privacyStatus must be forced to 'private' even if caller asked for 'public'
+            res = youtube_mcp._handle_call(
+                "create_upload_session",
+                {
+                    "title": "How I ported my iOS app to Android in a weekend #Shorts",
+                    "description": "Prompt in description.",
+                    "privacy_status": "public",
+                    "publish_at": "2026-12-16T19:00:00Z",
+                    "tags": ["coding", "android", "ai"],
+                    "content_length": 41865411,
+                },
+            )
+            self.assertFalse(res.get("isError", False))
+            out = json.loads(res["content"][0]["text"])
+            self.assertEqual(out["privacy_status"], "private")
+            self.assertEqual(out["publish_at"], "2026-12-16T19:00:00Z")
+            self.assertIn("upload_id=ADPycdTest123", out["upload_url"])
+            self.assertEqual(seen_bodies[0]["status"]["privacyStatus"], "private")
+            self.assertEqual(seen_bodies[0]["status"]["publishAt"], "2026-12-16T19:00:00Z")
+            self.assertFalse(seen_bodies[0]["status"]["selfDeclaredMadeForKids"])
+
+            # Reject evil redirect Location host
+            bad = youtube_mcp._handle_call(
+                "create_upload_session",
+                {"title": "Bad Location", "content_length": 41865411},
+            )
+            self.assertTrue(bad.get("isError"))
+            self.assertIn("Unexpected YouTube upload Location URL", bad["content"][0]["text"])
+
+            # Reject title > 100 chars
+            too_long = youtube_mcp._handle_call("create_upload_session", {"title": "x" * 101})
+            self.assertTrue(too_long.get("isError"))
+
+            # Thumbnail resumable session
+            thumb = youtube_mcp._handle_call(
+                "create_thumbnail_upload_session",
+                {"video_id": "WrQuXnIM28Y", "mime_type": "image/jpeg"},
+            )
+            self.assertFalse(thumb.get("isError", False))
+            self.assertIn("upload_id=Thumb123", json.loads(thumb["content"][0]["text"])["upload_url"])
+
+    def test_update_video_safe_merge_comments_and_secret_scrubbing(self) -> None:
+        put_payloads: list[dict] = []
+
+        def fake_request(url, method="GET", headers=None, body=None, timeout=45.0, raise_for_status=False):
+            if method == "GET" and "/youtube/v3/videos?" in url and "id=VidKeep1" in url:
+                return _FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": "VidKeep1",
+                                "snippet": {
+                                    "title": "Original Title",
+                                    "description": "Original Desc",
+                                    "categoryId": "28",
+                                    "tags": ["swift", "kotlin"],
+                                },
+                                "status": {
+                                    "privacyStatus": "private",
+                                    "publishAt": "2026-12-18T18:00:00Z",
+                                    "selfDeclaredMadeForKids": False,
+                                },
+                            }
+                        ]
+                    }
+                )
+            if method == "PUT" and "/youtube/v3/videos?" in url:
+                parsed = json.loads(body.decode("utf-8"))
+                put_payloads.append(parsed)
+                return _FakeResp(parsed)
+            if method == "POST" and "/youtube/v3/commentThreads?" in url:
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertEqual(parsed["snippet"]["videoId"], "VidKeep1")
+                self.assertEqual(parsed["snippet"]["topLevelComment"]["snippet"]["textOriginal"], "Full prompt below!")
+                return _FakeResp({"id": "UgxThread1"})
+            if method == "POST" and "/youtube/v3/comments?" in url:
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertEqual(parsed["snippet"]["parentId"], "UgxThread1")
+                return _FakeResp({"id": "UgxReply1"})
+            if method == "DELETE" and "/youtube/v3/comments?" in url:
+                return _FakeResp("", status=204)
+            if method == "GET" and "/youtube/v3/videos?" in url and "id=BadTok" in url:
+                return _FakeResp(
+                    {"error": {"message": "Invalid credential ya29.SUPER_SECRET_YT_TOKEN"}},
+                    status=401,
+                )
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        with mock.patch.dict(os.environ, {"access_token": "ya29.SUPER_SECRET_YT_TOKEN"}, clear=True), \
+             mock.patch.object(youtube_mcp._HTTP_POOL, "request", side_effect=fake_request):
+            upd = youtube_mcp._handle_call(
+                "update_video",
+                {"video_id": "VidKeep1", "description": "Updated prompt in description", "privacy_status": "public"},
+            )
+            self.assertFalse(upd.get("isError", False))
+            self.assertEqual(put_payloads[0]["snippet"]["title"], "Original Title")
+            self.assertEqual(put_payloads[0]["snippet"]["tags"], ["swift", "kotlin"])
+            self.assertEqual(put_payloads[0]["snippet"]["description"], "Updated prompt in description")
+            self.assertEqual(put_payloads[0]["status"]["privacyStatus"], "public")
+            self.assertNotIn("publishAt", put_payloads[0]["status"])
+
+            c1 = youtube_mcp._handle_call("create_comment", {"video_id": "VidKeep1", "text": "Full prompt below!"})
+            self.assertFalse(c1.get("isError", False))
+            c2 = youtube_mcp._handle_call("reply_to_comment", {"parent_id": "UgxThread1", "text": "Thanks!"})
+            self.assertFalse(c2.get("isError", False))
+            c3 = youtube_mcp._handle_call("delete_comment", {"comment_id": "UgxReply1"})
+            self.assertFalse(c3.get("isError", False))
+
+            err = youtube_mcp._handle_call("get_video", {"video_id": "BadTok"})
+            self.assertTrue(err.get("isError"))
+            self.assertNotIn("ya29.SUPER_SECRET_YT_TOKEN", err["content"][0]["text"])
+            self.assertIn("[REDACTED]", err["content"][0]["text"])
+
+    def test_stdio_jsonrpc_handshake_and_web_ui_preset(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "agent_signet.servers.youtube_mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n")
+            proc.stdin.flush()
+            init_resp = json.loads(proc.stdout.readline())
+            list_resp = json.loads(proc.stdout.readline())
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "signet-youtube")
+            tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
+            self.assertTrue(tools_by_name["get_channel_profile"]["annotations"]["readOnlyHint"])
+            self.assertTrue(tools_by_name["get_video_analytics"]["annotations"]["readOnlyHint"])
+            self.assertFalse(tools_by_name["create_upload_session"]["annotations"]["readOnlyHint"])
+            self.assertTrue(tools_by_name["delete_video"]["annotations"]["destructiveHint"])
+            self.assertTrue(tools_by_name["delete_comment"]["annotations"]["destructiveHint"])
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        from agent_signet.web_ui import DASHBOARD_HTML
+
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", DASHBOARD_HTML, re.S)
+        combined = "\n;\n".join(scripts)
+        self.assertIn("'youtube':", combined)
+        self.assertIn('value="youtube"', DASHBOARD_HTML)
+        node_bin = shutil.which("node")
+        if node_bin:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(combined)
+                js_path = tf.name
+            try:
+                chk = subprocess.run([node_bin, "--check", js_path], capture_output=True, text=True, timeout=10)
+                self.assertEqual(chk.returncode, 0, f"DASHBOARD_HTML JS syntax error: {chk.stderr}")
+            finally:
+                Path(js_path).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
