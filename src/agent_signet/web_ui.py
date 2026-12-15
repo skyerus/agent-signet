@@ -832,7 +832,7 @@ async function saveCronMandate(btn) {
     if (msgEl) msgEl.textContent = 'Job ID, allowed tools, and standing instruction are all required.';
     return;
   }
-  const allowedTools = toolsRaw.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  const allowedTools = toolsRaw.split(/[\\n,]+/).map(s => s.trim()).filter(Boolean);
   if (msgEl) msgEl.textContent = 'Sealing cron mandate with Passkey...';
   try {
     await api(`/admin/api/agents/${encodeURIComponent(id)}/cron-mandates`, {
@@ -1360,7 +1360,7 @@ function renderAgents() {
               </div>
               <div class="field" style="margin-bottom:10px;">
                 <label for="cm-tools">Allowed write tools (comma or newline separated — no catch-all wildcards)</label>
-                <textarea id="cm-tools" rows="2" placeholder="freeagent/sable:create_bank_transaction_explanation, freeagent/sable:update_bank_transaction_explanation, freeagent/sable:add_bank_transaction_explanation_attachment">${escHtml((cronDraft.allowed_tools || []).join('\n'))}</textarea>
+                <textarea id="cm-tools" rows="2" placeholder="freeagent/sable:create_bank_transaction_explanation, freeagent/sable:update_bank_transaction_explanation, freeagent/sable:add_bank_transaction_explanation_attachment">${escHtml((cronDraft.allowed_tools || []).join('\\n'))}</textarea>
               </div>
               <div class="field" style="margin-bottom:10px;">
                 <label for="cm-instr">Owner-sealed standing instruction (fed directly to Alignment Judge)</label>
