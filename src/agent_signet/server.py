@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers
 from .browser import (
     HAS_PIL, BrowserJudgeEngine, is_observation, normalize_browser_action,
+    _extract_cua_json_text,
     parse_a11y_snapshot, parse_cua_observation, parse_pages_list,
 )
 from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber
@@ -1668,8 +1669,39 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             width = int(body.get("width") or 0)
             height = int(body.get("height") or 0)
 
+            snapshot_id = str(body.get("snapshot_id") or "").strip()
+            is_diff = bool(body.get("is_diff"))
+            removed_indices = body.get("removed_indices") if isinstance(body.get("removed_indices"), list) else None
+            reindexed = bool(body.get("reindexed"))
+
+            cua_batch = body.get("cua_observations")
+            last_obs = None
+            if isinstance(cua_batch, list) and cua_batch:
+                for raw_item in cua_batch:
+                    parsed_item = parse_cua_observation(raw_item)
+                    if not parsed_item:
+                        continue
+                    item_pid = str(parsed_item.get("page_id") or page_id or "default")
+                    last_obs = ctx.browser.observations.record(
+                        scope_key,
+                        page_id=item_pid,
+                        url=str(parsed_item.get("url") or ""),
+                        title=str(parsed_item.get("title") or ""),
+                        elements=parsed_item.get("elements"),
+                        screenshot_b64=str(parsed_item.get("screenshot_b64") or ""),
+                        screenshot_mime=str(parsed_item.get("screenshot_mime") or ""),
+                        width=int(parsed_item.get("width") or 0),
+                        height=int(parsed_item.get("height") or 0),
+                        snapshot_id=str(parsed_item.get("snapshot_id") or ""),
+                        is_diff=bool(parsed_item.get("is_diff")),
+                        removed_indices=parsed_item.get("removed_indices"),
+                        reindexed=bool(parsed_item.get("reindexed")),
+                    )
+                    if page_id == "default" and item_pid != "default":
+                        page_id = item_pid
+
             cua_raw = body.get("cua_observation")
-            if cua_raw is None and isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].lstrip().startswith("{"):
+            if cua_raw is None and isinstance(body.get("snapshot_text"), str) and _extract_cua_json_text(body["snapshot_text"]):
                 cua_raw = body["snapshot_text"]
             if cua_raw:
                 parsed_cua = parse_cua_observation(cua_raw)
@@ -1679,6 +1711,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     url = url or str(parsed_cua.get("url") or "")
                     title = title or str(parsed_cua.get("title") or "")
                     elements = elements or parsed_cua.get("elements")
+                    snapshot_id = snapshot_id or str(parsed_cua.get("snapshot_id") or "")
+                    is_diff = is_diff or bool(parsed_cua.get("is_diff"))
+                    removed_indices = removed_indices or parsed_cua.get("removed_indices")
+                    reindexed = reindexed or bool(parsed_cua.get("reindexed"))
                     if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
                         screenshot_b64 = str(parsed_cua["screenshot_b64"])
                         screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
@@ -1687,7 +1723,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     if not height and parsed_cua.get("height"):
                         height = int(parsed_cua["height"])
 
-            if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip() and not elements:
+            if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip() and not elements and not is_diff:
                 s_url, s_title, s_els = parse_a11y_snapshot(body["snapshot_text"])
                 url = url or s_url
                 title = title or s_title
@@ -1695,18 +1731,25 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if isinstance(body.get("pages_text"), str) and body["pages_text"].strip():
                 pages = pages or parse_pages_list(body["pages_text"])
 
-            obs = ctx.browser.observations.record(
-                scope_key,
-                page_id=page_id,
-                url=url,
-                title=title,
-                elements=elements,
-                pages=pages,
-                screenshot_b64=screenshot_b64,
-                screenshot_mime=screenshot_mime,
-                width=width,
-                height=height,
-            )
+            if last_obs is not None and not (url or title or elements or pages or screenshot_b64 or snapshot_id or is_diff):
+                obs = last_obs
+            else:
+                obs = ctx.browser.observations.record(
+                    scope_key,
+                    page_id=page_id,
+                    url=url,
+                    title=title,
+                    elements=elements,
+                    pages=pages,
+                    screenshot_b64=screenshot_b64,
+                    screenshot_mime=screenshot_mime,
+                    width=width,
+                    height=height,
+                    snapshot_id=snapshot_id,
+                    is_diff=is_diff,
+                    removed_indices=removed_indices,
+                    reindexed=reindexed,
+                )
             self._send_json(
                 200,
                 {

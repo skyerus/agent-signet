@@ -1402,7 +1402,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         if guard_url:
             hook_entry["PostToolUse"] = [
                 {
-                    "matcher": "call_mcp_tool|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_chrome-devtools_.*|mcp__chrome-devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*",
+                    "matcher": "call_mcp_tool|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_chrome-devtools_.*|mcp__chrome-devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|mcp_cua-driver_.*|mcp__cua-driver__.*",
                     "hooks": [
                         {
                             "type": "command",

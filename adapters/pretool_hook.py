@@ -143,6 +143,133 @@ def _normalize_page_id(raw: Any) -> str:
     return s
 
 
+_A11Y_UID_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?uid=([A-Za-z0-9_:-]+)\s+[A-Za-z0-9_-]+", re.MULTILINE)
+_CUA_TOKEN_SPLIT_RE = re.compile(r"^(s[0-9a-f]{4,}):(\d+)$", re.IGNORECASE)
+_CUA_JSON_MARKERS = (
+    '"snapshot_id"',
+    '"tree_markdown"',
+    '"action_refs"',
+    '"content_refs"',
+    '"browser_state"',
+    '"window_state"',
+    '"element_token"',
+    '"window_id"',
+    '"target_id"',
+    '"tab_id"',
+    '"screenshot_file_path"',
+)
+_SENSITIVE_ARTIFACT_FRAGMENTS = (
+    "/.ssh/",
+    "/.ssh",
+    "/.aws/",
+    "/.aws",
+    "/.gnupg/",
+    "/.agent-signet/",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/.git-credentials",
+)
+_SENSITIVE_ARTIFACT_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx")
+_SHOT_EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def _is_safe_artifact_path(path_str: str) -> bool:
+    raw = (path_str or "").strip()
+    if not raw:
+        return False
+    norm = os.path.expanduser(raw).replace("\\", "/").lower()
+    for frag in _SENSITIVE_ARTIFACT_FRAGMENTS:
+        if frag in norm or norm.endswith(frag.rstrip("/")):
+            return False
+    base = norm.rsplit("/", 1)[-1]
+    if base.startswith(".env") or any(base.endswith(suf) for suf in _SENSITIVE_ARTIFACT_SUFFIXES):
+        return False
+    return True
+
+
+def _has_a11y_snapshot_lines(text: str) -> bool:
+    return bool(text and _A11Y_UID_LINE_RE.search(text))
+
+
+def _extract_json_object_text(text: str) -> str:
+    """Strip Antigravity Created At / Completed At headers and return a JSON object string if present."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("{"):
+        return raw
+    lines = raw.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped:
+            idx += 1
+            continue
+        low = stripped.lower()
+        if (
+            low.startswith("created at:")
+            or low.startswith("completed at:")
+            or low.startswith("command exited with code")
+            or low == "command output:"
+            or low == "output:"
+        ):
+            idx += 1
+            continue
+        break
+    if idx < len(lines):
+        rem = "\n".join(lines[idx:]).lstrip()
+        if rem.startswith("{"):
+            return rem
+    for i, line in enumerate(lines[:16]):
+        if line.lstrip().startswith("{"):
+            cand = "\n".join(lines[i:]).strip()
+            if cand.startswith("{"):
+                return cand
+    return ""
+
+
+def _read_screenshot_file_b64(file_path: str, max_bytes: int = 4 * 1024 * 1024) -> tuple[str, str]:
+    fp = (file_path or "").strip()
+    if not fp or not _is_safe_artifact_path(fp):
+        return "", ""
+    p = Path(fp).expanduser()
+    mime = _SHOT_EXT_MIME.get(p.suffix.lower(), "")
+    if not mime:
+        return "", ""
+    try:
+        if p.is_file() and 0 < p.stat().st_size <= max_bytes:
+            return base64.b64encode(p.read_bytes()).decode("ascii"), mime
+    except OSError:
+        pass
+    return "", ""
+
+
+def _extract_image_block_from_val(val: Any) -> tuple[str, str]:
+    if isinstance(val, list):
+        for item in val:
+            b64, mime = _extract_image_block_from_val(item)
+            if b64:
+                return b64, mime
+    elif isinstance(val, dict):
+        itype = str(val.get("type") or "").lower()
+        if itype == "image" and isinstance(val.get("data"), str) and val["data"].strip():
+            return val["data"].strip(), str(val.get("mimeType") or val.get("mime_type") or "image/png")
+        src = val.get("source")
+        if itype == "image" and isinstance(src, dict) and isinstance(src.get("data"), str) and src["data"].strip():
+            return src["data"].strip(), str(src.get("media_type") or src.get("mime_type") or "image/png")
+        for key in ("content", "result", "output"):
+            if key in val:
+                b64, mime = _extract_image_block_from_val(val[key])
+                if b64:
+                    return b64, mime
+    return "", ""
+
+
 def _coerce_tool_result_text(val: Any) -> str:
     if isinstance(val, str):
         return val
@@ -157,6 +284,8 @@ def _coerce_tool_result_text(val: Any) -> str:
                     parts.append(txt)
         return "\n".join(parts)
     if isinstance(val, dict):
+        if isinstance(val.get("structuredContent"), dict):
+            return json.dumps(val["structuredContent"], ensure_ascii=True)
         for k in ("output", "text", "content", "result"):
             if k in val:
                 txt = _coerce_tool_result_text(val[k])
@@ -165,36 +294,254 @@ def _coerce_tool_result_text(val: Any) -> str:
     return ""
 
 
-def _expand_transcript_snapshot_text(text: str) -> str:
+def _extract_tool_result_from_record(rec: dict[str, Any]) -> tuple[str, str, str]:
+    """Extract (text, img_b64, img_mime) strictly from tool-result records (never user/assistant prose)."""
+    rec_type = str(rec.get("type") or "").upper()
+    role = str(rec.get("role") or "").lower()
+    payload_obj = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+    payload_type = str(payload_obj.get("type") or "").lower() if payload_obj else ""
+
+    if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
+        content = rec.get("content")
+        img_b64, img_mime = _extract_image_block_from_val(content)
+        if not img_b64 and isinstance(rec.get("media"), list):
+            for m in rec["media"]:
+                if isinstance(m, dict) and str(m.get("mime_type") or m.get("mimeType") or "").lower().startswith("image/"):
+                    if isinstance(m.get("data"), str) and m["data"].strip():
+                        img_b64 = m["data"].strip()
+                        img_mime = str(m.get("mime_type") or m.get("mimeType") or "image/png")
+                        break
+                    uri = str(m.get("uri") or m.get("path") or "").strip()
+                    if uri.startswith("file://"):
+                        uri = uri[7:]
+                    if uri:
+                        img_b64, img_mime = _read_screenshot_file_b64(uri)
+                        if img_b64:
+                            break
+        return _coerce_tool_result_text(content), img_b64, img_mime
+
+    if payload_type in ("function_call_output", "custom_tool_call_output") and payload_obj is not None:
+        out_val = payload_obj.get("output")
+        img_b64, img_mime = _extract_image_block_from_val(out_val)
+        return _coerce_tool_result_text(out_val), img_b64, img_mime
+
+    if role == "tool":
+        content = rec.get("content")
+        img_b64, img_mime = _extract_image_block_from_val(content)
+        return _coerce_tool_result_text(content), img_b64, img_mime
+
+    # Claude Code stores tool_result items inside `message.content` of `user` transcript rows
+    msg = rec.get("message") if isinstance(rec.get("message"), dict) else None
+    msg_content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(msg_content, list):
+        texts: list[str] = []
+        found_b64, found_mime = "", ""
+        for item in msg_content:
+            if isinstance(item, dict) and str(item.get("type") or "").lower() == "tool_result":
+                t = _coerce_tool_result_text(item.get("content"))
+                if t:
+                    texts.append(t)
+                if not found_b64:
+                    found_b64, found_mime = _extract_image_block_from_val(item.get("content"))
+        if texts or found_b64:
+            return "\n".join(texts), found_b64, found_mime
+
+    return "", "", ""
+
+
+def _read_transcript_tail_lines(path: Path, *, max_lines: int, tail_bytes: int) -> list[str]:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if not path.is_file() or size <= 0:
+        return []
+    try:
+        if size <= tail_bytes:
+            return path.read_text("utf-8", errors="replace").splitlines()[-max_lines:]
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - tail_bytes))
+            chunk = fh.read()
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            chunk = chunk[nl + 1 :]
+        return chunk.decode("utf-8", errors="replace").splitlines()[-max_lines:]
+    except OSError:
+        return []
+
+
+def _expand_transcript_file_output(text: str, *, mode: str = "snapshot") -> str:
+    """
+    Expand truncated harness tool outputs (`file:///.../output.txt`) or `Saved snapshot to <path>`
+    strictly from non-DOM leading header lines (never from webpage DOM text).
+    """
     if not text:
         return ""
-    if "uid=" in text and len(text) > 2000:
-        return text[:200000]
-    for pat in (r"file://(/[^\s\"'<>]+\.txt)", r"Saved snapshot to\s+([^\s\"'<>]+)"):
-        m = re.search(pat, text)
-        if not m:
+    header_lines: list[str] = []
+    for ln in text.splitlines()[:12]:
+        if _A11Y_UID_LINE_RE.match(ln):
+            break
+        header_lines.append(ln)
+    header = "\n".join(header_lines)
+    candidates: list[str] = []
+    if header:
+        m_file = re.search(r"file://(/[^\s\"'<>]+?\.(?:txt|json|md|log))", header, flags=re.IGNORECASE)
+        if m_file and (
+            "truncated" in header.lower()
+            or "full output" in header.lower()
+            or "output.txt" in m_file.group(1).lower()
+        ):
+            candidates.append(m_file.group(1))
+        if mode == "snapshot":
+            m_saved = re.search(r"Saved snapshot to\s+([^\s\"'<>]+)", header)
+            if m_saved:
+                candidates.append(m_saved.group(1).rstrip(".,;"))
+
+    for raw_path in candidates:
+        if not _is_safe_artifact_path(raw_path):
             continue
-        p = Path(m.group(1)).expanduser()
+        p = Path(raw_path).expanduser()
         try:
-            if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
-                loaded = p.read_text("utf-8", errors="replace")
-                if "uid=" in loaded:
-                    return loaded[:200000]
+            if not p.is_file() or p.stat().st_size > 4 * 1024 * 1024:
+                continue
+            loaded = p.read_text("utf-8", errors="replace")[:1000000]
         except OSError:
-            pass
-    return text[:200000]
+            continue
+        if mode == "snapshot" and _has_a11y_snapshot_lines(loaded):
+            return loaded
+        if mode == "cua":
+            json_txt = _extract_json_object_text(loaded)
+            if json_txt and any(mk in json_txt for mk in _CUA_JSON_MARKERS):
+                return json_txt
+    return text[:1000000]
+
+
+def _expand_transcript_snapshot_text(text: str) -> str:
+    return _expand_transcript_file_output(text, mode="snapshot")
+
+
+def _extract_target_uids(tool_args: dict[str, Any]) -> list[str]:
+    uids: list[str] = []
+    for key in ("uid", "from_uid", "to_uid", "element_token", "from_element_token", "to_element_token", "ref"):
+        v = tool_args.get(key)
+        if isinstance(v, str) and v.strip():
+            uids.append(v.strip())
+    if not uids:
+        el_idx = tool_args.get("element_index")
+        if isinstance(el_idx, (int, str)) and not isinstance(el_idx, bool) and str(el_idx).strip():
+            uids.append(str(el_idx).strip())
+    if tool_args.get("element") is not None and str(tool_args["element"]).strip():
+        uids.append(str(tool_args["element"]).strip())
+    if isinstance(tool_args.get("elements"), list):
+        for el in tool_args["elements"]:
+            if isinstance(el, dict):
+                for ek in ("uid", "element_token", "ref"):
+                    ev = el.get(ek)
+                    if isinstance(ev, str) and ev.strip():
+                        uids.append(ev.strip())
+                        break
+    if isinstance(tool_args.get("steps"), list):
+        for step in tool_args["steps"][:12]:
+            if not isinstance(step, dict):
+                continue
+            step_args = step.get("args") if isinstance(step.get("args"), dict) else step
+            if not isinstance(step_args, dict):
+                continue
+            for v_cand in (step_args, *(v for v in step.values() if isinstance(v, dict))):
+                for sk in ("element_token", "ref", "uid"):
+                    sv = v_cand.get(sk)
+                    if isinstance(sv, str) and sv.strip():
+                        uids.append(sv.strip())
+    return list(dict.fromkeys(uids))
+
+
+def _extract_cua_surface_id(tool_args: dict[str, Any]) -> str:
+    tab_id = tool_args.get("tab_id")
+    target_id = tool_args.get("target_id")
+    if tab_id is not None and str(tab_id).strip():
+        if target_id is not None and str(target_id).strip():
+            return f"tab:{str(target_id).strip()}:{str(tab_id).strip()}"
+        return f"tab:{str(tab_id).strip()}"
+    target = tool_args.get("target")
+    if isinstance(target, dict):
+        kind = str(target.get("kind") or "").strip().lower()
+        if kind == "window" and target.get("window_id") is not None and str(target.get("window_id")).strip():
+            return f"win:{str(target['window_id']).strip()}"
+        if kind == "desktop":
+            return "desktop"
+    if tool_args.get("window_id") is not None and str(tool_args.get("window_id")).strip():
+        return f"win:{str(tool_args['window_id']).strip()}"
+    if isinstance(tool_args.get("steps"), list):
+        for step in tool_args["steps"][:12]:
+            if not isinstance(step, dict):
+                continue
+            step_args = step.get("args") if isinstance(step.get("args"), dict) else step
+            if step_args.get("tab_id") is not None and str(step_args.get("tab_id")).strip():
+                if step_args.get("target_id") is not None and str(step_args.get("target_id")).strip():
+                    return f"tab:{str(step_args['target_id']).strip()}:{str(step_args['tab_id']).strip()}"
+                return f"tab:{str(step_args['tab_id']).strip()}"
+            if step_args.get("window_id") is not None and str(step_args.get("window_id")).strip():
+                return f"win:{str(step_args['window_id']).strip()}"
+    if str(tool_args.get("scope") or "").strip().lower() == "desktop":
+        return "desktop"
+    return "default"
+
+
+def _has_coordinate_arg(tool_args: dict[str, Any]) -> bool:
+    if tool_args.get("coordinate") is not None:
+        return True
+    if tool_args.get("x") is not None and tool_args.get("y") is not None:
+        return True
+    if tool_args.get("from_x") is not None and tool_args.get("from_y") is not None:
+        return True
+    return False
+
+
+def _snapshot_contains_uids(snapshot_text: str, target_uids: list[str]) -> bool:
+    if not target_uids:
+        return True
+    for uid in target_uids:
+        if not re.search(rf"(?m)^\s*(?:[-*]\s+)?uid={re.escape(uid)}(?:\s|$)", snapshot_text):
+            return False
+    return True
+
+
+def _uid_line_looks_unlabeled(snapshot_text: str, uid: str) -> bool:
+    """Return True if `uid` appears in `snapshot_text` without an inline quoted/attr label."""
+    m = re.search(rf"(?m)^(\s*)(?:[-*]\s+)?uid={re.escape(uid)}\s+([A-Za-z0-9_-]+)(.*)$", snapshot_text)
+    if not m:
+        return True
+    rest = m.group(3) or ""
+    if re.search(r'["\'][^"\']+["\']', rest):
+        return False
+    # Check if an immediate indented child line has a quoted text label
+    indent = len(m.group(1).expandtabs(2))
+    pos = m.end()
+    for ln in snapshot_text[pos + 1 :].splitlines()[:8]:
+        cm = re.match(r"^(\s*)(?:[-*]\s+)?uid=[A-Za-z0-9_:-]+\s+([A-Za-z0-9_-]+)(.*)$", ln)
+        if not cm:
+            continue
+        c_indent = len(cm.group(1).expandtabs(2))
+        if c_indent <= indent:
+            break
+        if re.search(r'["\'][^"\']+["\']', cm.group(3) or ""):
+            return False
+    return True
 
 
 def extract_chrome_devtools_context_from_transcript(
     transcript_path: str,
     *,
     target_page_id: str = "default",
-    max_lines: int = 80,
-    tail_bytes: int = 512 * 1024,
+    target_uids: list[str] | None = None,
+    need_screenshot: bool = False,
+    max_lines: int = 200,
+    tail_bytes: int = 4 * 1024 * 1024,
 ) -> dict[str, Any]:
     """
     Extract the latest trusted chrome_devtools pages list and a11y snapshot directly from
     harness tool-result records (never assistant/user prose) as a resilient backup for PostToolUse.
+    When `target_uids` are provided, prefers the most recent snapshot containing those UIDs.
     """
     if not transcript_path:
         return {}
@@ -203,32 +550,24 @@ def extract_chrome_devtools_context_from_transcript(
         sibling = path.with_name("transcript_full.jsonl")
         if sibling.is_file():
             path = sibling
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return {}
-    if not path.is_file() or size <= 0:
-        return {}
-    try:
-        if size <= tail_bytes:
-            lines = path.read_text("utf-8", errors="replace").splitlines()[-max_lines:]
-        else:
-            with path.open("rb") as fh:
-                fh.seek(max(0, size - tail_bytes))
-                chunk = fh.read()
-            nl = chunk.find(b"\n")
-            if nl != -1:
-                chunk = chunk[nl + 1 :]
-            lines = chunk.decode("utf-8", errors="replace").splitlines()[-max_lines:]
-    except OSError:
+    lines = _read_transcript_tail_lines(path, max_lines=max_lines, tail_bytes=tail_bytes)
+    if not lines:
         return {}
 
+    clean_uids = [str(u).strip() for u in (target_uids or []) if str(u).strip()]
     pages_text = ""
-    snapshot_text = ""
+    matched_snapshot = ""
+    latest_snapshot = ""
+    shot_b64 = ""
+    shot_mime = ""
+    shot_file_path = ""
     page_line_re = re.compile(r"^\s*\d+:\s+(?:https?://|about:|chrome://|file://)", re.IGNORECASE | re.MULTILINE)
+    records_checked = 0
 
     for line in reversed(lines):
-        if pages_text and snapshot_text:
+        have_snap = bool(matched_snapshot) if clean_uids else bool(latest_snapshot)
+        have_shot = (not need_screenshot) or bool(shot_b64 or shot_file_path)
+        if pages_text and have_snap and have_shot:
             break
         s = line.strip()
         if not s:
@@ -239,48 +578,147 @@ def extract_chrome_devtools_context_from_transcript(
             continue
         if not isinstance(rec, dict):
             continue
-        rec_type = str(rec.get("type") or "").upper()
-        role = str(rec.get("role") or "").lower()
-        payload_obj = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
-        payload_type = str(payload_obj.get("type") or "").lower() if payload_obj else ""
-        # Strictly inspect tool-result records only (never USER_INPUT or assistant prose)
-        if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
-            raw_txt = _coerce_tool_result_text(rec.get("content"))
-        elif payload_type in ("function_call_output", "custom_tool_call_output"):
-            raw_txt = _coerce_tool_result_text(payload_obj.get("output") if payload_obj else "")
-        elif role == "tool":
-            raw_txt = _coerce_tool_result_text(rec.get("content"))
-        else:
+        raw_txt, rec_img_b64, rec_img_mime = _extract_tool_result_from_record(rec)
+        if not raw_txt and not rec_img_b64:
             continue
-        if not raw_txt:
-            continue
-        if not pages_text and ("## Pages" in raw_txt or page_line_re.search(raw_txt)):
-            pages_text = raw_txt[:20000]
-        if not snapshot_text and ("uid=" in raw_txt or "Saved snapshot to" in raw_txt or ".txt" in raw_txt):
-            expanded = _expand_transcript_snapshot_text(raw_txt)
-            if "uid=" in expanded:
-                snapshot_text = expanded
+        records_checked += 1
 
-    if not pages_text and not snapshot_text:
+        if not shot_b64 and not shot_file_path and records_checked <= 25:
+            if rec_img_b64:
+                shot_b64, shot_mime = rec_img_b64, rec_img_mime
+            elif raw_txt and "Saved screenshot to" in raw_txt[:2000]:
+                m_ss = re.search(r"Saved screenshot to\s+([^\s\"'<>]+)", raw_txt[:2000])
+                if m_ss:
+                    shot_file_path = m_ss.group(1).rstrip(".,;")
+
+        if raw_txt and not pages_text and ("## Pages" in raw_txt or page_line_re.search(raw_txt)):
+            pages_text = raw_txt[:20000]
+
+        if raw_txt and (not matched_snapshot) and (
+            "uid=" in raw_txt
+            or "Saved snapshot to" in raw_txt
+            or ("output.txt" in raw_txt[:600] and "truncated" in raw_txt[:600].lower())
+        ):
+            expanded = _expand_transcript_snapshot_text(raw_txt)
+            if _has_a11y_snapshot_lines(expanded):
+                if not latest_snapshot:
+                    latest_snapshot = expanded
+                if clean_uids and _snapshot_contains_uids(expanded, clean_uids):
+                    matched_snapshot = expanded
+                elif not clean_uids:
+                    matched_snapshot = expanded
+
+    snapshot_text = matched_snapshot or latest_snapshot
+    should_attach_shot = bool(
+        need_screenshot
+        or (clean_uids and not matched_snapshot)
+        or (matched_snapshot and any(_uid_line_looks_unlabeled(matched_snapshot, u) for u in clean_uids))
+    )
+    if should_attach_shot and not shot_b64 and shot_file_path:
+        shot_b64, shot_mime = _read_screenshot_file_b64(shot_file_path)
+    elif not should_attach_shot:
+        shot_b64, shot_mime = "", ""
+
+    if not pages_text and not snapshot_text and not shot_b64:
         return {}
     out: dict[str, Any] = {"page_id": _normalize_page_id(target_page_id)}
     if pages_text:
         out["pages_text"] = pages_text
     if snapshot_text:
         out["snapshot_text"] = snapshot_text
+    if shot_b64:
+        out["screenshot_b64"] = shot_b64
+        out["screenshot_mime"] = shot_mime or "image/png"
     return out
+
+
+def _cua_json_window_or_tab_key(data: dict[str, Any]) -> str:
+    cur: dict[str, Any] = data
+    for _ in range(3):
+        unwrapped = False
+        for k in ("structuredContent", "browser_state", "window_state", "observation", "observe", "snapshot", "state", "result"):
+            if isinstance(cur.get(k), dict):
+                merged = dict(cur[k])
+                for pk in ("target_id", "tab_id", "window_id", "display_id", "scope"):
+                    if pk in cur and pk not in merged:
+                        merged[pk] = cur[pk]
+                cur = merged
+                unwrapped = True
+                break
+        if not unwrapped:
+            break
+    tab_id = cur.get("tab_id")
+    target_id = cur.get("target_id")
+    if tab_id is not None and str(tab_id).strip():
+        if target_id is not None and str(target_id).strip():
+            return f"tab:{str(target_id).strip()}:{str(tab_id).strip()}"
+        return f"tab:{str(tab_id).strip()}"
+    if cur.get("window_id") is not None and str(cur.get("window_id")).strip():
+        return f"win:{str(cur['window_id']).strip()}"
+    if cur.get("display_id") is not None or cur.get("scope") == "desktop":
+        return "desktop"
+    return ""
+
+
+def _cua_json_is_diff(json_text: str, data: dict[str, Any] | None) -> bool:
+    if isinstance(data, dict):
+        cur: dict[str, Any] = data
+        for k in ("structuredContent", "browser_state", "window_state", "observation", "observe"):
+            if isinstance(cur.get(k), dict):
+                cur = {**cur, **cur[k]}
+                break
+        since_status = str(cur.get("since_status") or "").strip().lower()
+        if cur.get("diff") is True or cur.get("diff_base_snapshot_id") or since_status in ("diff", "unchanged", "no_change", "applied"):
+            return True
+        if isinstance(cur.get("since"), str) and cur["since"].strip() and since_status not in ("full", "fallback", "expired", "unknown", "mismatch"):
+            return True
+        md = str(cur.get("tree_markdown") or "")
+        if re.match(r"^\s*no\s+change\s+since\b", md, flags=re.IGNORECASE):
+            return True
+    return '"since_status":"diff"' in json_text or '"since_status": "diff"' in json_text or "no change since" in json_text.lower()
+
+
+def _cua_json_matches_uids(json_text: str, target_uids: list[str]) -> tuple[bool, bool]:
+    """Return (snapshot_or_uid_matched, exact_row_present) for a CUA JSON observation string."""
+    if not target_uids:
+        return True, True
+    matched_any_snap = False
+    all_rows_present = True
+    for uid in target_uids:
+        if uid in json_text:
+            matched_any_snap = True
+            continue
+        m = _CUA_TOKEN_SPLIT_RE.match(uid)
+        if m:
+            snap_id, row_idx = m.group(1), m.group(2)
+            bare_snap = snap_id[1:] if snap_id.lower().startswith("s") else snap_id
+            has_snap = (f'"{snap_id}"' in json_text) or (f'"{bare_snap}"' in json_text)
+            has_row = (f"[{row_idx}]" in json_text) or (f'"element_index":{row_idx}' in json_text) or (f'"element_index": {row_idx}' in json_text)
+            if has_snap:
+                matched_any_snap = True
+                if not has_row:
+                    all_rows_present = False
+            else:
+                all_rows_present = False
+        else:
+            all_rows_present = False
+    return matched_any_snap, all_rows_present
 
 
 def extract_cua_context_from_transcript(
     transcript_path: str,
     *,
     target_page_id: str = "default",
-    max_lines: int = 80,
-    tail_bytes: int = 512 * 1024,
+    target_uids: list[str] | None = None,
+    need_screenshot: bool = False,
+    max_lines: int = 200,
+    tail_bytes: int = 4 * 1024 * 1024,
 ) -> dict[str, Any]:
     """
     Extract the latest trusted cua-driver observation JSON or markdown tree directly from
     harness tool-result records (never assistant/user prose) as a resilient backup for PostToolUse.
+    Strips Antigravity Created At / Completed At headers, expands truncated output files,
+    matches target element tokens/refs across windows, and pairs `since` diffs with their base snapshot.
     """
     if not transcript_path:
         return {}
@@ -289,28 +727,27 @@ def extract_cua_context_from_transcript(
         sibling = path.with_name("transcript_full.jsonl")
         if sibling.is_file():
             path = sibling
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return {}
-    if not path.is_file() or size <= 0:
-        return {}
-    try:
-        if size <= tail_bytes:
-            lines = path.read_text("utf-8", errors="replace").splitlines()[-max_lines:]
-        else:
-            with path.open("rb") as fh:
-                fh.seek(max(0, size - tail_bytes))
-                chunk = fh.read()
-            nl = chunk.find(b"\n")
-            if nl != -1:
-                chunk = chunk[nl + 1 :]
-            lines = chunk.decode("utf-8", errors="replace").splitlines()[-max_lines:]
-    except OSError:
+    lines = _read_transcript_tail_lines(path, max_lines=max_lines, tail_bytes=tail_bytes)
+    if not lines:
         return {}
 
-    cua_markers = ("\"snapshot_id\"", "\"tree_markdown\"", "\"action_refs\"", "\"browser_state\"", "\"element_token\"")
+    clean_uids = [str(u).strip() for u in (target_uids or []) if str(u).strip()]
+    primary_json = ""
+    primary_pid = target_page_id or "default"
+    primary_is_diff = False
+    primary_needs_base = False
+    intermediate_diffs: list[str] = []
+    base_json = ""
+    fallback_json = ""
+    fallback_pid = target_page_id or "default"
+    shot_b64 = ""
+    shot_mime = ""
+    shot_file_path = ""
+    records_checked = 0
+
     for line in reversed(lines):
+        if primary_json and (not primary_needs_base or base_json) and (not need_screenshot or shot_b64 or shot_file_path):
+            break
         s = line.strip()
         if not s:
             continue
@@ -320,24 +757,86 @@ def extract_cua_context_from_transcript(
             continue
         if not isinstance(rec, dict):
             continue
-        rec_type = str(rec.get("type") or "").upper()
-        role = str(rec.get("role") or "").lower()
-        payload_obj = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
-        payload_type = str(payload_obj.get("type") or "").lower() if payload_obj else ""
-        if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
-            raw_txt = _coerce_tool_result_text(rec.get("content"))
-        elif payload_type in ("function_call_output", "custom_tool_call_output"):
-            raw_txt = _coerce_tool_result_text(payload_obj.get("output") if payload_obj else "")
-        elif role == "tool":
-            raw_txt = _coerce_tool_result_text(rec.get("content"))
-        else:
+        raw_txt, rec_img_b64, rec_img_mime = _extract_tool_result_from_record(rec)
+        if not raw_txt and not rec_img_b64:
             continue
+        records_checked += 1
+
+        if not shot_b64 and rec_img_b64 and records_checked <= 25:
+            shot_b64, shot_mime = rec_img_b64, rec_img_mime
+
         if not raw_txt:
             continue
-        trimmed = raw_txt.lstrip()
-        if trimmed.startswith("{") and any(m in trimmed for m in cua_markers):
-            return {"page_id": target_page_id or "default", "cua_observation": trimmed[:250000]}
-    return {}
+        expanded = _expand_transcript_file_output(raw_txt, mode="cua")
+        json_txt = _extract_json_object_text(expanded)
+        if not json_txt or not any(m in json_txt for m in _CUA_JSON_MARKERS):
+            continue
+
+        parsed_obj: dict[str, Any] | None = None
+        try:
+            cand_obj = json.loads(json_txt)
+            if isinstance(cand_obj, dict):
+                parsed_obj = cand_obj
+        except Exception:
+            parsed_obj = None
+
+        obs_pid = _cua_json_window_or_tab_key(parsed_obj) if parsed_obj else ""
+        is_diff = _cua_json_is_diff(json_txt, parsed_obj)
+
+        if not shot_b64 and not shot_file_path and records_checked <= 25:
+            m_sfp = re.search(r'"screenshot_file_path"\s*:\s*"((?:[^"\\]|\\.)+)"', json_txt[:8000])
+            if m_sfp:
+                shot_file_path = m_sfp.group(1).replace('\\"', '"').replace("\\\\", "\\")
+
+        if not fallback_json:
+            fallback_json = json_txt[:500000]
+            if obs_pid:
+                fallback_pid = obs_pid
+
+        if not primary_json:
+            if not clean_uids:
+                if target_page_id and target_page_id != "default" and obs_pid and obs_pid != target_page_id:
+                    continue
+                primary_json = json_txt[:500000]
+                if obs_pid:
+                    primary_pid = obs_pid
+                primary_is_diff = is_diff
+                primary_needs_base = is_diff
+            else:
+                snap_matched, exact_rows = _cua_json_matches_uids(json_txt, clean_uids)
+                if snap_matched:
+                    primary_json = json_txt[:500000]
+                    if obs_pid:
+                        primary_pid = obs_pid
+                    primary_is_diff = is_diff
+                    primary_needs_base = is_diff and not exact_rows
+        elif primary_needs_base and not base_json:
+            same_surface = not obs_pid or not primary_pid or primary_pid == "default" or obs_pid == primary_pid
+            if same_surface:
+                if is_diff and len(intermediate_diffs) < 6:
+                    intermediate_diffs.append(json_txt[:500000])
+                elif not is_diff:
+                    base_json = json_txt[:500000]
+
+    chosen_primary = primary_json or fallback_json
+    chosen_pid = primary_pid if primary_json else fallback_pid
+    should_attach_shot = bool(need_screenshot or (clean_uids and not primary_json))
+    if should_attach_shot and not shot_b64 and shot_file_path:
+        shot_b64, shot_mime = _read_screenshot_file_b64(shot_file_path)
+    elif not should_attach_shot:
+        shot_b64, shot_mime = "", ""
+
+    if not chosen_primary and not shot_b64:
+        return {}
+    out: dict[str, Any] = {"page_id": chosen_pid or "default"}
+    if base_json and chosen_primary and primary_is_diff:
+        out["cua_observations"] = [base_json, *reversed(intermediate_diffs), chosen_primary]
+    elif chosen_primary:
+        out["cua_observation"] = chosen_primary
+    if shot_b64:
+        out["screenshot_b64"] = shot_b64
+        out["screenshot_mime"] = shot_mime or "image/png"
+    return out
 
 
 def _is_readonly_chrome_tool(tool_name: str) -> bool:
@@ -1865,22 +2364,21 @@ def main(argv: list[str] | None = None) -> int:
         if guard_url:
             browser_obs: dict[str, Any] | None = None
             if _is_chrome_devtools_tool(tool_name) and not _is_readonly_chrome_tool(tool_name):
+                target_uids = _extract_target_uids(tool_args)
                 browser_obs = extract_chrome_devtools_context_from_transcript(
                     transcript_path,
                     target_page_id=_normalize_page_id(tool_args.get("pageId")),
+                    target_uids=target_uids,
+                    need_screenshot=_has_coordinate_arg(tool_args),
                 ) or None
             elif _is_cua_driver_mcp_tool(tool_name) and not _is_readonly_chrome_tool(tool_name):
-                cua_pid = "default"
-                if tool_args.get("tab_id") is not None and str(tool_args.get("tab_id")).strip():
-                    if tool_args.get("target_id") is not None and str(tool_args.get("target_id")).strip():
-                        cua_pid = f"tab:{str(tool_args['target_id']).strip()}:{str(tool_args['tab_id']).strip()}"
-                    else:
-                        cua_pid = f"tab:{str(tool_args['tab_id']).strip()}"
-                elif tool_args.get("window_id") is not None and str(tool_args.get("window_id")).strip():
-                    cua_pid = f"win:{str(tool_args['window_id']).strip()}"
+                target_uids = _extract_target_uids(tool_args)
+                cua_pid = _extract_cua_surface_id(tool_args)
                 browser_obs = extract_cua_context_from_transcript(
                     transcript_path,
                     target_page_id=cua_pid,
+                    target_uids=target_uids,
+                    need_screenshot=_has_coordinate_arg(tool_args),
                 ) or None
             return _eval_local_guard(
                 guard_url,

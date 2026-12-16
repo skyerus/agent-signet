@@ -35,6 +35,9 @@ OBSERVE_TOOLS = frozenset(
         "fill",
         "fill_form",
         "press_key",
+        "drag",
+        "hover",
+        "wait_for",
     }
 )
 
@@ -52,11 +55,15 @@ OBSERVE_CUA_TOOLS = frozenset(
         "browser_type",
         "browser_select",
         "browser_pointer",
+        "browser_batch",
+        "browser_tabs",
         "click",
         "double_click",
+        "right_click",
         "set_value",
         "type_text",
         "run_steps",
+        "verify_state",
         "page",
         "zoom",
         "cua_observe",
@@ -64,6 +71,110 @@ OBSERVE_CUA_TOOLS = frozenset(
         "cua_desktop",
     }
 )
+
+_A11Y_UID_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?uid=[A-Za-z0-9_:-]+\s+[A-Za-z0-9_-]+", re.MULTILINE)
+_CUA_JSON_MARKERS = (
+    '"snapshot_id"',
+    '"tree_markdown"',
+    '"action_refs"',
+    '"content_refs"',
+    '"browser_state"',
+    '"window_state"',
+    '"element_token"',
+    '"window_id"',
+    '"target_id"',
+    '"tab_id"',
+    '"screenshot_file_path"',
+)
+_SENSITIVE_PATH_FRAGMENTS = (
+    "/.ssh/",
+    "/.ssh",
+    "/.aws/",
+    "/.aws",
+    "/.gnupg/",
+    "/.agent-signet/",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/.git-credentials",
+)
+_SENSITIVE_PATH_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx")
+_IMAGE_EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def _is_safe_artifact_path(path_str: str) -> bool:
+    raw = (path_str or "").strip()
+    if not raw:
+        return False
+    norm = os.path.expanduser(raw).replace("\\", "/").lower()
+    for frag in _SENSITIVE_PATH_FRAGMENTS:
+        if frag in norm or norm.endswith(frag.rstrip("/")):
+            return False
+    base = norm.rsplit("/", 1)[-1]
+    if base.startswith(".env") or any(base.endswith(suf) for suf in _SENSITIVE_PATH_SUFFIXES):
+        return False
+    return True
+
+
+def _has_a11y_snapshot_lines(text: str) -> bool:
+    return bool(text and _A11Y_UID_LINE_RE.search(text))
+
+
+def _extract_json_object_text(text: str) -> str:
+    """Strip Antigravity Created At / Completed At headers and return a JSON object string if present."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("{"):
+        return raw
+    lines = raw.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped:
+            idx += 1
+            continue
+        low = stripped.lower()
+        if (
+            low.startswith("created at:")
+            or low.startswith("completed at:")
+            or low.startswith("command exited with code")
+            or low == "command output:"
+            or low == "output:"
+        ):
+            idx += 1
+            continue
+        break
+    if idx < len(lines):
+        rem = "\n".join(lines[idx:]).lstrip()
+        if rem.startswith("{"):
+            return rem
+    for i, line in enumerate(lines[:16]):
+        if line.lstrip().startswith("{"):
+            cand = "\n".join(lines[i:]).strip()
+            if cand.startswith("{"):
+                return cand
+    return ""
+
+
+def _read_image_file_b64(file_path: str, max_bytes: int = 8 * 1024 * 1024) -> tuple[str, str]:
+    fp = (file_path or "").strip()
+    if not fp or not _is_safe_artifact_path(fp):
+        return "", ""
+    p = Path(fp).expanduser()
+    mime = _IMAGE_EXT_MIME.get(p.suffix.lower(), "")
+    if not mime:
+        return "", ""
+    try:
+        if p.is_file() and 0 < p.stat().st_size <= max_bytes:
+            return base64.b64encode(p.read_bytes()).decode("ascii"), mime
+    except OSError:
+        pass
+    return "", ""
 
 
 def _strip_browser_prefix(name: str) -> tuple[str, str]:
@@ -132,6 +243,17 @@ def _extract_cua_surface_id(tool_args: dict[str, Any]) -> str:
             return "desktop"
     if tool_args.get("window_id") is not None and str(tool_args.get("window_id")).strip():
         return f"win:{str(tool_args['window_id']).strip()}"
+    if isinstance(tool_args.get("steps"), list):
+        for step in tool_args["steps"]:
+            if not isinstance(step, dict):
+                continue
+            step_args = step.get("args") if isinstance(step.get("args"), dict) else step
+            if step_args.get("tab_id") is not None and str(step_args.get("tab_id")).strip():
+                if step_args.get("target_id") is not None and str(step_args.get("target_id")).strip():
+                    return f"tab:{str(step_args['target_id']).strip()}:{str(step_args['tab_id']).strip()}"
+                return f"tab:{str(step_args['tab_id']).strip()}"
+            if step_args.get("window_id") is not None and str(step_args.get("window_id")).strip():
+                return f"win:{str(step_args['window_id']).strip()}"
     if str(tool_args.get("scope") or "").strip().lower() == "desktop":
         return "desktop"
     return "default"
@@ -180,33 +302,60 @@ def _normalize_page_id(raw: Any) -> str:
 
 def _maybe_read_snapshot_file(file_path: str) -> str:
     fp = (file_path or "").strip()
-    if not fp:
+    if not fp or not _is_safe_artifact_path(fp):
         return ""
     p = Path(fp).expanduser()
     try:
-        if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+        if p.is_file() and p.stat().st_size <= 4 * 1024 * 1024:
             text = p.read_text("utf-8", errors="replace")
-            if "uid=" in text:
-                return text[:200000]
+            if _has_a11y_snapshot_lines(text):
+                return text[:1000000]
     except OSError:
         pass
     return ""
 
 
 def _maybe_expand_truncated_output(text: str) -> str:
-    """If a harness truncated a large snapshot to an output file on disk, read the full snapshot."""
-    if not text or ("uid=" in text and len(text) > 2000):
+    """If a harness truncated a large snapshot or CUA JSON to an output file on disk, read the full file."""
+    if not text:
         return text
-    m = re.search(r"file://(/[^\s\"'<>]+\.txt)", text)
-    if not m:
+    # Inspect only leading non-DOM header lines so webpage DOM text cannot trigger arbitrary file reads.
+    header_lines: list[str] = []
+    for ln in text.splitlines()[:12]:
+        if _A11Y_UID_LINE_RE.match(ln):
+            break
+        header_lines.append(ln)
+    header = "\n".join(header_lines)
+    if not header:
         return text
-    p = Path(m.group(1))
-    try:
-        if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+
+    candidates: list[tuple[str, bool]] = []
+    m_file = re.search(r"file://(/[^\s\"'<>]+?\.(?:txt|json|md|log))", header, flags=re.IGNORECASE)
+    if m_file and ("truncated" in header.lower() or "full output" in header.lower() or "output.txt" in m_file.group(1).lower()):
+        candidates.append((m_file.group(1), True))
+    m_saved = re.search(r"Saved snapshot to\s+([^\s\"'<>]+)", header)
+    if m_saved:
+        candidates.append((m_saved.group(1).rstrip(".,;"), False))
+
+    for raw_path, allow_any_structured in candidates:
+        if not _is_safe_artifact_path(raw_path):
+            continue
+        p = Path(raw_path).expanduser()
+        try:
+            if not p.is_file() or p.stat().st_size > 4 * 1024 * 1024:
+                continue
             with p.open("r", encoding="utf-8", errors="replace") as fh:
-                return fh.read(200000)
-    except OSError:
-        pass
+                loaded = fh.read(1000000)
+        except OSError:
+            continue
+        if _has_a11y_snapshot_lines(loaded):
+            return loaded
+        if allow_any_structured:
+            json_txt = _extract_json_object_text(loaded)
+            if json_txt and any(mk in json_txt for mk in _CUA_JSON_MARKERS):
+                return json_txt
+            if "## Pages" in loaded:
+                return loaded
     return text
 
 
@@ -231,19 +380,74 @@ def _read_tail_lines(path: Path, max_lines: int = 40, tail_bytes: int = 512 * 10
         return []
 
 
-def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
+def _extract_transcript_record_tool_output(rec: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (text, img_b64, img_mime) from a tool-result transcript record (never user/assistant prose)."""
+    rec_type = str(rec.get("type") or "").upper()
+    role = str(rec.get("role") or "").lower()
+    payload_obj = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+    payload_type = str(payload_obj.get("type") or "").lower() if payload_obj else ""
+
+    if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
+        content = rec.get("content")
+        img_b64, img_mime = _extract_image_block(content)
+        if not img_b64 and isinstance(rec.get("media"), list):
+            for m in rec["media"]:
+                if isinstance(m, dict) and str(m.get("mime_type") or m.get("mimeType") or "").lower().startswith("image/"):
+                    if isinstance(m.get("data"), str) and m["data"].strip():
+                        img_b64 = m["data"].strip()
+                        img_mime = str(m.get("mime_type") or m.get("mimeType") or "image/png")
+                        break
+                    uri = str(m.get("uri") or m.get("path") or "").strip()
+                    if uri.startswith("file://"):
+                        uri = uri[7:]
+                    if uri:
+                        img_b64, img_mime = _read_image_file_b64(uri)
+                        if img_b64:
+                            break
+        return _coerce_text(content), img_b64, img_mime
+
+    if payload_type in ("function_call_output", "custom_tool_call_output") and payload_obj is not None:
+        out_val = payload_obj.get("output")
+        img_b64, img_mime = _extract_image_block(out_val)
+        return _coerce_text(out_val), img_b64, img_mime
+
+    if role == "tool":
+        content = rec.get("content")
+        img_b64, img_mime = _extract_image_block(content)
+        return _coerce_text(content), img_b64, img_mime
+
+    # Claude Code JSONL embeds tool_result blocks inside user message content lists
+    msg = rec.get("message") if isinstance(rec.get("message"), dict) else None
+    msg_content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(msg_content, list):
+        texts: list[str] = []
+        found_b64, found_mime = "", ""
+        for item in msg_content:
+            if isinstance(item, dict) and str(item.get("type") or "").lower() == "tool_result":
+                t = _coerce_text(item.get("content"))
+                if t:
+                    texts.append(t)
+                if not found_b64:
+                    found_b64, found_mime = _extract_image_block(item.get("content"))
+        if texts or found_b64:
+            return "\n".join(texts), found_b64, found_mime
+
+    return "", "", ""
+
+
+def _read_last_tool_output_and_image(transcript_path: str, step_idx: int | None) -> tuple[str, str, str]:
     if not transcript_path:
-        return ""
+        return "", "", ""
     path = Path(transcript_path).expanduser()
     if path.name == "transcript.jsonl":
         sibling = path.with_name("transcript_full.jsonl")
         if sibling.is_file():
             path = sibling
     if not path.is_file():
-        return ""
-    lines = _read_tail_lines(path, max_lines=40)
+        return "", "", ""
+    lines = _read_tail_lines(path, max_lines=60, tail_bytes=2 * 1024 * 1024)
 
-    # Scan backwards for the tool execution step matching step_idx (or latest completed tool output)
+    fallback: tuple[str, str, str] | None = None
     for line in reversed(lines):
         line = line.strip()
         if not line:
@@ -252,16 +456,26 @@ def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
             rec = json.loads(line)
         except Exception:
             continue
-        rec_type = str(rec.get("type") or "").upper()
+        if not isinstance(rec, dict):
+            continue
         if step_idx is not None and rec.get("step_index") == step_idx:
-            txt = _coerce_text(rec.get("content"))
-            if txt.strip():
-                return _maybe_expand_truncated_output(txt)
-        if rec_type in ("GENERIC", "TOOL_RESULT", "MCP_TOOL_RESULT"):
-            txt = _coerce_text(rec.get("content"))
-            if txt.strip():
-                return _maybe_expand_truncated_output(txt)
-    return ""
+            txt, img_b64, img_mime = _extract_transcript_record_tool_output(rec)
+            if not txt and not img_b64:
+                txt = _coerce_text(rec.get("content"))
+                img_b64, img_mime = _extract_image_block(rec.get("content"))
+            if txt.strip() or img_b64:
+                return (_maybe_expand_truncated_output(txt) if txt.strip() else ""), img_b64, img_mime
+        txt, img_b64, img_mime = _extract_transcript_record_tool_output(rec)
+        if (txt.strip() or img_b64) and fallback is None:
+            fallback = (_maybe_expand_truncated_output(txt) if txt.strip() else ""), img_b64, img_mime
+            if step_idx is None:
+                return fallback
+    return fallback if fallback is not None else ("", "", "")
+
+
+def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
+    txt, _, _ = _read_last_tool_output_and_image(transcript_path, step_idx)
+    return txt
 
 
 def _apply_cli_overrides(argv: list[str] | None = None) -> None:
@@ -344,15 +558,27 @@ def main(argv: list[str] | None = None) -> int:
         or tc.get("result")
     )
     tool_out = _maybe_expand_truncated_output(_coerce_text(raw_out)) if raw_out else ""
-    if not tool_out:
-        tool_out = _read_last_tool_output(transcript_path, step_idx)
+    img_b64, img_mime = _extract_image_block(raw_out) if raw_out else ("", "")
+    if not tool_out or (not img_b64 and action in ("take_screenshot", "get_window_state", "get_desktop_state", "get_browser_state", "zoom", "cua_observe")):
+        t_out, t_img_b64, t_img_mime = _read_last_tool_output_and_image(transcript_path, step_idx)
+        if not tool_out:
+            tool_out = t_out
+        if not img_b64 and t_img_b64:
+            img_b64, img_mime = t_img_b64, t_img_mime
 
     if driver == "cua_driver":
-        if tool_out and tool_out.lstrip().startswith("{"):
-            obs_body["cua_observation"] = tool_out[:250000]
+        json_out = _extract_json_object_text(tool_out) if tool_out else ""
+        if json_out:
+            obs_body["cua_observation"] = json_out[:500000]
+            if not img_b64:
+                m_sfp = re.search(r'"screenshot_file_path"\s*:\s*"((?:[^"\\]|\\.)+)"', json_out[:8000])
+                if m_sfp:
+                    sfp = m_sfp.group(1).replace('\\"', '"').replace("\\\\", "\\")
+                    img_b64, img_mime = _read_image_file_b64(sfp)
         elif tool_out:
-            obs_body["snapshot_text"] = tool_out[:200000]
-        img_b64, img_mime = _extract_image_block(raw_out)
+            obs_body["snapshot_text"] = tool_out[:500000]
+        if not img_b64 and isinstance(tool_args.get("screenshot_out_file"), str) and tool_args["screenshot_out_file"].strip():
+            img_b64, img_mime = _read_image_file_b64(tool_args["screenshot_out_file"])
         if img_b64:
             obs_body["screenshot_b64"] = img_b64
             obs_body["screenshot_mime"] = img_mime
@@ -370,23 +596,23 @@ def main(argv: list[str] | None = None) -> int:
         snap_text = ""
         if action == "take_snapshot" and isinstance(tool_args.get("filePath"), str) and tool_args["filePath"].strip():
             snap_text = _maybe_read_snapshot_file(tool_args["filePath"])
-        if not snap_text and tool_out and (action == "take_snapshot" or "uid=" in tool_out):
-            snap_text = tool_out[:200000]
+        if not snap_text and tool_out and (action == "take_snapshot" or _has_a11y_snapshot_lines(tool_out)):
+            snap_text = tool_out[:1000000]
         if snap_text:
             obs_body["snapshot_text"] = snap_text
 
         if action == "take_screenshot":
-            fp = str(tool_args.get("filePath") or "").strip()
-            if fp and Path(fp).expanduser().is_file():
-                try:
-                    raw_img = Path(fp).expanduser().read_bytes()
-                    if len(raw_img) <= 8 * 1024 * 1024:
-                        ext = Path(fp).suffix.lower()
-                        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
-                        obs_body["screenshot_b64"] = base64.b64encode(raw_img).decode("ascii")
-                        obs_body["screenshot_mime"] = mime
-                except OSError:
-                    pass
+            if not img_b64:
+                fp = str(tool_args.get("filePath") or "").strip()
+                if fp:
+                    img_b64, img_mime = _read_image_file_b64(fp)
+            if not img_b64 and tool_out:
+                m_ss = re.search(r"Saved screenshot to\s+([^\s\"'<>]+)", tool_out[:2000])
+                if m_ss:
+                    img_b64, img_mime = _read_image_file_b64(m_ss.group(1).rstrip(".,;"))
+            if img_b64:
+                obs_body["screenshot_b64"] = img_b64
+                obs_body["screenshot_mime"] = img_mime
 
     if len(obs_body) > 2:
         try:

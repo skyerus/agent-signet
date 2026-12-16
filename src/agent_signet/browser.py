@@ -366,6 +366,7 @@ _ELEMENT_TARGETED_ACTIONS = frozenset(
     {
         "click",
         "double_click",
+        "right_click",
         "fill",
         "fill_form",
         "type_text",
@@ -378,6 +379,78 @@ _ELEMENT_TARGETED_ACTIONS = frozenset(
         "run_steps",
     }
 )
+_CLICK_ACTIONS = frozenset({"click", "double_click", "right_click", "browser_click"})
+_SNAPSHOT_SCOPED_UID_RE = re.compile(r"^(?:s[0-9a-f]{4,}:\d+|p[0-9a-zA-Z_-]+:\d+|\d+_\d+)$", re.IGNORECASE)
+_CUA_TOKEN_RE = re.compile(r"^(s[0-9a-f]{4,}):(\d+)$", re.IGNORECASE)
+_CUA_PREFIX_RE = re.compile(r"^(s[0-9a-f]{4,}|p[0-9a-zA-Z_-]+):\d+$", re.IGNORECASE)
+_CHROME_UID_RE = re.compile(r"^\d+_\d+$")
+
+
+def _normalize_url_for_compare(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme and parsed.netloc:
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc.lower()
+            path = parsed.path or ""
+            if path == "/":
+                path = ""
+            query = f"?{parsed.query}" if parsed.query else ""
+            return f"{scheme}://{netloc}{path}{query}"
+    except Exception:
+        pass
+    return raw.rstrip("/")
+
+
+def _urls_match(url_a: str, url_b: str) -> bool:
+    if not url_a or not url_b:
+        return False
+    return _normalize_url_for_compare(url_a) == _normalize_url_for_compare(url_b)
+
+
+def _is_snapshot_scoped_uid(uid: str) -> bool:
+    return bool(uid and _SNAPSHOT_SCOPED_UID_RE.match(uid.strip()))
+
+
+def _extract_cua_json_text(raw: str) -> str:
+    """Strip Antigravity / harness Created At / Completed At headers and locate a JSON object payload."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("{"):
+        return text
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped:
+            idx += 1
+            continue
+        low = stripped.lower()
+        if (
+            low.startswith("created at:")
+            or low.startswith("completed at:")
+            or low.startswith("command exited with code")
+            or low == "command output:"
+            or low == "output:"
+        ):
+            idx += 1
+            continue
+        break
+    if idx < len(lines):
+        rem = "\n".join(lines[idx:]).lstrip()
+        if rem.startswith("{"):
+            return rem
+    # Fallback: scan lines (e.g., after a short harness truncation/result banner) for a JSON object start
+    for i, line in enumerate(lines[:16]):
+        if line.lstrip().startswith("{"):
+            cand = "\n".join(lines[i:]).strip()
+            if cand.startswith("{"):
+                return cand
+    return ""
 _TEXT_SELF_GROUNDED_ACTIONS = frozenset(
     {
         "navigate_page",
@@ -451,6 +524,7 @@ class BrowserObservation:
     compressed_for_sha256: str = ""
     width: int = 0
     height: int = 0
+    snapshot_id: str = ""
     updated_at: float = field(default_factory=time.time)
     captured_at: float = 0.0
     observe_seq: int = 0
@@ -665,12 +739,20 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
         v = args.get(key)
         if isinstance(v, str) and v.strip():
             uids.append(v.strip())
+    if not uids:
+        el_idx = args.get("element_index")
+        if isinstance(el_idx, (int, str)) and not isinstance(el_idx, bool) and str(el_idx).strip():
+            uids.append(str(el_idx).strip())
     if args.get("element") is not None and str(args.get("element")).strip():
         uids.append(str(args["element"]).strip())
     if isinstance(args.get("elements"), list):
         for el in args["elements"]:
-            if isinstance(el, dict) and isinstance(el.get("uid"), str) and el["uid"].strip():
-                uids.append(el["uid"].strip())
+            if isinstance(el, dict):
+                for ek in ("uid", "element_token", "ref"):
+                    ev = el.get(ek)
+                    if isinstance(ev, str) and ev.strip():
+                        uids.append(ev.strip())
+                        break
     if isinstance(args.get("args"), list):
         for el in args["args"]:
             if isinstance(el, str) and el.strip():
@@ -766,9 +848,92 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
 
 
 _A11Y_ATTR_RE = re.compile(
-    r'\b(url|title|aria-label|ariaLabel|description|placeholder|value|label)=("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
+    r'\b(url|href|title|aria-label|ariaLabel|description|placeholder|value|valuetext|label|alt|name|roledescription)=("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
     re.IGNORECASE,
 )
+_A11Y_UNQUOTED_URL_RE = re.compile(r"\b(?:url|href)=(https?://[^\s\"'<>]+)", re.IGNORECASE)
+
+_A11Y_STOP_ANCESTOR_ROLES = frozenset(
+    {
+        "rootwebarea",
+        "document",
+        "webarea",
+        "main",
+        "navigation",
+        "region",
+        "article",
+        "list",
+        "table",
+        "grid",
+        "form",
+        "dialog",
+        "alertdialog",
+        "banner",
+        "contentinfo",
+        "complementary",
+        "toolbar",
+        "menu",
+        "menubar",
+        "tablist",
+        "tree",
+        "axwindow",
+        "axsheet",
+        "axdialog",
+        "axscrollarea",
+        "axoutline",
+        "axtable",
+        "axlist",
+        "axtoolbar",
+        "axmenu",
+        "axmenubar",
+    }
+)
+_A11Y_INTERACTIVE_ROLES = frozenset(
+    {
+        "button",
+        "link",
+        "menuitem",
+        "menuitemcheckbox",
+        "menuitemradio",
+        "tab",
+        "option",
+        "checkbox",
+        "radio",
+        "switch",
+        "treeitem",
+        "combobox",
+        "textbox",
+        "searchbox",
+        "slider",
+        "spinbutton",
+        "axbutton",
+        "axlink",
+        "axmenuitem",
+        "axcheckbox",
+        "axradiobutton",
+        "axpopupbutton",
+        "axmenubutton",
+        "axtextfield",
+        "axcombobox",
+        "axtab",
+    }
+)
+
+
+def _append_propagated_label(existing: str, fragment: str, max_len: int = 160) -> str:
+    frag = fragment.strip()
+    if not frag:
+        return existing
+    if not existing:
+        return frag[:max_len]
+    low_existing = existing.lower()
+    low_frag = frag.lower()
+    if low_frag == low_existing or low_frag in low_existing:
+        return existing
+    if low_existing in low_frag and len(frag) <= max_len:
+        return frag
+    combined = f"{existing} {frag}".strip()
+    return combined[:max_len]
 
 
 def _unquote_a11y(val: str) -> str:
@@ -794,9 +959,11 @@ def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[st
     )
     header_url_re = re.compile(r"^\s*(?:url|page\s*url)\s*:\s*(https?://\S+)", re.IGNORECASE)
     header_title_re = re.compile(r"^\s*(?:title|page\s*title)\s*:\s*(.+)$", re.IGNORECASE)
-    # Stack of (indent, uid) for propagating child StaticText labels to nameless parent wrappers
+    # Stack of (indent, uid) for propagating child StaticText labels through wrappers to clickable ancestors
     parent_stack: list[tuple[int, str]] = []
-    text_roles = frozenset({"statictext", "inlinetextbox", "text", "heading", "img", "image"})
+    own_named: set[str] = set()
+    text_roles = frozenset({"statictext", "inlinetextbox", "text", "heading", "img", "image", "axstatictext"})
+    text_input_roles = frozenset({"textbox", "searchbox", "textarea", "axtextfield", "axtextarea"})
 
     for line in snapshot_text.splitlines():
         m = uid_re.match(line)
@@ -823,6 +990,10 @@ def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[st
             v = _unquote_a11y(am.group(2))
             if v and k not in attrs:
                 attrs[k] = v
+        if "url" not in attrs and "href" not in attrs:
+            um_attr = _A11Y_UNQUOTED_URL_RE.search(rest)
+            if um_attr:
+                attrs["url"] = um_attr.group(1).strip("<>()[]\"',")
 
         role_low = role.lower()
         if role_low in ("rootwebarea", "document", "webarea"):
@@ -834,9 +1005,15 @@ def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[st
         aria_label = attrs.get("aria-label") or attrs.get("arialabel") or attrs.get("label") or ""
         description = attrs.get("description") or ""
         placeholder = attrs.get("placeholder") or ""
-        value = attrs.get("value") or ""
-        attr_title = attrs.get("title") or ""
-        effective_name = quoted_name or aria_label or description or attr_title or placeholder
+        value = attrs.get("value") or attrs.get("valuetext") or ""
+        attr_title = attrs.get("title") or attrs.get("alt") or attrs.get("name") or ""
+        link_url = attrs.get("url") or attrs.get("href") or ""
+        own_name = quoted_name or aria_label or description or attr_title or placeholder
+        if not own_name and value and role_low not in text_input_roles:
+            own_name = value
+        if not own_name and attrs.get("roledescription"):
+            own_name = attrs["roledescription"]
+        effective_name = own_name
 
         entry: dict[str, str] = {
             "role": role,
@@ -851,21 +1028,30 @@ def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[st
             entry["value"] = value[:120]
         if description and description != effective_name:
             entry["description"] = description[:160]
+        if link_url and role_low not in ("rootwebarea", "document", "webarea"):
+            entry["url"] = link_url[:220]
 
         elements[uid] = entry
+        if own_name:
+            own_named.add(uid)
 
         while parent_stack and parent_stack[-1][0] >= indent:
             parent_stack.pop()
-        if effective_name and (role_low in text_roles or quoted_name):
-            # Fill in visible label for the nearest nameless ancestor (e.g. generic/button/link wrapping StaticText)
-            for _, anc_uid in reversed(parent_stack[-3:]):
+        if effective_name and (role_low in text_roles or quoted_name or aria_label):
+            # Propagate visible descendant labels through structural wrappers (generic/group/div)
+            # up to the enclosing interactive control (button/link/menuitem/tab), without clobbering
+            # ancestors that already declare their own explicit accessible name.
+            for _, anc_uid in reversed(parent_stack[-8:]):
                 anc = elements.get(anc_uid)
                 if anc is None:
                     continue
-                if anc.get("role", "").lower() in ("rootwebarea", "document", "webarea"):
+                anc_role = anc.get("role", "").lower()
+                if anc_role in _A11Y_STOP_ANCESTOR_ROLES:
                     break
-                if not anc.get("name"):
-                    anc["name"] = effective_name[:160]
+                if anc_uid in own_named:
+                    break
+                anc["name"] = _append_propagated_label(anc.get("name", ""), effective_name)
+                if anc_role in _A11Y_INTERACTIVE_ROLES:
                     break
         parent_stack.append((indent, uid))
 
@@ -884,13 +1070,15 @@ def parse_a11y_snapshot(snapshot_text: str) -> tuple[str, str, dict[str, dict[st
 
 
 _CUA_MD_ROW_RE = re.compile(
-    r'^\s*[-+*~]\s+\[(\d+)\]\s+([A-Za-z0-9_:-]+)(?:\s+("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'))?(.*)$'
+    r'^(\s*)(?:([-+*~])\s+)?\[(\d+)\]\s+([A-Za-z0-9_:-]+)(?:\s+("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'))?(.*)$'
 )
 _CUA_MD_REF_RE = re.compile(
-    r'^\s*(?:[-+*~]\s+)?\[?(p\d+:\d+|s[0-9a-f]{4,}:\d+)\]?\s+([A-Za-z0-9_:-]+)(?:\s+("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'))?(.*)$',
+    r'^(\s*)(?:[-+*~]\s+)?\[?(p[0-9a-zA-Z_-]+:\d+|s[0-9a-f]{4,}:\d+)\]?\s+([A-Za-z0-9_:-]+)(?:\s+("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'))?(.*)$',
     re.IGNORECASE,
 )
-_CUA_MD_SNAPSHOT_HDR_RE = re.compile(r'\bsnapshot_id[=:\s]+["\']?(s?[0-9a-f]{4,})["\']?', re.IGNORECASE)
+_CUA_MD_SNAPSHOT_HDR_RE = re.compile(r'\bsnapshot(?:_id)?[=:\s]+["\']?(s?[0-9a-f]{4,})["\']?', re.IGNORECASE)
+_CUA_NO_CHANGE_RE = re.compile(r"^\s*no\s+change\s+since\b", re.IGNORECASE)
+_CUA_REINDEXED_RE = re.compile(r"(?m)^\s*reindexed\s*:", re.IGNORECASE)
 
 
 def _normalize_cua_snapshot_id(raw_sid: Any) -> str:
@@ -900,20 +1088,34 @@ def _normalize_cua_snapshot_id(raw_sid: Any) -> str:
     return s if s.startswith("s") else f"s{s}"
 
 
-def _parse_cua_tree_markdown(tree_text: str, *, snapshot_id: str = "") -> dict[str, dict[str, str]]:
+def _parse_cua_tree_markdown_details(
+    tree_text: str, *, snapshot_id: str = "", is_diff: bool = False
+) -> tuple[dict[str, dict[str, str]], list[str], bool]:
     """Parse cua-driver's compact Markdown accessibility tree and semantic_v2 ref lines."""
     elements: dict[str, dict[str, str]] = {}
+    removed_indices: list[str] = []
+    reindexed = bool(tree_text and _CUA_REINDEXED_RE.search(tree_text))
     if not tree_text:
-        return elements
+        return elements, removed_indices, reindexed
     sid = _normalize_cua_snapshot_id(snapshot_id)
     if not sid:
         hm = _CUA_MD_SNAPSHOT_HDR_RE.search(tree_text[:400])
         if hm:
             sid = _normalize_cua_snapshot_id(hm.group(1))
+    parent_stack: list[tuple[int, str]] = []
+    own_named: set[str] = set()
+    text_roles = frozenset({"statictext", "axstatictext", "text", "heading", "img", "image", "aximage"})
+    text_input_roles = frozenset({"textbox", "searchbox", "textarea", "axtextfield", "axtextarea"})
+
     for line in tree_text.splitlines():
         m = _CUA_MD_ROW_RE.match(line)
         if m:
-            idx, role, qname, rest = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+            indent = len(m.group(1).expandtabs(2))
+            marker = m.group(2) or ""
+            idx, role, qname, rest = m.group(3), m.group(4), m.group(5), m.group(6) or ""
+            if is_diff and marker == "-":
+                removed_indices.append(idx)
+                continue
             name = _unquote_a11y(qname) if qname else ""
             attrs: dict[str, str] = {}
             for am in _A11Y_ATTR_RE.finditer(rest):
@@ -922,8 +1124,22 @@ def _parse_cua_tree_markdown(tree_text: str, *, snapshot_id: str = "") -> dict[s
                 if v and k not in attrs:
                     attrs[k] = v
             if not name:
-                name = attrs.get("label") or attrs.get("aria-label") or attrs.get("title") or attrs.get("placeholder") or ""
-            val = attrs.get("value") or ""
+                name = (
+                    attrs.get("label")
+                    or attrs.get("aria-label")
+                    or attrs.get("arialabel")
+                    or attrs.get("title")
+                    or attrs.get("placeholder")
+                    or attrs.get("description")
+                    or attrs.get("alt")
+                    or attrs.get("name")
+                    or ""
+                )
+            val = attrs.get("value") or attrs.get("valuetext") or ""
+            role_low = role.lower()
+            if not name and val and role_low not in text_input_roles:
+                name = val
+            link_url = attrs.get("url") or attrs.get("href") or ""
             entry: dict[str, str] = {
                 "role": role,
                 "name": name[:160],
@@ -931,16 +1147,40 @@ def _parse_cua_tree_markdown(tree_text: str, *, snapshot_id: str = "") -> dict[s
             }
             if val:
                 entry["value"] = val[:120]
+            if link_url:
+                entry["url"] = link_url[:220]
+            primary_key = f"{sid}:{idx}" if sid else idx
             if sid:
-                elements[f"{sid}:{idx}"] = entry
+                elements[primary_key] = entry
             if idx not in elements:
                 elements[idx] = entry
-            if len(elements) >= 1500:
+            if name:
+                own_named.add(primary_key)
+                own_named.add(idx)
+
+            while parent_stack and parent_stack[-1][0] >= indent:
+                parent_stack.pop()
+            if name and (role_low in text_roles or qname):
+                for _, anc_key in reversed(parent_stack[-8:]):
+                    anc = elements.get(anc_key)
+                    if anc is None:
+                        continue
+                    anc_role = anc.get("role", "").lower()
+                    if anc_role in _A11Y_STOP_ANCESTOR_ROLES:
+                        break
+                    if anc_key in own_named:
+                        break
+                    anc["name"] = _append_propagated_label(anc.get("name", ""), name)
+                    if anc_role in _A11Y_INTERACTIVE_ROLES:
+                        break
+            parent_stack.append((indent, primary_key))
+            if len(elements) >= 5000:
                 break
             continue
         rm = _CUA_MD_REF_RE.match(line)
         if rm:
-            ref, role, qname, rest = rm.group(1), rm.group(2), rm.group(3), rm.group(4) or ""
+            indent = len(rm.group(1).expandtabs(2))
+            ref, role, qname, rest = rm.group(2), rm.group(3), rm.group(4), rm.group(5) or ""
             name = _unquote_a11y(qname) if qname else ""
             attrs = {}
             for am in _A11Y_ATTR_RE.finditer(rest):
@@ -949,8 +1189,22 @@ def _parse_cua_tree_markdown(tree_text: str, *, snapshot_id: str = "") -> dict[s
                 if v and k not in attrs:
                     attrs[k] = v
             if not name:
-                name = attrs.get("label") or attrs.get("aria-label") or attrs.get("title") or attrs.get("placeholder") or ""
-            val = attrs.get("value") or ""
+                name = (
+                    attrs.get("label")
+                    or attrs.get("aria-label")
+                    or attrs.get("arialabel")
+                    or attrs.get("title")
+                    or attrs.get("placeholder")
+                    or attrs.get("description")
+                    or attrs.get("alt")
+                    or attrs.get("name")
+                    or ""
+                )
+            val = attrs.get("value") or attrs.get("valuetext") or ""
+            role_low = role.lower()
+            if not name and val and role_low not in text_input_roles:
+                name = val
+            link_url = attrs.get("url") or attrs.get("href") or ""
             entry = {
                 "role": role,
                 "name": name[:160],
@@ -958,9 +1212,36 @@ def _parse_cua_tree_markdown(tree_text: str, *, snapshot_id: str = "") -> dict[s
             }
             if val:
                 entry["value"] = val[:120]
+            if link_url:
+                entry["url"] = link_url[:220]
             elements[ref] = entry
-            if len(elements) >= 1500:
+            if name:
+                own_named.add(ref)
+
+            while parent_stack and parent_stack[-1][0] >= indent:
+                parent_stack.pop()
+            if name and (role_low in text_roles or qname):
+                for _, anc_key in reversed(parent_stack[-8:]):
+                    anc = elements.get(anc_key)
+                    if anc is None:
+                        continue
+                    anc_role = anc.get("role", "").lower()
+                    if anc_role in _A11Y_STOP_ANCESTOR_ROLES:
+                        break
+                    if anc_key in own_named:
+                        break
+                    anc["name"] = _append_propagated_label(anc.get("name", ""), name)
+                    if anc_role in _A11Y_INTERACTIVE_ROLES:
+                        break
+            parent_stack.append((indent, ref))
+            if len(elements) >= 5000:
                 break
+    return elements, removed_indices, reindexed
+
+
+def _parse_cua_tree_markdown(tree_text: str, *, snapshot_id: str = "") -> dict[str, dict[str, str]]:
+    """Parse cua-driver's compact Markdown accessibility tree and semantic_v2 ref lines."""
+    elements, _, _ = _parse_cua_tree_markdown_details(tree_text, snapshot_id=snapshot_id, is_diff=False)
     return elements
 
 
@@ -970,42 +1251,75 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
     if isinstance(raw, dict):
         data = raw
     elif isinstance(raw, str):
-        text = raw.strip()
-        if text.startswith("{"):
+        json_text = _extract_cua_json_text(raw)
+        if json_text:
             try:
-                parsed = json.loads(text)
+                parsed = json.loads(json_text)
                 if isinstance(parsed, dict):
                     data = parsed
             except Exception:
                 data = None
-        elif text:
-            md_els = _parse_cua_tree_markdown(text)
-            if md_els:
-                return {"elements": md_els}
+        if data is None and raw.strip():
+            is_no_change = bool(_CUA_NO_CHANGE_RE.search(raw))
+            md_els, md_removed, md_reindexed = _parse_cua_tree_markdown_details(raw, is_diff=is_no_change)
+            hm = _CUA_MD_SNAPSHOT_HDR_RE.search(raw[:400])
+            md_sid = _normalize_cua_snapshot_id(hm.group(1)) if hm else ""
+            if md_els or md_sid or is_no_change:
+                res: dict[str, Any] = {}
+                if md_els:
+                    res["elements"] = md_els
+                if md_sid:
+                    res["snapshot_id"] = md_sid
+                if is_no_change:
+                    res["is_diff"] = True
+                if md_removed:
+                    res["removed_indices"] = md_removed
+                if md_reindexed:
+                    res["reindexed"] = True
+                return res
     if not data:
         return {}
-    # Unwrap nested observation envelopes from batch/run_steps/extract/single observe_after responses
-    for nested_key in ("browser_state", "window_state", "observation", "observe"):
-        nested = data.get(nested_key)
-        if isinstance(nested, dict):
-            merged = dict(nested)
-            for k in (
-                "url",
-                "title",
-                "window_title",
-                "app_name",
-                "target_id",
-                "tab_id",
-                "window_id",
-                "snapshot_id",
-                "tree_markdown",
-                "screenshot",
-                "image_base64",
-                "mime_type",
-            ):
-                if k in data and k not in merged:
-                    merged[k] = data[k]
-            data = merged
+    # Unwrap nested observation envelopes (up to 3 levels) from structuredContent/batch/run_steps/extract responses
+    preserve_keys = (
+        "url",
+        "page_url",
+        "title",
+        "window_title",
+        "app_name",
+        "target_id",
+        "tab_id",
+        "window_id",
+        "display_id",
+        "scope",
+        "snapshot_id",
+        "since",
+        "since_status",
+        "diff",
+        "diff_base_snapshot_id",
+        "reindexed",
+        "tree_markdown",
+        "snapshot_markdown",
+        "outline",
+        "screenshot",
+        "screenshot_file_path",
+        "image_base64",
+        "mime_type",
+        "active_tab",
+        "tabs",
+    )
+    for _ in range(3):
+        unwrapped = False
+        for nested_key in ("structuredContent", "browser_state", "window_state", "observation", "observe", "snapshot", "state", "result"):
+            nested = data.get(nested_key)
+            if isinstance(nested, dict):
+                merged = dict(nested)
+                for k in preserve_keys:
+                    if k in data and k not in merged:
+                        merged[k] = data[k]
+                data = merged
+                unwrapped = True
+                break
+        if not unwrapped:
             break
 
     page_id = ""
@@ -1032,6 +1346,34 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
                 url = tab_obj["url"].strip()
             if not title and isinstance(tab_obj.get("title"), str):
                 title = tab_obj["title"].strip()
+    if (not url or not title) and isinstance(data.get("tabs"), list):
+        for tab_obj in data["tabs"]:
+            if not isinstance(tab_obj, dict):
+                continue
+            if tab_id and str(tab_obj.get("tab_id") or tab_obj.get("id") or "").strip() == str(tab_id).strip():
+                url = url or str(tab_obj.get("url") or "").strip()
+                title = title or str(tab_obj.get("title") or "").strip()
+                break
+            if tab_obj.get("active") or tab_obj.get("selected"):
+                url = url or str(tab_obj.get("url") or "").strip()
+                title = title or str(tab_obj.get("title") or "").strip()
+
+    sid = _normalize_cua_snapshot_id(data.get("snapshot_id"))
+    since_status = str(data.get("since_status") or "").strip().lower()
+    is_diff = bool(
+        data.get("diff") is True
+        or data.get("diff_base_snapshot_id")
+        or since_status in ("diff", "unchanged", "no_change", "applied")
+        or (
+            isinstance(data.get("since"), str)
+            and bool(data["since"].strip())
+            and since_status not in ("full", "fallback", "expired", "unknown", "mismatch")
+        )
+    )
+    reindexed = bool(data.get("reindexed") is True)
+    removed_indices: list[str] = []
+    if isinstance(data.get("removed_indices"), list):
+        removed_indices.extend(str(x).strip() for x in data["removed_indices"] if str(x).strip())
 
     elements: dict[str, dict[str, str]] = {}
 
@@ -1049,50 +1391,88 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
                 or ""
             ).strip()
             idx = item.get("element_index")
+            if idx is None:
+                idx = item.get("index")
             if not token and idx is None:
                 continue
             role = str(item.get("role") or item.get("tag") or item.get("kind") or "element").strip()
             name = str(
                 item.get("label")
                 or item.get("name")
+                or item.get("accessible_name")
+                or item.get("aria_label")
+                or item.get("ariaLabel")
                 or item.get("text")
+                or item.get("visible_text")
+                or item.get("inner_text")
                 or item.get("title")
                 or item.get("placeholder")
+                or item.get("alt")
+                or item.get("description")
+                or item.get("text_content")
                 or ""
             ).strip()[:160]
             val = str(item.get("value") or "").strip()[:120]
-            raw_parts = [p for p in (role, f'"{name}"' if name else "", f"value={val}" if val else "") if p]
-            entry = {
+            link_url = str(item.get("url") or item.get("href") or "").strip()[:220]
+            if not name and val and role.lower() not in ("textbox", "searchbox", "textarea", "axtextfield", "axtextarea"):
+                name = val[:160]
+            raw_parts = [p for p in (role, f'"{name}"' if name else "", f"value={val}" if val else "", f"url={link_url}" if link_url else "") if p]
+            entry: dict[str, str] = {
                 "role": role,
                 "name": name,
                 "raw": " ".join(raw_parts)[:220],
             }
             if val:
                 entry["value"] = val
+            if link_url:
+                entry["url"] = link_url
             if token:
                 elements[token] = entry
-            if idx is not None and str(idx).strip() and str(idx).strip() not in elements:
-                elements[str(idx).strip()] = entry
-            if len(elements) >= 1500:
+            if idx is not None and str(idx).strip():
+                idx_s = str(idx).strip()
+                if sid and f"{sid}:{idx_s}" not in elements:
+                    elements[f"{sid}:{idx_s}"] = entry
+                if idx_s not in elements:
+                    elements[idx_s] = entry
+            if len(elements) >= 5000:
                 return
 
-    for key in ("elements", "action_refs", "content_refs", "refs", "nodes", "interactive_elements"):
+    for key in ("elements", "action_refs", "content_refs", "refs", "nodes", "interactive_elements", "observations"):
         _collect_elements(data.get(key))
     if isinstance(data.get("semantic"), dict):
-        for key in ("action_refs", "content_refs", "elements", "refs"):
+        for key in ("action_refs", "content_refs", "elements", "refs", "observations"):
             _collect_elements(data["semantic"].get(key))
-    if not elements:
-        sid = _normalize_cua_snapshot_id(data.get("snapshot_id"))
-        for md_key in ("tree_markdown", "snapshot_markdown", "outline", "markdown", "text"):
-            md_val = data.get(md_key)
-            if isinstance(md_val, str) and md_val.strip():
-                parsed_md = _parse_cua_tree_markdown(md_val, snapshot_id=sid)
-                if parsed_md:
-                    elements.update(parsed_md)
-                    break
+
+    md_sources: list[str] = []
+    for md_key in ("tree_markdown", "snapshot_markdown", "outline", "markdown", "text"):
+        md_val = data.get(md_key)
+        if isinstance(md_val, str) and md_val.strip():
+            md_sources.append(md_val)
+    if isinstance(data.get("semantic"), dict):
+        sem_outline = data["semantic"].get("outline")
+        if isinstance(sem_outline, str) and sem_outline.strip():
+            md_sources.append(sem_outline)
+
+    for md_val in md_sources:
+        if _CUA_NO_CHANGE_RE.search(md_val):
+            is_diff = True
+        parsed_md, md_removed, md_reindexed = _parse_cua_tree_markdown_details(md_val, snapshot_id=sid, is_diff=is_diff)
+        if md_removed:
+            removed_indices.extend(md_removed)
+        if md_reindexed:
+            reindexed = True
+        if parsed_md:
+            for k, v in parsed_md.items():
+                if k not in elements:
+                    elements[k] = v
+                elif not elements[k].get("name") and v.get("name"):
+                    elements[k]["name"] = v["name"]
+            if len(elements) >= 5000:
+                break
 
     screenshot_b64 = ""
     screenshot_mime = ""
+    screenshot_file_path = ""
     width = 0
     height = 0
     shot = data.get("screenshot")
@@ -1107,6 +1487,10 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
     elif isinstance(data.get("image_base64"), str) and data["image_base64"].strip():
         screenshot_b64 = data["image_base64"].strip()
         screenshot_mime = str(data.get("mime_type") or "image/png").strip()
+    if isinstance(data.get("screenshot_file_path"), str) and data["screenshot_file_path"].strip():
+        screenshot_file_path = data["screenshot_file_path"].strip()
+    elif isinstance(shot, dict) and isinstance(shot.get("file_path"), str) and shot["file_path"].strip():
+        screenshot_file_path = shot["file_path"].strip()
 
     out: dict[str, Any] = {}
     if page_id:
@@ -1115,11 +1499,21 @@ def parse_cua_observation(raw: str | dict[str, Any]) -> dict[str, Any]:
         out["url"] = url
     if title:
         out["title"] = title
+    if sid:
+        out["snapshot_id"] = sid
+    if is_diff:
+        out["is_diff"] = True
+    if removed_indices:
+        out["removed_indices"] = list(dict.fromkeys(removed_indices))
+    if reindexed:
+        out["reindexed"] = True
     if elements:
         out["elements"] = elements
     if screenshot_b64:
         out["screenshot_b64"] = screenshot_b64
         out["screenshot_mime"] = screenshot_mime or "image/png"
+    if screenshot_file_path:
+        out["screenshot_file_path"] = screenshot_file_path
     if width:
         out["width"] = width
     if height:
@@ -1307,6 +1701,7 @@ class BrowserObservationStore:
         self._max_items = max(8, int(max_items))
         self._lock = threading.Lock()
         self._obs: OrderedDict[tuple[str, str], BrowserObservation] = OrderedDict()
+        self._expired_meta: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._pages_by_scope: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._latest_observe_by_scope: dict[str, tuple[float, int, str, str]] = {}
         self._observe_seq: int = 0
@@ -1318,7 +1713,24 @@ class BrowserObservationStore:
         self._last_prune = now
         expired = [k for k, v in self._obs.items() if (now - v.updated_at) > self._ttl]
         for k in expired:
-            self._obs.pop(k, None)
+            old = self._obs.pop(k, None)
+            if old is not None:
+                self._expired_meta[k] = {
+                    "expired_at": now,
+                    "updated_at": old.updated_at,
+                    "url": old.url,
+                    "title": old.title,
+                    "snapshot_id": old.snapshot_id,
+                    "had_elements": bool(old.elements),
+                    "had_screenshot": bool(old.screenshot_b64),
+                }
+                self._expired_meta.move_to_end(k)
+        meta_ttl = max(self._ttl * 10.0, 1800.0)
+        stale_meta = [k for k, m in self._expired_meta.items() if (now - float(m.get("expired_at") or 0.0)) > meta_ttl]
+        for k in stale_meta:
+            self._expired_meta.pop(k, None)
+        while len(self._expired_meta) > self._max_items:
+            self._expired_meta.popitem(last=False)
         while len(self._obs) > self._max_items:
             self._obs.popitem(last=False)
         expired_scopes = [sc for sc, (ts, _) in self._pages_by_scope.items() if (now - ts) > self._ttl]
@@ -1327,6 +1739,89 @@ class BrowserObservationStore:
         expired_latest = [sc for sc, (ts, _, _, _) in self._latest_observe_by_scope.items() if (now - ts) > self._ttl]
         for sc in expired_latest:
             self._latest_observe_by_scope.pop(sc, None)
+
+    @staticmethod
+    def _infer_snapshot_id(elements: dict[str, dict[str, str]] | None) -> str:
+        if not elements:
+            return ""
+        for k in elements:
+            m = _CUA_PREFIX_RE.match(k)
+            if m:
+                return m.group(1)
+        return ""
+
+    @staticmethod
+    def _resolve_element_in_obs(obs: BrowserObservation | None, uid: str) -> dict[str, str] | None:
+        if obs is None or not obs.elements or not uid:
+            return None
+        direct = obs.elements.get(uid)
+        if direct is not None:
+            return direct
+        m = _CUA_TOKEN_RE.match(uid)
+        if m and obs.snapshot_id and m.group(1).lower() == obs.snapshot_id.lower():
+            return obs.elements.get(m.group(2))
+        return None
+
+    @staticmethod
+    def _merge_cua_diff_elements(
+        existing: dict[str, dict[str, str]],
+        delta: dict[str, dict[str, str]] | None,
+        *,
+        new_sid: str = "",
+        removed_indices: list[str] | None = None,
+    ) -> dict[str, dict[str, str]]:
+        removed = {str(x).strip() for x in (removed_indices or []) if str(x).strip()}
+        merged: dict[str, dict[str, str]] = {}
+        # Carry forward all unchanged numeric-indexed rows from the previous snapshot
+        numeric_entries: dict[str, dict[str, str]] = {}
+        for k, v in existing.items():
+            if k.isdigit():
+                if k not in removed:
+                    numeric_entries[k] = dict(v)
+            else:
+                m = _CUA_TOKEN_RE.match(k)
+                if m:
+                    idx = m.group(2)
+                    if idx not in removed and idx not in numeric_entries:
+                        numeric_entries[idx] = dict(v)
+                elif not new_sid:
+                    merged[k] = dict(v)
+        for idx, entry in numeric_entries.items():
+            if new_sid:
+                merged[f"{new_sid}:{idx}"] = entry
+            merged[idx] = entry
+        if delta:
+            for k, v in delta.items():
+                if k.isdigit() and k in removed:
+                    continue
+                m = _CUA_TOKEN_RE.match(k)
+                if m and m.group(2) in removed:
+                    continue
+                merged[k] = dict(v)
+                if k.isdigit() and new_sid:
+                    merged[f"{new_sid}:{k}"] = dict(v)
+                elif m and m.group(2) not in merged:
+                    merged[m.group(2)] = dict(v)
+        return merged
+
+    @staticmethod
+    def _should_merge_elements(
+        existing: dict[str, dict[str, str]],
+        incoming: dict[str, dict[str, str]],
+        existing_sid: str,
+        incoming_sid: str,
+    ) -> bool:
+        if not existing or not incoming:
+            return False
+        if existing_sid and incoming_sid and existing_sid.lower() == incoming_sid.lower():
+            return True
+        # Same-URL chrome_devtools take_snapshot(selector=...) emits a disjoint <gen>_<node> prefix;
+        # merging preserves earlier full-page UIDs while still updating any overlapping UIDs.
+        has_existing_chrome = any(_CHROME_UID_RE.match(k) for k in list(existing.keys())[:16])
+        has_incoming_chrome = any(_CHROME_UID_RE.match(k) for k in list(incoming.keys())[:16])
+        if has_existing_chrome and has_incoming_chrome:
+            return True
+        return False
 
     def record(
         self,
@@ -1341,6 +1836,10 @@ class BrowserObservationStore:
         screenshot_mime: str = "",
         width: int = 0,
         height: int = 0,
+        snapshot_id: str = "",
+        is_diff: bool = False,
+        removed_indices: list[str] | None = None,
+        reindexed: bool = False,
         track_latest: bool = True,
     ) -> BrowserObservation:
         now = time.time()
@@ -1372,9 +1871,10 @@ class BrowserObservationStore:
                         tab_obs = BrowserObservation(scope_key=scope, page_id=tab_pid, url=tab_url, updated_at=now)
                         self._obs[(scope, tab_pid)] = tab_obs
                     else:
-                        if tab_obs.url and tab_obs.url != tab_url:
+                        if tab_obs.url and not _urls_match(tab_obs.url, tab_url):
                             tab_obs.elements = {}
                             tab_obs.title = ""
+                            tab_obs.snapshot_id = ""
                         tab_obs.url = tab_url
                         tab_obs.updated_at = now
                         self._obs.move_to_end((scope, tab_pid))
@@ -1385,11 +1885,14 @@ class BrowserObservationStore:
                         pid = selected_pid
             elif pid == "default":
                 # Bind page-less snapshot/screenshot observations to the currently selected tab when known
-                scoped_pages = self._pages_by_scope.get(scope)
-                if scoped_pages:
-                    selected_pid = next((k for k, v in scoped_pages[1].items() if v.get("selected")), "")
-                    if selected_pid:
-                        pid = selected_pid
+                # (only when incoming observation is not clearly a native CUA window/desktop snapshot)
+                incoming_sid_probe = snapshot_id or self._infer_snapshot_id(elements)
+                if not incoming_sid_probe.lower().startswith("s"):
+                    scoped_pages = self._pages_by_scope.get(scope)
+                    if scoped_pages:
+                        selected_pid = next((k for k, v in scoped_pages[1].items() if v.get("selected")), "")
+                        if selected_pid:
+                            pid = selected_pid
 
             obs = self._obs.get((scope, pid))
             if obs is None:
@@ -1397,16 +1900,46 @@ class BrowserObservationStore:
                 self._obs[(scope, pid)] = obs
             else:
                 self._obs.move_to_end((scope, pid))
+            self._expired_meta.pop((scope, pid), None)
 
+            url_changed = False
             if url:
-                if obs.url and obs.url != url and not elements:
-                    obs.elements = {}
-                    obs.title = ""
+                if obs.url and not _urls_match(obs.url, url):
+                    url_changed = True
+                    if not elements:
+                        obs.elements = {}
+                        obs.title = ""
+                        obs.snapshot_id = ""
                 obs.url = url
             if title:
                 obs.title = title
-            if elements:
-                obs.elements = dict(elements)
+
+            new_sid = (snapshot_id or "").strip() or self._infer_snapshot_id(elements)
+            if is_diff and not reindexed and not url_changed and obs.elements:
+                obs.elements = self._merge_cua_diff_elements(
+                    obs.elements,
+                    elements,
+                    new_sid=new_sid or obs.snapshot_id,
+                    removed_indices=removed_indices,
+                )
+                if new_sid:
+                    obs.snapshot_id = new_sid
+            elif elements:
+                if not url_changed and self._should_merge_elements(obs.elements, elements, obs.snapshot_id, new_sid):
+                    merged = dict(obs.elements)
+                    merged.update(elements)
+                    if len(merged) > 12000:
+                        # Keep the newest 12,000 entries
+                        keep_keys = list(merged.keys())[-12000:]
+                        merged = {k: merged[k] for k in keep_keys}
+                    obs.elements = merged
+                else:
+                    obs.elements = dict(elements)
+                if new_sid:
+                    obs.snapshot_id = new_sid
+            elif new_sid:
+                obs.snapshot_id = new_sid
+
             scoped_pages_cur = self._pages_by_scope.get(scope)
             if pages:
                 obs.pages = dict(scoped_pages_cur[1]) if scoped_pages_cur else {}
@@ -1464,57 +1997,167 @@ class BrowserObservationStore:
             return container.capture_seq > target.observe_seq
         return container.captured_at > max(target.captured_at, target.updated_at)
 
+    @staticmethod
+    def _merge_obs_with_fallback(
+        primary: BrowserObservation,
+        fallback: BrowserObservation,
+        *,
+        pages: dict[str, dict[str, Any]] | None = None,
+    ) -> BrowserObservation:
+        merged_elements = dict(fallback.elements)
+        merged_elements.update(primary.elements)
+        return BrowserObservation(
+            scope_key=primary.scope_key,
+            page_id=primary.page_id,
+            url=primary.url or fallback.url,
+            title=primary.title or fallback.title,
+            elements=merged_elements,
+            pages=dict(pages if pages is not None else (primary.pages or fallback.pages)),
+            screenshot_b64=primary.screenshot_b64 or fallback.screenshot_b64,
+            screenshot_mime=primary.screenshot_mime or fallback.screenshot_mime,
+            screenshot_sha256=primary.screenshot_sha256 or fallback.screenshot_sha256,
+            compressed_b64=primary.compressed_b64 if primary.screenshot_b64 else fallback.compressed_b64,
+            compressed_mime=primary.compressed_mime if primary.screenshot_b64 else fallback.compressed_mime,
+            compressed_for_sha256=primary.compressed_for_sha256 if primary.screenshot_b64 else fallback.compressed_for_sha256,
+            width=primary.width or fallback.width,
+            height=primary.height or fallback.height,
+            snapshot_id=primary.snapshot_id or fallback.snapshot_id,
+            updated_at=max(primary.updated_at, fallback.updated_at),
+            captured_at=max(primary.captured_at, fallback.captured_at),
+            observe_seq=max(primary.observe_seq, fallback.observe_seq),
+            capture_seq=max(primary.capture_seq, fallback.capture_seq),
+        )
+
+    def _find_by_uids_locked(
+        self,
+        scope: str,
+        uids: list[str],
+        *,
+        pid: str,
+        current_obs: BrowserObservation | None,
+        current_url: str,
+    ) -> BrowserObservation | None:
+        if not uids:
+            return None
+        # For explicit surfaces (pid != "default"), only allow resolving snapshot-scoped unique UIDs
+        # from another same-scope observation with a compatible URL (never leak across sibling tabs/origins).
+        search_uids = uids if pid == "default" else [u for u in uids if _is_snapshot_scoped_uid(u)]
+        if not search_uids:
+            return None
+        best_obs: BrowserObservation | None = None
+        best_score = (0, 0.0)
+        for (sc, cand_pid), cand in self._obs.items():
+            if sc != scope or not cand.elements:
+                continue
+            if current_obs is not None and cand is current_obs:
+                continue
+            if pid != "default":
+                if current_url and cand.url and not _urls_match(current_url, cand.url):
+                    continue
+                if pid.startswith("tab:") and cand_pid.startswith("tab:") and cand_pid != pid:
+                    if not (current_url and cand.url and _urls_match(current_url, cand.url)):
+                        continue
+            matched = sum(1 for u in search_uids if self._resolve_element_in_obs(cand, u) is not None)
+            if matched <= 0:
+                continue
+            score = (matched, cand.updated_at)
+            if score > best_score:
+                best_score = score
+                best_obs = cand
+        return best_obs
+
     def get(
         self,
         scope_key: str,
         page_id: str = "default",
         *,
         allow_container_fallback: bool = True,
+        target_uids: list[str] | None = None,
     ) -> BrowserObservation | None:
         now = time.time()
         scope = (scope_key or "default").strip()
         pid = _normalize_page_id(page_id)
+        uids = [str(u).strip() for u in (target_uids or []) if str(u).strip()]
         with self._lock:
             self._prune_locked(now)
             scoped_pages = self._pages_by_scope.get(scope)
-            if pid == "default" and scoped_pages:
-                selected_pid = next((k for k, v in scoped_pages[1].items() if v.get("selected")), "")
-                if selected_pid:
-                    sel_obs = self._obs.get((scope, selected_pid))
-                    default_obs = self._obs.get((scope, "default"))
-                    if sel_obs is not None:
-                        if not sel_obs.elements and default_obs is not None and default_obs.elements:
-                            if not default_obs.url or not sel_obs.url or default_obs.url == sel_obs.url:
-                                return BrowserObservation(
-                                    scope_key=sel_obs.scope_key,
-                                    page_id=sel_obs.page_id,
-                                    url=sel_obs.url or default_obs.url,
-                                    title=sel_obs.title or default_obs.title,
-                                    elements=dict(default_obs.elements),
-                                    pages=dict(scoped_pages[1]),
-                                    screenshot_b64=sel_obs.screenshot_b64 or default_obs.screenshot_b64,
-                                    screenshot_mime=sel_obs.screenshot_mime or default_obs.screenshot_mime,
-                                    screenshot_sha256=sel_obs.screenshot_sha256 or default_obs.screenshot_sha256,
-                                    width=sel_obs.width or default_obs.width,
-                                    height=sel_obs.height or default_obs.height,
-                                    updated_at=max(sel_obs.updated_at, default_obs.updated_at),
-                                    captured_at=max(sel_obs.captured_at, default_obs.captured_at),
-                                    observe_seq=max(sel_obs.observe_seq, default_obs.observe_seq),
-                                    capture_seq=max(sel_obs.capture_seq, default_obs.capture_seq),
-                                )
-                        return sel_obs
+
+            def _missing_uids(candidate: BrowserObservation | None) -> list[str]:
+                if not uids:
+                    return []
+                if candidate is None or not candidate.elements:
+                    return uids
+                return [u for u in uids if self._resolve_element_in_obs(candidate, u) is None]
+
+            def _maybe_attach_container(candidate: BrowserObservation) -> BrowserObservation:
+                if not allow_container_fallback:
+                    return candidate
+                if candidate.page_id.startswith("win:"):
+                    desktop_obs = self._obs.get((scope, "desktop"))
+                    if (
+                        desktop_obs is not None
+                        and desktop_obs.screenshot_b64
+                        and (now - desktop_obs.captured_at) <= self._ttl
+                        and self._container_capture_is_newer(desktop_obs, candidate)
+                    ):
+                        return BrowserObservation(
+                            scope_key=candidate.scope_key,
+                            page_id=candidate.page_id,
+                            url=candidate.url or desktop_obs.url,
+                            title=candidate.title or desktop_obs.title,
+                            elements=dict(candidate.elements),
+                            pages=dict(candidate.pages),
+                            screenshot_b64=desktop_obs.screenshot_b64,
+                            screenshot_mime=desktop_obs.screenshot_mime,
+                            screenshot_sha256=desktop_obs.screenshot_sha256,
+                            compressed_b64=desktop_obs.compressed_b64,
+                            compressed_mime=desktop_obs.compressed_mime,
+                            compressed_for_sha256=desktop_obs.compressed_for_sha256,
+                            width=desktop_obs.width,
+                            height=desktop_obs.height,
+                            snapshot_id=candidate.snapshot_id,
+                            updated_at=max(candidate.updated_at, desktop_obs.updated_at),
+                            captured_at=desktop_obs.captured_at,
+                            observe_seq=max(candidate.observe_seq, desktop_obs.observe_seq),
+                            capture_seq=desktop_obs.capture_seq,
+                        )
+                return candidate
+
+            if pid == "default":
+                # If caller omitted page/window ID (e.g. cua_driver click(element_token="s0000002a:11")),
+                # resolve the exact surface holding the target UID(s) before defaulting to Chrome's selected tab.
+                if uids:
+                    uid_match = self._find_by_uids_locked(scope, uids, pid="default", current_obs=None, current_url="")
+                    if uid_match is not None:
+                        return _maybe_attach_container(uid_match)
+                if scoped_pages:
+                    selected_pid = next((k for k, v in scoped_pages[1].items() if v.get("selected")), "")
+                    if selected_pid:
+                        sel_obs = self._obs.get((scope, selected_pid))
+                        default_obs = self._obs.get((scope, "default"))
+                        if sel_obs is not None:
+                            need_default = (not sel_obs.elements) or bool(_missing_uids(sel_obs))
+                            if need_default and default_obs is not None and default_obs.elements:
+                                if not default_obs.url or not sel_obs.url or _urls_match(default_obs.url, sel_obs.url):
+                                    return self._merge_obs_with_fallback(sel_obs, default_obs, pages=scoped_pages[1])
+                            return sel_obs
+
             obs = self._obs.get((scope, pid))
             if pid.startswith("win:"):
                 desktop_obs = self._obs.get((scope, "desktop"))
                 if desktop_obs is not None:
                     if obs is None:
-                        return desktop_obs
-                    if (
+                        obs = desktop_obs
+                    elif (
                         desktop_obs.screenshot_b64
                         and (now - desktop_obs.captured_at) <= self._ttl
                         and self._container_capture_is_newer(desktop_obs, obs)
                     ):
-                        return desktop_obs
+                        # Preserve window elements while adopting fresher desktop screenshot
+                        if obs.elements:
+                            obs = _maybe_attach_container(obs)
+                        else:
+                            obs = desktop_obs
             elif pid.startswith("tab:") and allow_container_fallback:
                 # A cua_observe(target="window"|"desktop") capture records the enclosing window/desktop
                 # screenshot under win:* / desktop while subsequent cua_browser actions target tab:<target>:<tab>.
@@ -1536,7 +2179,7 @@ class BrowserObservationStore:
                     if obs is None:
                         return container_obs
                     if self._container_capture_is_newer(container_obs, obs):
-                        return BrowserObservation(
+                        obs = BrowserObservation(
                             scope_key=obs.scope_key,
                             page_id=obs.page_id,
                             url=obs.url,
@@ -1548,6 +2191,7 @@ class BrowserObservationStore:
                             screenshot_sha256=container_obs.screenshot_sha256,
                             width=container_obs.width,
                             height=container_obs.height,
+                            snapshot_id=obs.snapshot_id,
                             updated_at=max(obs.updated_at, container_obs.updated_at),
                             captured_at=container_obs.captured_at,
                             observe_seq=max(obs.observe_seq, container_obs.observe_seq),
@@ -1556,39 +2200,51 @@ class BrowserObservationStore:
                             compressed_mime=container_obs.compressed_mime,
                             compressed_for_sha256=container_obs.compressed_for_sha256,
                         )
+
             if obs is not None:
-                if not obs.elements and pid != "default":
+                if pid != "default" and (not obs.elements or _missing_uids(obs)):
                     default_obs = self._obs.get((scope, "default"))
                     if default_obs is not None and default_obs.elements:
-                        if not default_obs.url or not obs.url or default_obs.url == obs.url:
-                            return BrowserObservation(
-                                scope_key=obs.scope_key,
-                                page_id=obs.page_id,
-                                url=obs.url or default_obs.url,
-                                title=obs.title or default_obs.title,
-                                elements=dict(default_obs.elements),
-                                pages=dict(obs.pages or (scoped_pages[1] if scoped_pages else {})),
-                                screenshot_b64=obs.screenshot_b64 or default_obs.screenshot_b64,
-                                screenshot_mime=obs.screenshot_mime or default_obs.screenshot_mime,
-                                screenshot_sha256=obs.screenshot_sha256 or default_obs.screenshot_sha256,
-                                width=obs.width or default_obs.width,
-                                height=obs.height or default_obs.height,
-                                updated_at=max(obs.updated_at, default_obs.updated_at),
-                                captured_at=max(obs.captured_at, default_obs.captured_at),
-                                observe_seq=max(obs.observe_seq, default_obs.observe_seq),
-                                capture_seq=max(obs.capture_seq, default_obs.capture_seq),
+                        if not default_obs.url or not obs.url or _urls_match(default_obs.url, obs.url):
+                            obs = self._merge_obs_with_fallback(
+                                obs,
+                                default_obs,
+                                pages=obs.pages or (scoped_pages[1] if scoped_pages else {}),
                             )
+                missing = _missing_uids(obs)
+                if missing:
+                    cur_url = obs.url or (str(scoped_pages[1].get(pid, {}).get("url") or "") if scoped_pages else "")
+                    uid_cand = self._find_by_uids_locked(scope, missing, pid=pid, current_obs=obs, current_url=cur_url)
+                    if uid_cand is not None:
+                        obs = self._merge_obs_with_fallback(
+                            obs,
+                            uid_cand,
+                            pages=obs.pages or (scoped_pages[1] if scoped_pages else {}),
+                        )
                 return obs
+
             # If caller named a specific tab ID, check authoritative page table first — NEVER leak a different tab's URL!
             if scoped_pages and pid in scoped_pages[1]:
                 pinfo = scoped_pages[1][pid]
-                return BrowserObservation(
+                tab_url = str(pinfo.get("url") or "")
+                base_obs = BrowserObservation(
                     scope_key=scope,
                     page_id=pid,
-                    url=str(pinfo.get("url") or ""),
+                    url=tab_url,
                     pages=dict(scoped_pages[1]),
                     updated_at=scoped_pages[0],
                 )
+                if uids:
+                    uid_cand = self._find_by_uids_locked(scope, uids, pid=pid, current_obs=None, current_url=tab_url)
+                    if uid_cand is not None:
+                        return self._merge_obs_with_fallback(base_obs, uid_cand, pages=scoped_pages[1])
+                return base_obs
+
+            if uids:
+                uid_cand = self._find_by_uids_locked(scope, uids, pid=pid, current_obs=None, current_url="")
+                if uid_cand is not None:
+                    return _maybe_attach_container(uid_cand)
+
             default_obs = self._obs.get((scope, "default"))
             if default_obs is not None:
                 return default_obs
@@ -1598,6 +2254,44 @@ class BrowserObservationStore:
                 if candidates:
                     return max(candidates, key=lambda v: v.updated_at)
             return None
+
+    def get_observation_status(
+        self,
+        scope_key: str,
+        page_id: str = "default",
+        *,
+        target_uids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Classify cached observation state for `(scope_key, page_id)` as fresh, stale, or missing."""
+        now = time.time()
+        scope = (scope_key or "default").strip()
+        pid = _normalize_page_id(page_id)
+        obs = self.get(scope, pid, target_uids=target_uids)
+        if obs is not None and (obs.elements or obs.screenshot_b64):
+            return {
+                "status": "fresh",
+                "page_id": obs.page_id,
+                "age_seconds": max(0, int(now - obs.updated_at)),
+                "has_elements": bool(obs.elements),
+                "has_screenshot": bool(obs.screenshot_b64 and (now - obs.captured_at) <= self._ttl),
+            }
+        with self._lock:
+            self._prune_locked(now)
+            meta = self._expired_meta.get((scope, pid))
+            if meta is None and pid == "default":
+                cands = [m for (sc, _), m in self._expired_meta.items() if sc == scope]
+                if cands:
+                    meta = max(cands, key=lambda m: float(m.get("expired_at") or 0.0))
+            if meta is not None:
+                return {
+                    "status": "stale",
+                    "stale_age_seconds": max(0, int(now - float(meta.get("updated_at") or now))),
+                    "stale_url": str(meta.get("url") or ""),
+                    "stale_title": str(meta.get("title") or ""),
+                    "had_elements": bool(meta.get("had_elements")),
+                    "had_screenshot": bool(meta.get("had_screenshot")),
+                }
+        return {"status": "missing"}
 
     def get_page_info(self, scope_key: str, page_id: str) -> dict[str, Any]:
         now = time.time()
@@ -1907,7 +2601,7 @@ def _can_skip_browser_vision(
     if isinstance(resolved_targets, list):
         for item in resolved_targets:
             if isinstance(item, dict):
-                for k in ("role", "name", "raw", "value"):
+                for k in ("role", "name", "raw", "value", "url"):
                     v = item.get(k)
                     if isinstance(v, str) and v:
                         sensitive_parts.append(v)
@@ -2073,11 +2767,56 @@ class BrowserJudgeEngine:
 
         # Stage B: Build trusted grounding from BrowserObservationStore (or trusted inline observation from server)
         if inline_observation and isinstance(inline_observation, dict):
+            cua_batch = inline_observation.get("cua_observations")
+            if isinstance(cua_batch, list) and cua_batch:
+                for raw_item in cua_batch:
+                    parsed_item = parse_cua_observation(raw_item)
+                    if parsed_item:
+                        self.observations.record(
+                            scope_key,
+                            page_id=str(parsed_item.get("page_id") or inline_observation.get("page_id") or env.page_id),
+                            url=str(parsed_item.get("url") or ""),
+                            title=str(parsed_item.get("title") or ""),
+                            elements=parsed_item.get("elements"),
+                            screenshot_b64=str(parsed_item.get("screenshot_b64") or ""),
+                            screenshot_mime=str(parsed_item.get("screenshot_mime") or ""),
+                            width=int(parsed_item.get("width") or 0),
+                            height=int(parsed_item.get("height") or 0),
+                            snapshot_id=str(parsed_item.get("snapshot_id") or ""),
+                            is_diff=bool(parsed_item.get("is_diff")),
+                            removed_indices=parsed_item.get("removed_indices"),
+                            reindexed=bool(parsed_item.get("reindexed")),
+                            track_latest=False,
+                        )
             in_pid = _normalize_page_id(inline_observation.get("page_id") if inline_observation.get("page_id") is not None else env.page_id)
             in_url = str(inline_observation.get("url") or "").strip()
             in_title = str(inline_observation.get("title") or "").strip()
             in_elements = inline_observation.get("elements") if isinstance(inline_observation.get("elements"), dict) else None
             in_pages = inline_observation.get("pages") if isinstance(inline_observation.get("pages"), dict) else None
+            in_shot_b64 = str(inline_observation.get("screenshot_b64") or "")
+            in_shot_mime = str(inline_observation.get("screenshot_mime") or "")
+            in_sid = str(inline_observation.get("snapshot_id") or "")
+            in_is_diff = bool(inline_observation.get("is_diff"))
+            in_removed = inline_observation.get("removed_indices") if isinstance(inline_observation.get("removed_indices"), list) else None
+            in_reindexed = bool(inline_observation.get("reindexed"))
+            in_cua = inline_observation.get("cua_observation")
+            if in_cua is None and isinstance(inline_observation.get("snapshot_text"), str) and _extract_cua_json_text(inline_observation["snapshot_text"]):
+                in_cua = inline_observation["snapshot_text"]
+            if in_cua:
+                parsed_cua = parse_cua_observation(in_cua)
+                if parsed_cua:
+                    if in_pid == "default" and parsed_cua.get("page_id"):
+                        in_pid = str(parsed_cua["page_id"])
+                    in_url = in_url or str(parsed_cua.get("url") or "")
+                    in_title = in_title or str(parsed_cua.get("title") or "")
+                    in_elements = in_elements or parsed_cua.get("elements")
+                    in_sid = in_sid or str(parsed_cua.get("snapshot_id") or "")
+                    in_is_diff = in_is_diff or bool(parsed_cua.get("is_diff"))
+                    in_removed = in_removed or parsed_cua.get("removed_indices")
+                    in_reindexed = in_reindexed or bool(parsed_cua.get("reindexed"))
+                    if not in_shot_b64 and parsed_cua.get("screenshot_b64"):
+                        in_shot_b64 = str(parsed_cua["screenshot_b64"])
+                        in_shot_mime = in_shot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
             if isinstance(inline_observation.get("pages_text"), str) and inline_observation["pages_text"].strip():
                 in_pages = in_pages or parse_pages_list(inline_observation["pages_text"])
             if isinstance(inline_observation.get("snapshot_text"), str) and inline_observation["snapshot_text"].strip() and not in_elements:
@@ -2085,30 +2824,36 @@ class BrowserJudgeEngine:
                 in_url = in_url or s_url
                 in_title = in_title or s_title
                 in_elements = in_elements or s_els
-            self.observations.record(
-                scope_key,
-                page_id=in_pid,
-                url=in_url,
-                title=in_title,
-                elements=in_elements,
-                pages=in_pages,
-                screenshot_b64=str(inline_observation.get("screenshot_b64") or ""),
-                screenshot_mime=str(inline_observation.get("screenshot_mime") or ""),
-                track_latest=False,
-            )
+            if in_url or in_title or in_elements or in_pages or in_shot_b64 or in_sid or in_is_diff:
+                self.observations.record(
+                    scope_key,
+                    page_id=in_pid,
+                    url=in_url,
+                    title=in_title,
+                    elements=in_elements,
+                    pages=in_pages,
+                    screenshot_b64=in_shot_b64,
+                    screenshot_mime=in_shot_mime,
+                    snapshot_id=in_sid,
+                    is_diff=in_is_diff,
+                    removed_indices=in_removed,
+                    reindexed=in_reindexed,
+                    track_latest=False,
+                )
         # Never draw tab viewport pixel coordinates onto an enclosing window/desktop frame screenshot
         # (window chrome shifts y-coordinates), while non-coordinate tab actions safely inherit window captures.
         allow_container = env.coordinate is None or not env.page_id.startswith("tab:")
-        obs = self.observations.get(scope_key, env.page_id, allow_container_fallback=allow_container)
+        obs = self.observations.get(scope_key, env.page_id, allow_container_fallback=allow_container, target_uids=env.uids)
+        effective_page_id = obs.page_id if (obs is not None and env.page_id == "default" and obs.page_id != "default") else env.page_id
 
-        page_info = self.observations.get_page_info(scope_key, env.page_id)
+        page_info = self.observations.get_page_info(scope_key, effective_page_id)
         current_url = (obs.url if obs else "") or str(page_info.get("url") or "")
         current_title = (obs.title if obs else "") or str(page_info.get("title") or "")
 
         grounding: dict[str, Any] = {
             "driver": env.driver,
             "normalized_action": env.action,
-            "page_id": env.page_id,
+            "page_id": effective_page_id,
         }
         if current_url:
             grounding["current_page_url"] = current_url
@@ -2128,15 +2873,21 @@ class BrowserJudgeEngine:
                     for pid, pinfo in list(open_pages.items())[:8]
                 ]
 
-        # Resolve DOM uid targets from trusted snapshot cache
-        if env.uids and obs and obs.elements:
+        # Resolve DOM / AX uid targets from trusted snapshot cache
+        unresolved_uids: list[str] = []
+        resolved_labels: list[str] = []
+        if env.uids:
             resolved_targets: list[dict[str, Any]] = []
             for uid in env.uids[:MAX_BROWSER_BATCH_STEPS]:
-                el = obs.elements.get(uid)
+                el = BrowserObservationStore._resolve_element_in_obs(obs, uid)
                 if el:
                     resolved_targets.append({"uid": uid, **el})
+                    lbl = str(el.get("name") or el.get("aria_label") or el.get("url") or "").strip()
+                    if lbl:
+                        resolved_labels.append(lbl)
                 else:
                     resolved_targets.append({"uid": uid, "unresolved": True})
+                    unresolved_uids.append(uid)
             grounding["resolved_dom_targets"] = resolved_targets
 
         # Stage A2b: Fail-closed structural & DOM/AX-grounding hard rails for declarative batches
@@ -2168,16 +2919,33 @@ class BrowserJudgeEngine:
         has_fresh_screenshot = bool(
             obs and obs.screenshot_b64 and (now - obs.captured_at) <= self.screenshot_max_age_seconds
         )
+        obs_status_info = (
+            self.observations.get_observation_status(scope_key, effective_page_id, target_uids=env.uids)
+            if (obs is None or unresolved_uids or not has_fresh_screenshot)
+            else {"status": "fresh"}
+        )
+        obs_status = str(obs_status_info.get("status") or "fresh")
 
         image_dedup_key = ""
         always_attach_images = False
         is_heuristic = self.judge.config.provider == "heuristic"
         if env.coordinate is not None:
             if not has_fresh_screenshot:
+                if env.driver == "chrome_devtools":
+                    refresh_hint = "call take_screenshot first"
+                elif env.action == "browser_click" or effective_page_id.startswith("tab:"):
+                    refresh_hint = "call get_browser_state(include_screenshot=true) first"
+                else:
+                    refresh_hint = "call get_window_state or get_desktop_state first"
+                state_desc = "stale" if obs_status == "stale" else "missing"
                 return {
                     "decision": "ask",
                     "stage": "browser_missing_capture",
-                    "reason": "No fresh trusted screenshot is cached to verify pixel click coordinates; requesting confirmation.",
+                    "observation_status": state_desc,
+                    "reason": (
+                        f"Cached screenshot is {state_desc} to verify pixel click coordinates "
+                        f"({refresh_hint}); requesting confirmation."
+                    ),
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                 }
             assert obs is not None
@@ -2207,6 +2975,45 @@ class BrowserJudgeEngine:
                     "screenshot_age_seconds": (max(0, int(now - obs.captured_at)) // 15) * 15,
                     "screenshot_sha256": capture_sha256,
                 }
+        elif env.action in _CLICK_ACTIONS and unresolved_uids and not has_fresh_screenshot:
+            uid_list = ", ".join(unresolved_uids[:4])
+            if env.driver == "chrome_devtools":
+                refresh_tool = "take_snapshot (or take_screenshot)"
+            elif env.action == "browser_click" or effective_page_id.startswith("tab:"):
+                refresh_tool = "get_browser_state"
+            else:
+                refresh_tool = "get_window_state"
+            if obs_status == "stale":
+                status_tag = "stale"
+                stale_url = str(obs_status_info.get("stale_url") or "")
+                reason = (
+                    f"Cached observation for surface '{effective_page_id}'"
+                    + (f" ({stale_url})" if stale_url else "")
+                    + f" is stale and target element(s) [{uid_list}] could not be resolved; "
+                    f"call {refresh_tool} to refresh before clicking."
+                )
+            elif obs is None or not obs.elements:
+                status_tag = "missing"
+                reason = (
+                    f"No cached accessibility snapshot or fresh screenshot for surface '{effective_page_id}' "
+                    f"to resolve target element(s) [{uid_list}]; call {refresh_tool} first."
+                )
+            else:
+                status_tag = "unresolved_uid"
+                reason = (
+                    f"Target element(s) [{uid_list}] were not found in the cached snapshot for surface "
+                    f"'{effective_page_id}' and no fresh screenshot is cached; call {refresh_tool} to refresh."
+                )
+            return {
+                "decision": "ask",
+                "stage": "browser_unresolved_target",
+                "observation_status": status_tag,
+                "unresolved_uids": unresolved_uids,
+                "reason": reason,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "grounded_url": current_url or env.url,
+                "used_vision": False,
+            }
         elif has_fresh_screenshot and obs is not None:
             capture_sha256 = obs.screenshot_sha256
             image_dedup_key = capture_sha256
@@ -2235,6 +3042,15 @@ class BrowserJudgeEngine:
             else:
                 grounding["grounding_mode"] = "semantic_text_only"
 
+        if unresolved_uids:
+            grounding["observation_status"] = "unresolved_target"
+        elif obs is None and obs_status in ("stale", "missing"):
+            grounding["observation_status"] = obs_status
+            if obs_status == "stale" and obs_status_info.get("stale_url"):
+                grounding["stale_observation_url"] = str(obs_status_info["stale_url"])
+            if obs_status == "stale" and obs_status_info.get("stale_title"):
+                grounding["stale_observation_title"] = str(obs_status_info["stale_title"])
+
         if env.coordinate is None:
             capture_sha256 = self._align_non_coordinate_capture_sha(scope_key, obs, capture_sha256)
 
@@ -2254,6 +3070,9 @@ class BrowserJudgeEngine:
             verdict_dict["latency_ms"] = int((time.monotonic() - t0) * 1000)
             verdict_dict["grounded_url"] = current_url or env.url
             verdict_dict["used_vision"] = False
+            verdict_dict["observation_status"] = "unresolved_target" if unresolved_uids else obs_status
+            if resolved_labels:
+                verdict_dict["resolved_target_labels"] = resolved_labels
             if capture_sha256:
                 verdict_dict["capture_sha256"] = capture_sha256
             return verdict_dict
@@ -2308,7 +3127,10 @@ class BrowserJudgeEngine:
             "latency_ms": int((time.monotonic() - t0) * 1000),
             "grounded_url": current_url or env.url,
             "used_vision": bool(images),
+            "observation_status": "unresolved_target" if unresolved_uids else obs_status,
         }
+        if resolved_labels:
+            out["resolved_target_labels"] = resolved_labels
         if capture_sha256:
             out["capture_sha256"] = capture_sha256
         return out
