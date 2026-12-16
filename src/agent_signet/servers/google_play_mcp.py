@@ -64,6 +64,70 @@ PLAY_SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
 DEFAULT_REGIONS_VERSION = "2022/02"
 
+# Regions with strictly fixed Google Play buyer currencies under Android Publisher v3,
+# including USD-billed markets such as AR (Argentina expects USD, not ARS).
+# Call convert_region_prices for the authoritative currency map across all Play regions.
+_KNOWN_REGION_CURRENCIES: dict[str, str] = {
+    "AR": "USD",
+    "EC": "USD",
+    "PA": "USD",
+    "SV": "USD",
+    "US": "USD",
+    "AU": "AUD",
+    "BR": "BRL",
+    "CA": "CAD",
+    "CH": "CHF",
+    "DK": "DKK",
+    "GB": "GBP",
+    "HK": "HKD",
+    "IN": "INR",
+    "JP": "JPY",
+    "KR": "KRW",
+    "MX": "MXN",
+    "NO": "NOK",
+    "NZ": "NZD",
+    "PL": "PLN",
+    "SE": "SEK",
+    "SG": "SGD",
+    "TW": "TWD",
+    "ZA": "ZAR",
+    "AT": "EUR",
+    "BE": "EUR",
+    "CY": "EUR",
+    "DE": "EUR",
+    "EE": "EUR",
+    "ES": "EUR",
+    "FI": "EUR",
+    "FR": "EUR",
+    "GR": "EUR",
+    "IE": "EUR",
+    "IT": "EUR",
+    "LT": "EUR",
+    "LU": "EUR",
+    "LV": "EUR",
+    "MT": "EUR",
+    "NL": "EUR",
+    "PT": "EUR",
+    "SI": "EUR",
+    "SK": "EUR",
+}
+
+_ISO_DURATION_RE = re.compile(r"^P(?=\d)(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?$")
+_ISO_DAYS_ONLY_RE = re.compile(r"^P(\d+)D$")
+_REGIONS_VERSION_RE = re.compile(r"^\d{4}/\d{2}$")
+_REGION_CODE_RE = re.compile(r"^[A-Z]{2}$")
+_CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
+
+
+class _GooglePlayHTTPError(Exception):
+    """Structured HTTP error preserving scrubbed detail and optional actionable hint."""
+
+    def __init__(self, code: int, detail: str, hint: str = "") -> None:
+        super().__init__(f"Google Play HTTP {code}: {detail}")
+        self.code = code
+        self.detail = detail
+        self.hint = hint
+
 _TOKEN_CACHE: dict[str, Any] = {"access_token": "", "expires_at": 0.0, "fingerprint": ""}
 
 TOOLS: list[dict[str, Any]] = [
@@ -160,17 +224,35 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "convert_region_prices",
         "description": (
-            "Convert a base currency Money price (e.g. GBP 9.99) into localized prices for all Google Play regions "
-            "via pricing:convertRegionPrices (read-only helper for global subscription/offer setup)."
+            "Convert a base price into all Google Play regional prices and required currencies (e.g. AR->USD) via "
+            "pricing:convertRegionPrices. Call before upsert_subscription or upsert_subscription_offer to obtain exact "
+            "per-region currencies (convertedRegionPrices), fallback pricing (convertedOtherRegionsPrice: usdPrice/eurPrice), "
+            "and matching regionVersion.version."
         ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
                 "package_name": {"type": "string", "description": "Android applicationId."},
-                "currency_code": {"type": "string", "description": "ISO 4217 currency code (e.g. GBP, USD)."},
-                "units": {"type": "string", "description": "Whole units as string or integer (e.g. '9')."},
-                "nanos": {"type": "integer", "description": "Fractional nanos (e.g. 990000000 for .99)."},
+                "currency_code": {
+                    "type": "string",
+                    "description": (
+                        "Google Play-supported 3-letter ISO 4217 base currency (prefer USD, GBP, or EUR; "
+                        "unsupported/non-merchant currencies like ARS fail with HTTP 400)."
+                    ),
+                },
+                "units": {
+                    "type": "string",
+                    "description": (
+                        "Whole currency units as a non-negative integer or digit string (e.g. '9'; do not pass decimals "
+                        "like '9.99'—put fractional units in nanos). Combined price (units + nanos) must be strictly "
+                        "positive and meet Google Play's minimum price floor for currency_code."
+                    ),
+                },
+                "nanos": {
+                    "type": "integer",
+                    "description": "Fractional currency units in billionths (0–999999999, e.g. 990000000 for .99).",
+                },
             },
             "required": ["package_name", "currency_code", "units"],
         },
@@ -230,7 +312,16 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "user_fraction": {"type": "number", "description": "Rollout fraction (0 < x < 1) when status is inProgress."},
-                "changes_not_sent_for_review": {"type": "boolean", "description": "Pass true if app is still in draft or changes should be staged without review."},
+                "changes_not_sent_for_review": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional; omit by default. Only set true if Google Play rejects automatic review for this "
+                        "app's review state (e.g. after a rejected release); Google Play rejects "
+                        "changesNotSentForReview=true with HTTP 400 when changes are sent for review automatically. "
+                        "When omitted, commits without it and retries with changesNotSentForReview=true only if Google "
+                        "Play requires staging. To stage a release without rolling out, use status='draft' instead."
+                    ),
+                },
             },
             "required": ["package_name", "aab_path"],
         },
@@ -263,7 +354,16 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "user_fraction": {"type": "number", "description": "Rollout fraction (0 < x < 1) when status is inProgress."},
-                "changes_not_sent_for_review": {"type": "boolean", "description": "Stage without submitting for review."},
+                "changes_not_sent_for_review": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional; omit by default. Only set true if Google Play rejects automatic review for this "
+                        "app's review state; Google Play rejects changesNotSentForReview=true with HTTP 400 when "
+                        "changes are sent for review automatically. When omitted, commits without it and retries with "
+                        "changesNotSentForReview=true only if Google Play requires staging. To stage a release without "
+                        "submitting, use status='draft' instead."
+                    ),
+                },
             },
             "required": ["package_name", "track", "version_codes", "status"],
         },
@@ -282,7 +382,14 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "List of Google Group email addresses.",
                 },
-                "changes_not_sent_for_review": {"type": "boolean"},
+                "changes_not_sent_for_review": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional; omit by default. Google Play rejects changesNotSentForReview=true with HTTP 400 "
+                        "when changes are sent for review automatically. When omitted, commits without it and retries "
+                        "with changesNotSentForReview=true only if Google Play requires staging."
+                    ),
+                },
             },
             "required": ["package_name", "track", "google_groups"],
         },
@@ -290,8 +397,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "upsert_subscription",
         "description": (
-            "Create or update a Google Play monetization subscription (listings, basePlans, taxAndComplianceSettings). "
-            "Uses regionsVersion.version (default 2022/02)."
+            "Create/update a Play subscription (listings, basePlans). Use convert_region_prices for regional currencies "
+            "(AR->USD) and matching regions_version (default 2022/02)."
         ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {
@@ -299,8 +406,20 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "package_name": {"type": "string", "description": "Android applicationId."},
                 "product_id": {"type": "string", "description": "Subscription product ID (lowercase alnum/underscores, no dots, e.g. rack_pro)."},
-                "subscription": {"type": "object", "description": "Full Subscription resource payload (listings, basePlans, taxAndComplianceSettings, etc.)."},
-                "regions_version": {"type": "string", "description": "Regions version (default: 2022/02)."},
+                "subscription": {
+                    "type": "object",
+                    "description": (
+                        "Full Subscription resource payload (listings, basePlans, taxAndComplianceSettings). "
+                        "Each basePlan regionalConfigs[].price must use the exact currency Google Play expects for that "
+                        "region (notably AR, EC, PA, SV expect USD rather than local currency—call convert_region_prices "
+                        "first and copy convertedRegionPrices[region].price verbatim) with strictly positive whole units "
+                        "+ nanos. otherRegionsConfig.usdPrice must use USD and eurPrice must use EUR."
+                    ),
+                },
+                "regions_version": {
+                    "type": "string",
+                    "description": "Regions version in YYYY/MM format (default: 2022/02; match regionVersion.version from convert_region_prices).",
+                },
                 "update_mask": {"type": "string", "description": "Comma-separated field mask when updating (default: listings,basePlans,taxAndComplianceSettings)."},
                 "allow_missing": {"type": "boolean", "description": "Create subscription if missing during PATCH (default true)."},
                 "latency_tolerance": {"type": "string", "description": "Optional latencyTolerance (e.g. PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_SENSITIVE)."},
@@ -340,7 +459,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "upsert_subscription_offer",
-        "description": "Create or update a Google Play subscription offer (intro free trial, referral discount, promo phases, tags, targeting).",
+        "description": (
+            "Create/update a subscription offer (1-2 phases: trial, relativeDiscount, or price < pro-rata base plan; "
+            "AR->USD). Regional currencies must match Google Play requirements."
+        ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {
             "type": "object",
@@ -349,8 +471,23 @@ TOOLS: list[dict[str, Any]] = [
                 "product_id": {"type": "string"},
                 "base_plan_id": {"type": "string"},
                 "offer_id": {"type": "string", "description": "Offer ID (lowercase alnum/hyphens, e.g. free-trial, referral-10-monthly)."},
-                "offer": {"type": "object", "description": "SubscriptionOffer payload (phases, targeting, offerTags, regionalConfigs, otherRegionsConfig)."},
-                "regions_version": {"type": "string", "description": "Regions version (default: 2022/02)."},
+                "offer": {
+                    "type": "object",
+                    "description": (
+                        "SubscriptionOffer payload (phases, targeting, offerTags, regionalConfigs, otherRegionsConfig). "
+                        "Rules: 1–2 phases; each phase regionalConfig sets exactly one of price (>0, matching Play's "
+                        "regional currency e.g. AR->USD), relativeDiscount (strictly 0 < x < 1, e.g. 0.1 for 10% off—preferred "
+                        "over fixed regional prices to avoid pro-rata/FX rounding 400s), absoluteDiscount (>0), or free ({}, "
+                        "min 3 days). Every paid phase price must be strictly below the base plan's pro-rata price for the "
+                        "phase duration (base_plan_price * phase_duration / billing_period) and at/above each region's "
+                        "minimum price floor. Phase otherRegionsConfig uses otherRegionsPrices or absoluteDiscounts "
+                        "({usdPrice, eurPrice}), relativeDiscount, or free."
+                    ),
+                },
+                "regions_version": {
+                    "type": "string",
+                    "description": "Regions version in YYYY/MM format (default: 2022/02; match regionVersion.version from convert_region_prices).",
+                },
                 "update_mask": {"type": "string", "description": "Comma-separated updateMask when patching (default: phases,targeting,offerTags,regionalConfigs,otherRegionsConfig)."},
                 "allow_missing": {"type": "boolean", "description": "Create offer if missing during PATCH (default true)."},
                 "latency_tolerance": {"type": "string"},
@@ -407,7 +544,9 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "update_app_details",
-        "description": "Update Google Play app contact details (defaultLanguage, contactEmail, contactPhone, contactWebsite).",
+        "description": (
+            "Update Play app details (language, contact email/phone/website); omits changesNotSentForReview unless required."
+        ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {
             "type": "object",
@@ -417,14 +556,25 @@ TOOLS: list[dict[str, Any]] = [
                 "contact_email": {"type": "string"},
                 "contact_phone": {"type": "string"},
                 "contact_website": {"type": "string"},
-                "changes_not_sent_for_review": {"type": "boolean"},
+                "changes_not_sent_for_review": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional; omit by default. Google Play sends app details changes for review automatically and "
+                        "rejects changesNotSentForReview=true with HTTP 400 unless the app's review state specifically "
+                        "requires staging (e.g. after a rejected release). When omitted, commits without the parameter "
+                        "and retries with changesNotSentForReview=true only if Google Play requires staging."
+                    ),
+                },
             },
             "required": ["package_name"],
         },
     },
     {
         "name": "update_listing",
-        "description": "Create or update a localized Google Play store listing (title, shortDescription, fullDescription, video).",
+        "description": (
+            "Create or update a localized Google Play store listing (title, shortDescription, fullDescription, video); "
+            "omits changesNotSentForReview unless required."
+        ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {
             "type": "object",
@@ -435,7 +585,14 @@ TOOLS: list[dict[str, Any]] = [
                 "short_description": {"type": "string", "description": "Short description (max 80 chars)."},
                 "full_description": {"type": "string", "description": "Full description (max 4000 chars)."},
                 "video": {"type": "string", "description": "Optional YouTube promo video URL."},
-                "changes_not_sent_for_review": {"type": "boolean"},
+                "changes_not_sent_for_review": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional; omit by default. Google Play rejects changesNotSentForReview=true with HTTP 400 "
+                        "when changes are sent for review automatically. Only pass true when the app's review state "
+                        "requires staging; when omitted, retries with changesNotSentForReview=true only if Play requires it."
+                    ),
+                },
             },
             "required": ["package_name", "language", "title", "short_description", "full_description"],
         },
@@ -473,6 +630,425 @@ def _validate_id(raw: Any, field: str, allow_dash: bool = False) -> str:
     if not val or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", val):
         raise ValueError(f"Invalid {field}.")
     return val
+
+
+def _parse_optional_bool(raw: Any, field: str) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no", ""):
+            return False
+    raise ValueError(f"{field} must be a boolean.")
+
+
+def _validate_regions_version(raw: Any) -> str:
+    val = str(raw if raw is not None and str(raw).strip() else DEFAULT_REGIONS_VERSION).strip()
+    if not _REGIONS_VERSION_RE.fullmatch(val):
+        raise ValueError(
+            f"Invalid regions_version '{val}': expected YYYY/MM format (e.g. {DEFAULT_REGIONS_VERSION}; "
+            "match regionVersion.version returned by convert_region_prices)."
+        )
+    return val
+
+
+def _validate_iso8601_duration(raw: Any, field: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{field} must be a non-empty ISO 8601 duration string (e.g. P7D, P1M, P1Y).")
+    val = raw.strip()
+    m = _ISO_DURATION_RE.fullmatch(val)
+    if not m or all(int(g or 0) == 0 for g in m.groups()):
+        raise ValueError(f"{field} must be a valid positive ISO 8601 duration (e.g. P7D, P1W, P1M, P3M, P1Y), got '{val}'.")
+    return val
+
+
+def _validate_region_code(raw: Any, field: str) -> str:
+    if not isinstance(raw, str) or not _REGION_CODE_RE.fullmatch(raw.strip()):
+        raise ValueError(f"{field} must be a 2-letter uppercase ISO 3166-1 alpha-2 region code (e.g. US, GB, AR).")
+    return raw.strip()
+
+
+def _parse_money_units(raw: Any, field: str, *, required: bool = False) -> tuple[str, int]:
+    if raw is None:
+        if required:
+            raise ValueError(
+                f"{field} is required and must be whole currency units as a non-negative integer or digit string "
+                "(e.g. '9'; put fractional units in nanos such as 990000000 for .99)."
+            )
+        return "0", 0
+    if isinstance(raw, bool):
+        raise ValueError(f"{field} must be a non-negative whole integer, not a boolean.")
+    if isinstance(raw, float):
+        raise ValueError(
+            f"{field} must be whole currency units (integer or digit string), not a float ({raw}); "
+            "put fractional units in nanos (e.g. units='9', nanos=990000000 for 9.99)."
+        )
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(f"{field} must be non-negative (got {raw}).")
+        return str(raw), raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if "." in s:
+            raise ValueError(
+                f"{field} must be whole currency units, not a decimal ('{s}'); "
+                "put fractional units in nanos (e.g. units='9', nanos=990000000 for 9.99)."
+            )
+        if not re.fullmatch(r"\d+", s):
+            raise ValueError(f"{field} must be a non-negative integer string (got '{s}').")
+        return s, int(s)
+    raise ValueError(f"{field} must be a non-negative integer or digit string.")
+
+
+def _parse_money_nanos(raw: Any, field: str) -> int:
+    if raw is None or raw == "":
+        return 0
+    if isinstance(raw, bool) or isinstance(raw, float):
+        raise ValueError(f"{field} must be an integer between 0 and 999999999.")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not re.fullmatch(r"\d+", s):
+            raise ValueError(f"{field} must be an integer between 0 and 999999999 (got '{s}').")
+        val = int(s)
+    elif isinstance(raw, int):
+        val = raw
+    else:
+        raise ValueError(f"{field} must be an integer between 0 and 999999999.")
+    if not (0 <= val < 1_000_000_000):
+        raise ValueError(f"{field} must be between 0 and 999999999 (got {val}).")
+    return val
+
+
+def _validate_money(
+    money: Any,
+    field: str,
+    *,
+    require_positive: bool = True,
+    zero_hint: str = "",
+    expected_currency: str | None = None,
+    region_code: str | None = None,
+) -> tuple[str, int, int]:
+    if not isinstance(money, dict):
+        raise ValueError(f"{field} must be a Money object ({{currencyCode, units, nanos}}).")
+    raw_currency = money.get("currencyCode")
+    if not isinstance(raw_currency, str) or not _CURRENCY_CODE_RE.fullmatch(raw_currency.strip()):
+        raise ValueError(f"{field}.currencyCode must be a 3-letter uppercase ISO 4217 code (e.g. USD, GBP, EUR).")
+    currency = raw_currency.strip()
+    if expected_currency and currency != expected_currency:
+        if region_code:
+            raise ValueError(
+                f"{field}: Google Play region '{region_code}' expects currencyCode '{expected_currency}' "
+                f"(got '{currency}'). Call convert_region_prices first and copy "
+                f"convertedRegionPrices['{region_code}'].price verbatim."
+            )
+        raise ValueError(f"{field}.currencyCode must be '{expected_currency}' (got '{currency}').")
+    _, units_int = _parse_money_units(money.get("units"), f"{field}.units", required=False)
+    nanos_int = _parse_money_nanos(money.get("nanos"), f"{field}.nanos")
+    if require_positive and units_int == 0 and nanos_int == 0:
+        msg = f"{field} must be strictly positive (units > 0 or nanos > 0)."
+        if zero_hint:
+            msg = f"{msg} {zero_hint}"
+        raise ValueError(msg)
+    return currency, units_int, nanos_int
+
+
+def _validate_relative_discount(raw: Any, field: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{field} must be a number strictly between 0 and 1 (e.g. 0.1 for 10% off).")
+    val = float(raw)
+    if not (0.0 < val < 1.0):
+        if 1.0 <= val <= 100.0:
+            raise ValueError(
+                f"{field} must be a decimal fraction strictly between 0 and 1 "
+                f"(e.g. {val / 100.0:g} for {val:g}% off, not {raw})."
+            )
+        raise ValueError(f"{field} must be strictly between 0 and 1 (got {raw}).")
+    return val
+
+
+def _validate_subscription_payload(pkg: str, product_id: str, sub_body: dict[str, Any]) -> None:
+    if not isinstance(sub_body, dict):
+        raise ValueError("subscription must be a JSON object.")
+    body_pkg = str(sub_body.get("packageName") or "").strip()
+    if body_pkg and body_pkg != pkg:
+        raise ValueError(f"subscription.packageName '{body_pkg}' does not match package_name '{pkg}'.")
+    body_pid = str(sub_body.get("productId") or "").strip()
+    if body_pid and body_pid != product_id:
+        raise ValueError(f"subscription.productId '{body_pid}' does not match product_id '{product_id}'.")
+
+    base_plans = sub_body.get("basePlans")
+    if base_plans is None:
+        return
+    if not isinstance(base_plans, list):
+        raise ValueError("subscription.basePlans must be a list of base plan objects.")
+    seen_bp_ids: set[str] = set()
+    for idx, bp in enumerate(base_plans):
+        if not isinstance(bp, dict):
+            raise ValueError(f"subscription.basePlans[{idx}] must be an object.")
+        bp_id = str(bp.get("basePlanId") or "").strip()
+        bp_label = f"subscription.basePlans[{idx}]" + (f" ({bp_id})" if bp_id else "")
+        if bp_id:
+            if bp_id in seen_bp_ids:
+                raise ValueError(f"Duplicate basePlanId '{bp_id}' in subscription.basePlans.")
+            seen_bp_ids.add(bp_id)
+
+        auto_cfg = bp.get("autoRenewingBasePlanType")
+        prepaid_cfg = bp.get("prepaidBasePlanType")
+        if auto_cfg is not None and prepaid_cfg is not None:
+            raise ValueError(f"{bp_label} cannot set both autoRenewingBasePlanType and prepaidBasePlanType.")
+        if auto_cfg is not None:
+            if not isinstance(auto_cfg, dict):
+                raise ValueError(f"{bp_label}.autoRenewingBasePlanType must be an object.")
+            for dur_field in ("billingPeriodDuration", "gracePeriodDuration", "accountHoldDuration"):
+                if auto_cfg.get(dur_field) is not None:
+                    _validate_iso8601_duration(auto_cfg[dur_field], f"{bp_label}.autoRenewingBasePlanType.{dur_field}")
+        if prepaid_cfg is not None:
+            if not isinstance(prepaid_cfg, dict):
+                raise ValueError(f"{bp_label}.prepaidBasePlanType must be an object.")
+            if prepaid_cfg.get("billingPeriodDuration") is not None:
+                _validate_iso8601_duration(prepaid_cfg["billingPeriodDuration"], f"{bp_label}.prepaidBasePlanType.billingPeriodDuration")
+
+        reg_configs = bp.get("regionalConfigs")
+        if reg_configs is not None:
+            if not isinstance(reg_configs, list):
+                raise ValueError(f"{bp_label}.regionalConfigs must be a list.")
+            seen_regions: set[str] = set()
+            for r_idx, rc in enumerate(reg_configs):
+                if not isinstance(rc, dict):
+                    raise ValueError(f"{bp_label}.regionalConfigs[{r_idx}] must be an object.")
+                region = _validate_region_code(rc.get("regionCode"), f"{bp_label}.regionalConfigs[{r_idx}].regionCode")
+                if region in seen_regions:
+                    raise ValueError(f"Duplicate regionCode '{region}' in {bp_label}.regionalConfigs.")
+                seen_regions.add(region)
+                if rc.get("price") is not None:
+                    _validate_money(
+                        rc["price"],
+                        f"{bp_label}.regionalConfigs[{r_idx}] ({region}).price",
+                        require_positive=True,
+                        expected_currency=_KNOWN_REGION_CURRENCIES.get(region),
+                        region_code=region,
+                    )
+
+        other_cfg = bp.get("otherRegionsConfig")
+        if other_cfg is not None:
+            if not isinstance(other_cfg, dict):
+                raise ValueError(f"{bp_label}.otherRegionsConfig must be an object.")
+            if other_cfg.get("usdPrice") is not None:
+                _validate_money(
+                    other_cfg["usdPrice"],
+                    f"{bp_label}.otherRegionsConfig.usdPrice",
+                    require_positive=True,
+                    expected_currency="USD",
+                )
+            if other_cfg.get("eurPrice") is not None:
+                _validate_money(
+                    other_cfg["eurPrice"],
+                    f"{bp_label}.otherRegionsConfig.eurPrice",
+                    require_positive=True,
+                    expected_currency="EUR",
+                )
+
+
+def _validate_offer_payload(
+    pkg: str,
+    product_id: str,
+    base_plan_id: str,
+    offer_id: str,
+    offer_body: dict[str, Any],
+) -> None:
+    if not isinstance(offer_body, dict):
+        raise ValueError("offer must be a JSON object.")
+    for body_key, arg_name, expected in (
+        ("packageName", "package_name", pkg),
+        ("productId", "product_id", product_id),
+        ("basePlanId", "base_plan_id", base_plan_id),
+        ("offerId", "offer_id", offer_id),
+    ):
+        actual = str(offer_body.get(body_key) or "").strip()
+        if actual and actual != expected:
+            raise ValueError(f"offer.{body_key} '{actual}' does not match {arg_name} '{expected}'.")
+
+    targeting = offer_body.get("targeting")
+    if targeting is not None:
+        if not isinstance(targeting, dict):
+            raise ValueError("offer.targeting must be an object.")
+        if targeting.get("acquisitionRule") is not None and targeting.get("upgradeRule") is not None:
+            raise ValueError("offer.targeting cannot set both acquisitionRule and upgradeRule (mutually exclusive).")
+
+    offer_available_regions: set[str] = set()
+    offer_reg_configs = offer_body.get("regionalConfigs")
+    if offer_reg_configs is not None:
+        if not isinstance(offer_reg_configs, list):
+            raise ValueError("offer.regionalConfigs must be a list.")
+        seen_offer_regions: set[str] = set()
+        for r_idx, rc in enumerate(offer_reg_configs):
+            if not isinstance(rc, dict):
+                raise ValueError(f"offer.regionalConfigs[{r_idx}] must be an object.")
+            region = _validate_region_code(rc.get("regionCode"), f"offer.regionalConfigs[{r_idx}].regionCode")
+            if region in seen_offer_regions:
+                raise ValueError(f"Duplicate regionCode '{region}' in offer.regionalConfigs.")
+            seen_offer_regions.add(region)
+            if rc.get("newSubscriberAvailability") is True:
+                offer_available_regions.add(region)
+
+    phases = offer_body.get("phases")
+    if phases is None:
+        return
+    if not isinstance(phases, list):
+        raise ValueError("offer.phases must be a list of 1 or 2 SubscriptionOfferPhase objects.")
+    if not (1 <= len(phases) <= 2):
+        raise ValueError(f"offer.phases must contain 1 or 2 phases (Google Play limit), got {len(phases)}.")
+
+    for p_idx, phase in enumerate(phases):
+        p_label = f"offer.phases[{p_idx}]"
+        if not isinstance(phase, dict):
+            raise ValueError(f"{p_label} must be an object.")
+        dur = ""
+        if phase.get("duration") is not None:
+            dur = _validate_iso8601_duration(phase["duration"], f"{p_label}.duration")
+        if phase.get("recurrenceCount") is not None:
+            rcount = phase["recurrenceCount"]
+            if isinstance(rcount, bool) or not isinstance(rcount, int) or rcount < 1:
+                raise ValueError(f"{p_label}.recurrenceCount must be a positive integer >= 1 (got {rcount!r}).")
+
+        phase_reg_configs = phase.get("regionalConfigs")
+        all_free = False
+        has_any_pricing = False
+        if phase_reg_configs is not None:
+            if not isinstance(phase_reg_configs, list):
+                raise ValueError(f"{p_label}.regionalConfigs must be a list.")
+            seen_phase_regions: set[str] = set()
+            all_free = len(phase_reg_configs) > 0
+            has_any_pricing = len(phase_reg_configs) > 0
+            for r_idx, rc in enumerate(phase_reg_configs):
+                if not isinstance(rc, dict):
+                    raise ValueError(f"{p_label}.regionalConfigs[{r_idx}] must be an object.")
+                region = _validate_region_code(rc.get("regionCode"), f"{p_label}.regionalConfigs[{r_idx}].regionCode")
+                if region in seen_phase_regions:
+                    raise ValueError(f"Duplicate regionCode '{region}' in {p_label}.regionalConfigs.")
+                seen_phase_regions.add(region)
+                pricing_keys = [
+                    k for k in ("price", "relativeDiscount", "absoluteDiscount", "free")
+                    if k in rc and rc[k] is not None
+                ]
+                if len(pricing_keys) == 0:
+                    raise ValueError(
+                        f"{p_label}.regionalConfigs[{r_idx}] ({region}) must set exactly one of: "
+                        "price, relativeDiscount, absoluteDiscount, or free."
+                    )
+                if len(pricing_keys) > 1:
+                    raise ValueError(
+                        f"{p_label}.regionalConfigs[{r_idx}] ({region}) sets mutually exclusive pricing fields "
+                        f"{pricing_keys}; choose exactly one of price, relativeDiscount, absoluteDiscount, or free."
+                    )
+                mode = pricing_keys[0]
+                if mode == "free":
+                    if not isinstance(rc["free"], dict):
+                        raise ValueError(f"{p_label}.regionalConfigs[{r_idx}] ({region}).free must be an object ({{}}).")
+                elif mode == "relativeDiscount":
+                    all_free = False
+                    _validate_relative_discount(
+                        rc["relativeDiscount"],
+                        f"{p_label}.regionalConfigs[{r_idx}] ({region}).relativeDiscount",
+                    )
+                elif mode == "price":
+                    all_free = False
+                    _validate_money(
+                        rc["price"],
+                        f"{p_label}.regionalConfigs[{r_idx}] ({region}).price",
+                        require_positive=True,
+                        zero_hint="For a free trial phase, use {'free': {}} instead of a 0 price.",
+                        expected_currency=_KNOWN_REGION_CURRENCIES.get(region),
+                        region_code=region,
+                    )
+                elif mode == "absoluteDiscount":
+                    all_free = False
+                    _validate_money(
+                        rc["absoluteDiscount"],
+                        f"{p_label}.regionalConfigs[{r_idx}] ({region}).absoluteDiscount",
+                        require_positive=True,
+                        expected_currency=_KNOWN_REGION_CURRENCIES.get(region),
+                        region_code=region,
+                    )
+
+            if offer_available_regions:
+                missing = sorted(offer_available_regions - seen_phase_regions)
+                if missing:
+                    sample = ", ".join(missing[:10]) + ("..." if len(missing) > 10 else "")
+                    raise ValueError(
+                        f"{p_label}.regionalConfigs is missing pricing configs for regions enabled in "
+                        f"offer.regionalConfigs: [{sample}]."
+                    )
+
+        orc = phase.get("otherRegionsConfig")
+        if orc is not None:
+            if not isinstance(orc, dict):
+                raise ValueError(f"{p_label}.otherRegionsConfig must be an object.")
+            if "price" in orc and "otherRegionsPrices" not in orc:
+                raise ValueError(
+                    f"{p_label}.otherRegionsConfig uses 'otherRegionsPrices' ({{'usdPrice': ..., 'eurPrice': ...}}), not 'price'."
+                )
+            if "absoluteDiscount" in orc and "absoluteDiscounts" not in orc:
+                raise ValueError(
+                    f"{p_label}.otherRegionsConfig uses 'absoluteDiscounts' ({{'usdPrice': ..., 'eurPrice': ...}}), "
+                    "not 'absoluteDiscount'."
+                )
+            if ("usdPrice" in orc or "eurPrice" in orc) and "otherRegionsPrices" not in orc and "absoluteDiscounts" not in orc:
+                raise ValueError(
+                    f"{p_label}.otherRegionsConfig must wrap usdPrice/eurPrice inside 'otherRegionsPrices' or "
+                    "'absoluteDiscounts' (unlike basePlan.otherRegionsConfig)."
+                )
+            if orc:
+                orc_keys = [
+                    k for k in ("otherRegionsPrices", "relativeDiscount", "absoluteDiscounts", "free")
+                    if k in orc and orc[k] is not None
+                ]
+                if len(orc_keys) > 1:
+                    raise ValueError(
+                        f"{p_label}.otherRegionsConfig sets mutually exclusive pricing fields {orc_keys}; "
+                        "choose at most one of otherRegionsPrices, relativeDiscount, absoluteDiscounts, or free."
+                    )
+                if "relativeDiscount" in orc_keys:
+                    all_free = False
+                    _validate_relative_discount(orc["relativeDiscount"], f"{p_label}.otherRegionsConfig.relativeDiscount")
+                elif "free" in orc_keys:
+                    if not isinstance(orc["free"], dict):
+                        raise ValueError(f"{p_label}.otherRegionsConfig.free must be an object ({{}}).")
+                    if not has_any_pricing:
+                        all_free = True
+                elif "otherRegionsPrices" in orc_keys or "absoluteDiscounts" in orc_keys:
+                    all_free = False
+                    k = orc_keys[0]
+                    sub = orc[k]
+                    if not isinstance(sub, dict):
+                        raise ValueError(f"{p_label}.otherRegionsConfig.{k} must be an object ({{usdPrice, eurPrice}}).")
+                    if sub.get("usdPrice") is None and sub.get("eurPrice") is None:
+                        raise ValueError(f"{p_label}.otherRegionsConfig.{k} must include usdPrice and/or eurPrice.")
+                    if sub.get("usdPrice") is not None:
+                        _validate_money(
+                            sub["usdPrice"],
+                            f"{p_label}.otherRegionsConfig.{k}.usdPrice",
+                            require_positive=True,
+                            expected_currency="USD",
+                        )
+                    if sub.get("eurPrice") is not None:
+                        _validate_money(
+                            sub["eurPrice"],
+                            f"{p_label}.otherRegionsConfig.{k}.eurPrice",
+                            require_positive=True,
+                            expected_currency="EUR",
+                        )
+
+        if all_free and dur:
+            dm = _ISO_DAYS_ONLY_RE.fullmatch(dur)
+            if dm and int(dm.group(1)) < 3:
+                raise ValueError(
+                    f"{p_label}: Google Play free trial duration '{dur}' must be at least 3 days (e.g. P3D or P7D)."
+                )
 
 
 def _extract_service_account_json() -> dict[str, Any] | None:
@@ -666,12 +1242,172 @@ def _delete_edit_quietly(package_name: str, edit_id: str, token: str) -> None:
         pass
 
 
-def _commit_edit(package_name: str, edit_id: str, token: str, changes_not_sent_for_review: bool = False) -> dict[str, Any]:
+def _extract_http_error_body(exc: urllib.error.HTTPError) -> str:
+    cached = getattr(exc, "_signet_body_text", None)
+    if cached is not None:
+        return str(cached)
+    try:
+        raw = exc.read()
+    except Exception:
+        raw = b""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw or "")
+    try:
+        setattr(exc, "_signet_body_text", text)
+    except Exception:
+        pass
+    return text
+
+
+def _is_changes_not_sent_for_review_forbidden_error(detail: str) -> bool:
+    low = detail.lower()
+    return (
+        "changesnotsentforreview" in low
+        and "cannot be sent for review automatically" not in low
+        and ("must not be set" in low or "sent for review automatically" in low)
+    )
+
+
+def _is_changes_not_sent_for_review_required_error(detail: str) -> bool:
+    low = detail.lower()
+    return "changesnotsentforreview" in low and (
+        "cannot be sent for review automatically" in low
+        or "set the query parameter changesnotsentforreview to true" in low
+        or "changesnotsentforreview to true" in low
+    )
+
+
+def _build_http_400_hint(tool_name: str, detail: str) -> str:
+    if _is_changes_not_sent_for_review_forbidden_error(detail):
+        return (
+            "Google Play sends changes for review automatically for this app and rejects "
+            "changesNotSentForReview=true. Retry without changes_not_sent_for_review "
+            "(or for track releases, use status='draft' to stage without submitting for review)."
+        )
+    if _is_changes_not_sent_for_review_required_error(detail):
+        return (
+            "This app's Play Console review state requires staging without automatic review. "
+            "Retry with changes_not_sent_for_review=true (or omit it to auto-stage), then submit "
+            "for review in Google Play Console."
+        )
+
+    low = detail.lower()
+    if tool_name == "convert_region_prices":
+        return (
+            "Pass a strictly positive price in a Google Play-supported merchant base currency "
+            "(prefer USD, GBP, or EUR) at or above Google Play's minimum price floor (typically >= 0.50 USD "
+            "equivalent). Do not convert tiny pro-rata discounted amounts below the floor—use relativeDiscount "
+            "on offers instead. Copy the returned convertedRegionPrices (which use USD for regions like AR), "
+            "convertedOtherRegionsPrice, and regionVersion.version into subscription/offer payloads."
+        )
+
+    if tool_name in ("upsert_subscription", "upsert_subscription_offer"):
+        hints: list[str] = []
+        currency_hit = (
+            any(kw in low for kw in ("currency", "region", "country", "regionsversion"))
+            or bool(re.search(r"\b(ars|usd|eur)\b", low))
+        )
+        prorata_hit = any(
+            kw in low
+            for kw in (
+                "pro-rata",
+                "prorata",
+                "prorated",
+                "offer",
+                "phase",
+                "discount",
+                "base plan",
+                "baseplan",
+                "minimum",
+                "maximum",
+                "lower",
+                "higher",
+                "exceed",
+                "price",
+            )
+        )
+        if currency_hit:
+            hints.append(
+                "Regional currency or regionsVersion mismatch: several Google Play regions (such as AR, EC, PA, SV) "
+                "require USD rather than local currency. Call convert_region_prices first, copy "
+                "convertedRegionPrices[region].price verbatim into regionalConfigs and convertedOtherRegionsPrice "
+                "into otherRegionsConfig, and pass the returned regionVersion.version as regions_version."
+            )
+        if tool_name == "upsert_subscription_offer" and prorata_hit:
+            hints.append(
+                "Offer phase pricing constraint: Google Play requires every paid offer phase price to be strictly "
+                "below the parent base plan's pro-rata price for the phase duration "
+                "(base_plan_price * phase_duration / billing_period) and at or above each region's minimum price floor. "
+                "Converted fixed prices can round above the pro-rata cap or below regional floors—prefer "
+                "relativeDiscount (strictly 0 < x < 1, e.g. 0.1 for 10% off) for percentage discounts, or "
+                "{'free': {}} for free trials (min 3 days)."
+            )
+        elif tool_name == "upsert_subscription" and prorata_hit and not currency_hit:
+            hints.append(
+                "Base plan pricing constraint: each regional price must be within Google Play's per-region min/max "
+                "bounds and consistent with any existing active offers (lowering a base plan below an active offer's "
+                "pro-rata price is rejected until offers are updated first)."
+            )
+        if not hints:
+            if tool_name == "upsert_subscription":
+                hints.append(
+                    "Verify regional currencies match Google Play's requirements via convert_region_prices "
+                    "(notably AR expects USD, not ARS), regions_version matches regionVersion.version, and all "
+                    "Money prices use strictly positive whole units + nanos."
+                )
+            else:
+                hints.append(
+                    "Verify 1–2 offer phases, mutually exclusive phase pricing (price, relativeDiscount in (0,1), "
+                    "absoluteDiscount, or free), exact Google Play regional currencies (e.g. AR expects USD), and "
+                    "that paid phase prices stay strictly below the base plan's pro-rata price and above regional floors."
+                )
+        return " ".join(hints)
+
+    return ""
+
+
+def _commit_edit(
+    package_name: str,
+    edit_id: str,
+    token: str,
+    changes_not_sent_for_review: bool | None = None,
+    *,
+    auto_omit_if_forbidden: bool = False,
+) -> dict[str, Any]:
     pkg = urllib.parse.quote(package_name, safe="")
     eid = urllib.parse.quote(edit_id, safe="")
     _api_request("POST", f"/applications/{pkg}/edits/{eid}:validate", body={}, token=token)
-    q = {"changesNotSentForReview": True} if changes_not_sent_for_review else None
-    return _api_request("POST", f"/applications/{pkg}/edits/{eid}:commit", query=q, body={}, token=token)
+    commit_path = f"/applications/{pkg}/edits/{eid}:commit"
+    send_flag = changes_not_sent_for_review is True
+    q = {"changesNotSentForReview": True} if send_flag else None
+    try:
+        return _api_request("POST", commit_path, query=q, body={}, token=token)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 400:
+            raise
+        detail = _extract_http_error_body(exc)
+        if send_flag and _is_changes_not_sent_for_review_forbidden_error(detail):
+            if auto_omit_if_forbidden:
+                return _api_request("POST", commit_path, query=None, body={}, token=token)
+            raise _GooglePlayHTTPError(
+                400,
+                detail,
+                hint=_build_http_400_hint("commit_edit", detail),
+            ) from exc
+        if not send_flag and _is_changes_not_sent_for_review_required_error(detail):
+            if changes_not_sent_for_review is None:
+                return _api_request(
+                    "POST",
+                    commit_path,
+                    query={"changesNotSentForReview": True},
+                    body={},
+                    token=token,
+                )
+            raise _GooglePlayHTTPError(
+                400,
+                detail,
+                hint=_build_http_400_hint("commit_edit", detail),
+            ) from exc
+        raise
 
 
 def _build_release_object(
@@ -749,7 +1485,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 _delete_edit_quietly(pkg, edit_id, token)
 
         elif name == "list_subscriptions":
-            show_archived = bool(args.get("show_archived", False))
+            show_archived = _parse_optional_bool(args.get("show_archived"), "show_archived") is True
             page_size = max(1, min(int(args.get("page_size") or 100), 1000))
             items: list[dict[str, Any]] = []
             page_token = ""
@@ -802,14 +1538,15 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         elif name == "convert_region_prices":
             currency = str(args.get("currency_code") or "").strip().upper()
-            if not re.fullmatch(r"[A-Z]{3}", currency):
-                raise ValueError("currency_code must be a 3-letter ISO 4217 code (e.g. GBP).")
-            units = str(args.get("units")).strip()
-            if not re.fullmatch(r"\d+", units):
-                raise ValueError("units must be a non-negative integer string.")
-            nanos = int(args.get("nanos") or 0)
-            if not (0 <= nanos < 1_000_000_000):
-                raise ValueError("nanos must be between 0 and 999999999.")
+            if not _CURRENCY_CODE_RE.fullmatch(currency):
+                raise ValueError("currency_code must be a 3-letter ISO 4217 code (e.g. GBP, USD, EUR).")
+            units, units_int = _parse_money_units(args.get("units"), "units", required=True)
+            nanos = _parse_money_nanos(args.get("nanos"), "nanos")
+            if units_int == 0 and nanos == 0:
+                raise ValueError(
+                    "convert_region_prices requires a strictly positive price (units > 0 or nanos > 0); "
+                    "for free offer phases use {'free': {}} instead."
+                )
             data = _api_request(
                 "POST",
                 f"/applications/{pkg_q}/pricing:convertRegionPrices",
@@ -845,6 +1582,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             aab_bytes = aab_path.read_bytes()
             if len(aab_bytes) < 4 or aab_bytes[:2] != b"PK":
                 raise ValueError("aab_path does not appear to be a valid ZIP/AAB archive.")
+            cnr = _parse_optional_bool(args.get("changes_not_sent_for_review"), "changes_not_sent_for_review")
 
             edit_id = _open_edit(pkg, token)
             try:
@@ -882,7 +1620,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     pkg,
                     edit_id,
                     token,
-                    changes_not_sent_for_review=bool(args.get("changes_not_sent_for_review", False)),
+                    changes_not_sent_for_review=cnr,
                 )
                 data = {
                     "package_name": pkg,
@@ -906,6 +1644,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 release_notes=args.get("release_notes"),
                 user_fraction=args.get("user_fraction"),
             )
+            cnr = _parse_optional_bool(args.get("changes_not_sent_for_review"), "changes_not_sent_for_review")
             edit_id = _open_edit(pkg, token)
             try:
                 track_res = _api_request(
@@ -918,7 +1657,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     pkg,
                     edit_id,
                     token,
-                    changes_not_sent_for_review=bool(args.get("changes_not_sent_for_review", False)),
+                    changes_not_sent_for_review=cnr,
                 )
                 data = {"package_name": pkg, "track": track_res, "commit": commit_res}
             except Exception:
@@ -928,6 +1667,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         elif name == "update_testers":
             track = _validate_id(args.get("track"), "track")
             groups = [str(g).strip() for g in (args.get("google_groups") or []) if str(g).strip()]
+            cnr = _parse_optional_bool(args.get("changes_not_sent_for_review"), "changes_not_sent_for_review")
             edit_id = _open_edit(pkg, token)
             try:
                 testers_res = _api_request(
@@ -940,7 +1680,8 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     pkg,
                     edit_id,
                     token,
-                    changes_not_sent_for_review=bool(args.get("changes_not_sent_for_review", False)),
+                    changes_not_sent_for_review=cnr,
+                    auto_omit_if_forbidden=True,
                 )
                 data = {"package_name": pkg, "track": track, "testers": testers_res, "commit": commit_res}
             except Exception:
@@ -951,12 +1692,20 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             product_id = _validate_id(args.get("product_id"), "product_id")
             if "." in product_id:
                 raise ValueError("Google Play subscription product_id cannot contain dots (use underscores, e.g. rack_pro).")
-            sub_body = dict(args.get("subscription") or {})
+            raw_sub = args.get("subscription")
+            if raw_sub is None:
+                sub_body: dict[str, Any] = {}
+            elif isinstance(raw_sub, dict):
+                sub_body = dict(raw_sub)
+            else:
+                raise ValueError("subscription must be a JSON object.")
+            _validate_subscription_payload(pkg, product_id, sub_body)
             sub_body.setdefault("packageName", pkg)
             sub_body.setdefault("productId", product_id)
-            regions_version = str(args.get("regions_version") or DEFAULT_REGIONS_VERSION).strip()
+            regions_version = _validate_regions_version(args.get("regions_version"))
             update_mask = str(args.get("update_mask") or "listings,basePlans,taxAndComplianceSettings").strip()
-            allow_missing = bool(args.get("allow_missing", True))
+            allow_missing_parsed = _parse_optional_bool(args.get("allow_missing"), "allow_missing")
+            allow_missing = True if allow_missing_parsed is None else allow_missing_parsed
             q: dict[str, Any] = {
                 "regionsVersion.version": regions_version,
                 "updateMask": update_mask,
@@ -989,14 +1738,22 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             product_id = _validate_id(args.get("product_id"), "product_id")
             base_plan_id = _validate_id(args.get("base_plan_id"), "base_plan_id")
             offer_id = _validate_id(args.get("offer_id"), "offer_id")
-            offer_body = dict(args.get("offer") or {})
+            raw_offer = args.get("offer")
+            if raw_offer is None:
+                offer_body: dict[str, Any] = {}
+            elif isinstance(raw_offer, dict):
+                offer_body = dict(raw_offer)
+            else:
+                raise ValueError("offer must be a JSON object.")
+            _validate_offer_payload(pkg, product_id, base_plan_id, offer_id, offer_body)
             offer_body.setdefault("packageName", pkg)
             offer_body.setdefault("productId", product_id)
             offer_body.setdefault("basePlanId", base_plan_id)
             offer_body.setdefault("offerId", offer_id)
-            regions_version = str(args.get("regions_version") or DEFAULT_REGIONS_VERSION).strip()
+            regions_version = _validate_regions_version(args.get("regions_version"))
             update_mask = str(args.get("update_mask") or "phases,targeting,offerTags,regionalConfigs,otherRegionsConfig").strip()
-            allow_missing = bool(args.get("allow_missing", True))
+            allow_missing_parsed = _parse_optional_bool(args.get("allow_missing"), "allow_missing")
+            allow_missing = True if allow_missing_parsed is None else allow_missing_parsed
             q = {
                 "regionsVersion.version": regions_version,
                 "updateMask": update_mask,
@@ -1056,6 +1813,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     payload[dst_key] = str(args[src_key]).strip()
             if not payload:
                 raise ValueError("Provide at least one detail field to update.")
+            cnr = _parse_optional_bool(args.get("changes_not_sent_for_review"), "changes_not_sent_for_review")
             edit_id = _open_edit(pkg, token)
             try:
                 details_res = _api_request(
@@ -1068,7 +1826,8 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     pkg,
                     edit_id,
                     token,
-                    changes_not_sent_for_review=bool(args.get("changes_not_sent_for_review", False)),
+                    changes_not_sent_for_review=cnr,
+                    auto_omit_if_forbidden=True,
                 )
                 data = {"package_name": pkg, "details": details_res, "commit": commit_res}
             except Exception:
@@ -1085,6 +1844,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
             if args.get("video"):
                 payload["video"] = str(args["video"]).strip()
+            cnr = _parse_optional_bool(args.get("changes_not_sent_for_review"), "changes_not_sent_for_review")
             edit_id = _open_edit(pkg, token)
             try:
                 listing_res = _api_request(
@@ -1097,7 +1857,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     pkg,
                     edit_id,
                     token,
-                    changes_not_sent_for_review=bool(args.get("changes_not_sent_for_review", False)),
+                    changes_not_sent_for_review=cnr,
                 )
                 data = {"package_name": pkg, "listing": listing_res, "commit": commit_res}
             except Exception:
@@ -1108,9 +1868,20 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"isError": True, "content": [{"type": "text", "text": f"Unknown Google Play tool: {name}"}]}
 
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=True)}]}
+    except _GooglePlayHTTPError as exc:
+        detail = _scrub(exc.detail[:800], secrets)
+        hint = exc.hint or (_build_http_400_hint(name, detail) if exc.code == 400 else "")
+        msg = f"Google Play HTTP {exc.code}: {detail}"
+        if hint:
+            msg = f"{msg}\nHint: {hint}"
+        return {"isError": True, "content": [{"type": "text", "text": msg}]}
     except urllib.error.HTTPError as exc:
-        detail = _scrub(exc.read().decode("utf-8", errors="replace")[:800], secrets)
-        return {"isError": True, "content": [{"type": "text", "text": f"Google Play HTTP {exc.code}: {detail}"}]}
+        detail = _scrub(_extract_http_error_body(exc)[:800], secrets)
+        hint = _build_http_400_hint(name, detail) if exc.code == 400 else ""
+        msg = f"Google Play HTTP {exc.code}: {detail}"
+        if hint:
+            msg = f"{msg}\nHint: {hint}"
+        return {"isError": True, "content": [{"type": "text", "text": msg}]}
     except Exception as exc:
         return {"isError": True, "content": [{"type": "text", "text": f"Google Play error: {_scrub(str(exc), secrets)}"}]}
 
