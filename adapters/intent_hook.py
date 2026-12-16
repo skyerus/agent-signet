@@ -97,7 +97,12 @@ def _read_codex_session_source(transcript_path: str, session_id: str) -> tuple[s
             return "", ""
         raw_src = meta.get("source")
         if isinstance(raw_src, dict):
-            src = "subagent" if ("subAgent" in raw_src or "subagent" in raw_src) else ""
+            if "subAgent" in raw_src or "subagent" in raw_src:
+                src = "subagent"
+            elif "custom" in raw_src:
+                src = str(raw_src.get("custom") or "").strip().lower()
+            else:
+                src = "subagent"
         else:
             src = str(raw_src or "").strip().lower()
         return str(meta.get("thread_source") or "").strip().lower(), src
@@ -195,7 +200,7 @@ def process_event(
     has_host_key: bool = True,
 ) -> dict[str, Any]:
     """Handle one Codex or Antigravity lifecycle event. Returns status dict."""
-    event = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip()
+    event = str(payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("event") or "").strip()
     harness = _env("SIGNET_HARNESS", "AGENT_HUB_HARNESS").lower()
     if not harness:
         harness = "antigravity" if ("hookEventName" in payload or "conversationId" in payload) else "codex"
@@ -208,7 +213,7 @@ def process_event(
     if not session_id:
         return {"skipped": "missing_session_id"}
 
-    if event == "Stop":
+    if event in ("Stop", "TurnEnd", "turn_end"):
         if not has_host_key or not token:
             return {"skipped": "no_hub_signer"}
         return _post_signed(hub_url, "/v1/intent/close-turn", token, {"session_id": session_id, "turn_id": turn_id})
@@ -362,7 +367,10 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("SIGNET_DISABLED") == "1" or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1":
         print("{}")
         return 0
-    has_host_key = bool(os.environ.get("SIGNET_HOST_KEY_FILE"))
+    _ensure_src_path()
+    from agent_signet.host_auth import has_host_key as _has_host_key
+
+    has_host_key = _has_host_key()
     guard_url = _env("SIGNET_GUARD_URL")
     if not has_host_key and not guard_url:
         print("{}")
