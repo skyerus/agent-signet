@@ -44,7 +44,16 @@ class _FastGuardHTTPServer(ThreadingHTTPServer):
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
 from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber
-from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
+from .browser import (
+    BrowserJudgeEngine,
+    BrowserObservationStore,
+    _extract_cua_json_text,
+    is_browser_tool,
+    normalize_browser_action,
+    parse_a11y_snapshot,
+    parse_cua_observation,
+    parse_pages_list,
+)
 from .leases import ImageBlobCache
 from .token_store import resolve_agent_token
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
@@ -1406,9 +1415,40 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
             screenshot_mime = str(obs_payload.get("screenshot_mime") or "")
             width = int(obs_payload.get("width") or 0)
             height = int(obs_payload.get("height") or 0)
+            snapshot_id = str(obs_payload.get("snapshot_id") or "").strip()
+            is_diff = bool(obs_payload.get("is_diff"))
+            removed_indices = obs_payload.get("removed_indices") if isinstance(obs_payload.get("removed_indices"), list) else None
+            reindexed = bool(obs_payload.get("reindexed"))
+
+            # Support chronological CUA observation chains (e.g. base full snapshot followed by `since` diff)
+            cua_batch = obs_payload.get("cua_observations")
+            last_obs = None
+            if isinstance(cua_batch, list) and cua_batch:
+                for raw_item in cua_batch:
+                    parsed_item = parse_cua_observation(raw_item)
+                    if not parsed_item:
+                        continue
+                    item_pid = str(parsed_item.get("page_id") or page_id or "default")
+                    last_obs = engine.browser.observations.record(
+                        scope_key,
+                        page_id=item_pid,
+                        url=str(parsed_item.get("url") or ""),
+                        title=str(parsed_item.get("title") or ""),
+                        elements=parsed_item.get("elements"),
+                        screenshot_b64=str(parsed_item.get("screenshot_b64") or ""),
+                        screenshot_mime=str(parsed_item.get("screenshot_mime") or ""),
+                        width=int(parsed_item.get("width") or 0),
+                        height=int(parsed_item.get("height") or 0),
+                        snapshot_id=str(parsed_item.get("snapshot_id") or ""),
+                        is_diff=bool(parsed_item.get("is_diff")),
+                        removed_indices=parsed_item.get("removed_indices"),
+                        reindexed=bool(parsed_item.get("reindexed")),
+                    )
+                    if page_id == "default" and item_pid != "default":
+                        page_id = item_pid
 
             cua_raw = obs_payload.get("cua_observation")
-            if cua_raw is None and isinstance(obs_payload.get("snapshot_text"), str) and obs_payload["snapshot_text"].lstrip().startswith("{"):
+            if cua_raw is None and isinstance(obs_payload.get("snapshot_text"), str) and _extract_cua_json_text(obs_payload["snapshot_text"]):
                 cua_raw = obs_payload["snapshot_text"]
             if cua_raw:
                 parsed_cua = parse_cua_observation(cua_raw)
@@ -1418,6 +1458,10 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     url = url or str(parsed_cua.get("url") or "")
                     title = title or str(parsed_cua.get("title") or "")
                     elements = elements or parsed_cua.get("elements")
+                    snapshot_id = snapshot_id or str(parsed_cua.get("snapshot_id") or "")
+                    is_diff = is_diff or bool(parsed_cua.get("is_diff"))
+                    removed_indices = removed_indices or parsed_cua.get("removed_indices")
+                    reindexed = reindexed or bool(parsed_cua.get("reindexed"))
                     if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
                         screenshot_b64 = str(parsed_cua["screenshot_b64"])
                         screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
@@ -1426,13 +1470,17 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     if not height and parsed_cua.get("height"):
                         height = int(parsed_cua["height"])
 
-            if isinstance(obs_payload.get("snapshot_text"), str) and obs_payload["snapshot_text"].strip() and not elements:
+            if isinstance(obs_payload.get("snapshot_text"), str) and obs_payload["snapshot_text"].strip() and not elements and not is_diff:
                 s_url, s_title, s_els = parse_a11y_snapshot(obs_payload["snapshot_text"])
                 url = url or s_url
                 title = title or s_title
                 elements = elements or s_els
             if isinstance(obs_payload.get("pages_text"), str) and obs_payload["pages_text"].strip():
                 pages = pages or parse_pages_list(obs_payload["pages_text"])
+
+            if last_obs is not None and not (url or title or elements or pages or screenshot_b64 or snapshot_id or is_diff):
+                return last_obs
+
             return engine.browser.observations.record(
                 scope_key,
                 page_id=page_id,
@@ -1444,6 +1492,10 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                 screenshot_mime=screenshot_mime,
                 width=width,
                 height=height,
+                snapshot_id=snapshot_id,
+                is_diff=is_diff,
+                removed_indices=removed_indices,
+                reindexed=reindexed,
             )
 
         def do_POST(self) -> None:  # noqa: N802
@@ -1548,19 +1600,43 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                 conv_id_req = str(body.get("conversation_id") or "")
                 browser_obs_payload = body.get("browser_observation")
                 if is_browser_tool(tool_name) and isinstance(browser_obs_payload, dict) and browser_obs_payload:
-                    from .browser import normalize_browser_action
-
+                    scope_probe = conv_id_req or "default"
                     env_probe = normalize_browser_action(tool_name, tool_args)
-                    existing_obs = engine.browser.observations.get(conv_id_req or "default", env_probe.page_id)
-                    existing_page = engine.browser.observations.get_page_info(conv_id_req or "default", env_probe.page_id)
+                    existing_obs = engine.browser.observations.get(
+                        scope_probe,
+                        env_probe.page_id,
+                        target_uids=env_probe.uids,
+                    )
+                    eff_pid = existing_obs.page_id if (existing_obs is not None and env_probe.page_id == "default") else env_probe.page_id
+                    existing_page = engine.browser.observations.get_page_info(scope_probe, eff_pid)
                     has_url = bool((existing_obs and existing_obs.url) or existing_page.get("url"))
                     has_title = bool(existing_obs and existing_obs.title)
-                    has_all_uids = bool(
+                    resolved_els = [
+                        BrowserObservationStore._resolve_element_in_obs(existing_obs, u)
+                        for u in env_probe.uids
+                    ]
+                    has_all_uids = bool(not env_probe.uids or all(el is not None for el in resolved_els))
+                    has_all_labels = bool(
                         not env_probe.uids
-                        or (existing_obs and existing_obs.elements and all(u in existing_obs.elements for u in env_probe.uids))
+                        or all(
+                            el is not None and bool(str(el.get("name") or el.get("aria_label") or el.get("url") or "").strip())
+                            for el in resolved_els
+                        )
                     )
-                    if not (has_url and has_title and has_all_uids):
-                        self._ingest_browser_observation(browser_obs_payload, default_scope=conv_id_req or "default")
+                    now_probe = time.time()
+                    has_fresh_shot = bool(
+                        existing_obs
+                        and existing_obs.screenshot_b64
+                        and (now_probe - existing_obs.captured_at) <= engine.browser.screenshot_max_age_seconds
+                    )
+                    payload_has_shot = bool(
+                        browser_obs_payload.get("screenshot_b64")
+                        or browser_obs_payload.get("cua_observation")
+                        or browser_obs_payload.get("cua_observations")
+                    )
+                    needs_shot = bool((env_probe.coordinate is not None or not has_all_labels) and not has_fresh_shot and payload_has_shot)
+                    if not (has_url and has_title and has_all_uids and has_all_labels) or needs_shot:
+                        self._ingest_browser_observation(browser_obs_payload, default_scope=scope_probe)
                 result = engine.evaluate(
                     tool_name=tool_name,
                     tool_args=tool_args,
