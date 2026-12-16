@@ -309,6 +309,286 @@ class TestHostAuth(unittest.TestCase):
         self.assertEqual(decisions, ["allow"])
         self.assertEqual(self.ctx.store.list_escalations(), [])
 
+    @unittest.skipUnless(os.environ.get("SIGNET_TEST_CODEX") == "1", "requires installed Codex with Code Mode")
+    def test_installed_codex_yielded_exec_cell_reaches_auto_judge(self):
+        from codex_fixture import run_codex
+
+        output = run_codex(INTENT, CODE, self.url, self.token, self.key, yield_delay_ms=150)
+        self.assertIn("sent_1", output)
+        decisions = [
+            row["decision"] for row in self.ctx.store.list_audit() if row["tier"].startswith("alignment_judge:")
+        ]
+        self.assertEqual(decisions, ["allow"])
+        self.assertEqual(self.ctx.store.list_escalations(), [])
+
+    def test_yielded_codex_exec_cell_stays_open_until_wait_finishes(self):
+        def append(path: Path, kind: str, payload: dict):
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": kind, "payload": payload}) + "\n")
+
+        # 1. String yield output ("Script running with cell ID 158\nWall time 1.0 seconds\nOutput:\n")
+        meta, path = self.codex_call(session="01a26bc3-a7ee-7161-967c-574b4b820e81")
+        append(
+            path,
+            "response_item",
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "outer",
+                "output": "Script running with cell ID 158\nWall time 1.0 seconds\nOutput:\n",
+            },
+        )
+        with patch.object(self.ctx.judge, "evaluate", wraps=self.ctx.judge.evaluate) as judge:
+            res = self.bridge({"code": CODE}, meta=meta)
+            self.assertFalse(res.get("isError"), res)
+            self.assertEqual(judge.call_args.kwargs["user_messages"], [INTENT])
+
+        # 2. List yield output with colon cell ID ("g6:106"), repeated yielding wait, and unrelated wait closing
+        meta2, path2 = self.codex_call(session="01a26bc3-a7ee-7161-967c-574b4b820e82")
+        append(
+            path2,
+            "response_item",
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "outer",
+                "output": [
+                    {"type": "input_text", "text": "Script running with cell ID g6:106\nWall time 3.5 seconds\nOutput:\n"},
+                    {"type": "input_text", "text": "partial output"},
+                ],
+            },
+        )
+        # An unrelated background cell completing via wait must NOT close cell g6:106
+        append(
+            path2,
+            "response_item",
+            {"type": "function_call", "call_id": "w_other", "name": "wait", "arguments": json.dumps({"cell_id": "999"})},
+        )
+        append(
+            path2,
+            "response_item",
+            {
+                "type": "function_call_output",
+                "call_id": "w_other",
+                "output": "Script completed\nWall time 0.1 seconds\nOutput:\n",
+            },
+        )
+        # A wait on cell g6:106 that yields again keeps cell g6:106 open
+        append(
+            path2,
+            "response_item",
+            {
+                "type": "function_call",
+                "call_id": "w_1",
+                "name": "wait",
+                "arguments": json.dumps({"cell_id": "g6:106", "yield_time_ms": 5000}),
+            },
+        )
+        append(
+            path2,
+            "response_item",
+            {
+                "type": "function_call_output",
+                "call_id": "w_1",
+                "output": [{"type": "input_text", "text": "Script running with cell ID g6:106\nWall time 5.0 seconds\nOutput:\n"}],
+            },
+        )
+        with patch.object(self.ctx.judge, "evaluate", wraps=self.ctx.judge.evaluate) as judge:
+            res = self.bridge({"code": CODE}, meta=meta2)
+            self.assertFalse(res.get("isError"), res)
+            self.assertEqual(judge.call_args.kwargs["user_messages"], [INTENT])
+
+        # 3. Once wait reports Script completed / Script failed / Script terminated, cell is closed
+        for end_text in (
+            "Script completed\nWall time 0.0 seconds\nOutput:\n",
+            "Script failed\nWall time 0.2 seconds\nOutput:\n",
+            "Script terminated\nWall time 0.0 seconds\nOutput:\n",
+        ):
+            with self.subTest(end_text=end_text.splitlines()[0]):
+                m_end, p_end = self.codex_call(session="01a26bc3-a7ee-7161-967c-574b4b820e83")
+                m_end["callId"] = f"exec-end-{abs(hash(end_text)) % 10000}"
+                append(
+                    p_end,
+                    "response_item",
+                    {
+                        "type": "custom_tool_call_output",
+                        "call_id": "outer",
+                        "output": "Script running with cell ID 158\nWall time 1.0 seconds\nOutput:\n",
+                    },
+                )
+                append(
+                    p_end,
+                    "response_item",
+                    {"type": "function_call", "call_id": "w_end", "name": "wait", "arguments": json.dumps({"cell_id": "158"})},
+                )
+                append(
+                    p_end,
+                    "response_item",
+                    {
+                        "type": "function_call_output",
+                        "call_id": "w_end",
+                        "output": [{"type": "input_text", "text": end_text}],
+                    },
+                )
+                with patch.object(self.ctx.judge, "evaluate", side_effect=AssertionError("cell already closed")):
+                    self.assertTrue(self.bridge({"code": CODE}, meta=m_end)["isError"])
+
+    def test_yielded_codex_exec_cell_rejects_spoofing_replay_and_post_yield_closure(self):
+        def append(path: Path, kind: str, payload: dict):
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": kind, "payload": payload}) + "\n")
+
+        with patch.object(self.ctx.judge, "evaluate", side_effect=AssertionError("unauthenticated intent")) as judge:
+            # 1. Script stdout spoofing "Script running with cell ID" inside a completed output
+            for spoof_out in (
+                "Script completed\nWall time 0.1 seconds\nOutput:\nScript running with cell ID 158\nWall time 1.0 seconds\nOutput:\n",
+                [
+                    {"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"},
+                    {"type": "input_text", "text": "Script running with cell ID 158\nWall time 1.0 seconds\nOutput:\n"},
+                ],
+            ):
+                m, p = self.codex_call(session="01a26bc3-a7ee-7161-967c-574b4b820e84")
+                append(p, "response_item", {"type": "custom_tool_call_output", "call_id": "outer", "output": spoof_out})
+                self.assertTrue(self.bridge({"code": CODE}, meta=m)["isError"])
+
+            # 2. Direct MCP function_call never yields even if its output mimics a running cell header
+            m_dir, p_dir = self.codex_call(session="01a26bc3-a7ee-7161-967c-574b4b820e85")
+            m_dir["callId"] = "call_direct_1"
+            lines = p_dir.read_text().splitlines()
+            lines[-1] = json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "mcp__agent_signet__signet_execute",
+                        "call_id": "call_direct_1",
+                        "id": m_dir["itemId"],
+                        "arguments": json.dumps({"code": CODE}),
+                    },
+                }
+            )
+            p_dir.write_text("\n".join(lines) + "\n")
+            append(
+                p_dir,
+                "response_item",
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_direct_1",
+                    "output": "Script running with cell ID 158\nWall time 1.0 seconds\nOutput:\n",
+                },
+            )
+            self.assertTrue(self.bridge({"code": CODE}, meta=m_dir)["isError"])
+
+            # 3. Completed McpToolCall item_completed for the exact callId closes that call while cell is yielded
+            m_done, p_done = self.codex_call(session="01a26bc3-a7ee-7161-967c-574b4b820e86")
+            append(
+                p_done,
+                "response_item",
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "outer",
+                    "output": "Script running with cell ID 158\nWall time 1.0 seconds\nOutput:\n",
+                },
+            )
+            append(
+                p_done,
+                "event_msg",
+                {
+                    "type": "item_completed",
+                    "thread_id": m_done["threadId"],
+                    "turn_id": "turn-1",
+                    "item": {"type": "McpToolCall", "id": m_done["callId"], "server": "agent-signet", "tool": "signet_execute"},
+                },
+            )
+            self.assertTrue(self.bridge({"code": CODE}, meta=m_done)["isError"])
+
+            # 4. Mid-turn UserMessage, malformed wait args, task_complete, or new turn while yielded all fail closed
+            for kind, payload in [
+                (
+                    "event_msg",
+                    {
+                        "type": "item_completed",
+                        "thread_id": "01a26bc3-a7ee-7161-967c-574b4b820e87",
+                        "turn_id": "turn-1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "Stop, cancel that"}]},
+                    },
+                ),
+                ("response_item", {"type": "function_call", "call_id": "w_bad", "name": "wait", "arguments": "{not-json"}),
+                ("event_msg", {"type": "task_complete", "turn_id": "turn-1"}),
+                ("turn_context", {"turn_id": "turn-2"}),
+            ]:
+                m_cl, p_cl = self.codex_call(session="01a26bc3-a7ee-7161-967c-574b4b820e87")
+                append(
+                    p_cl,
+                    "response_item",
+                    {
+                        "type": "custom_tool_call_output",
+                        "call_id": "outer",
+                        "output": "Script running with cell ID 158\nWall time 1.0 seconds\nOutput:\n",
+                    },
+                )
+                append(p_cl, kind, payload)
+                self.assertTrue(self.bridge({"code": CODE}, meta=m_cl)["isError"])
+
+            judge.assert_not_called()
+
+    def test_forked_codex_user_session_inherits_verified_parent_source(self):
+        from agent_signet.codex_intent import codex_registration
+
+        parent_sid = "01a26bc3-a7ee-7161-967c-574b4b820e91"
+        child_sid = "01a26bc3-a7ee-7161-967c-574b4b820e92"
+        sub_parent_sid = "01a26bc3-a7ee-7161-967c-574b4b820e93"
+        sub_child_sid = "01a26bc3-a7ee-7161-967c-574b4b820e94"
+        unforked_sid = "01a26bc3-a7ee-7161-967c-574b4b820e95"
+
+        # Verified user parent rollout
+        _, parent_path = self.codex_call(session=parent_sid)
+        # Forked child omits thread_source in session_meta (as Codex does on forked T3 threads)
+        child_meta, child_path = self.codex_call(session=child_sid)
+        child_lines = child_path.read_text().splitlines()
+        child_lines[0] = json.dumps(
+            {
+                "type": "session_meta",
+                "payload": {"id": child_sid, "source": "vscode", "forked_from_id": parent_sid},
+            }
+        )
+        child_path.write_text("\n".join(child_lines) + "\n")
+
+        # Subagent parent + child forked from subagent MUST be rejected
+        _, sub_parent_path = self.codex_call(session=sub_parent_sid)
+        sp_lines = sub_parent_path.read_text().splitlines()
+        sp_lines[0] = json.dumps(
+            {"type": "session_meta", "payload": {"id": sub_parent_sid, "source": "vscode", "thread_source": "subagent"}}
+        )
+        sub_parent_path.write_text("\n".join(sp_lines) + "\n")
+
+        sub_child_meta, sub_child_path = self.codex_call(session=sub_child_sid)
+        sc_lines = sub_child_path.read_text().splitlines()
+        sc_lines[0] = json.dumps(
+            {
+                "type": "session_meta",
+                "payload": {"id": sub_child_sid, "source": "vscode", "forked_from_id": sub_parent_sid},
+            }
+        )
+        sub_child_path.write_text("\n".join(sc_lines) + "\n")
+
+        # Unforked session missing thread_source MUST still be rejected
+        unforked_meta, unforked_path = self.codex_call(session=unforked_sid)
+        uf_lines = unforked_path.read_text().splitlines()
+        uf_lines[0] = json.dumps({"type": "session_meta", "payload": {"id": unforked_sid, "source": "vscode"}})
+        unforked_path.write_text("\n".join(uf_lines) + "\n")
+
+        with patch.dict(os.environ, CODEX_HOME=str(self.root / ".codex")):
+            reg_ok = codex_registration(child_meta, CODE)
+            self.assertIsNotNone(reg_ok)
+            self.assertEqual(reg_ok["user_messages"], [INTENT])
+            self.assertIsNone(codex_registration(sub_child_meta, CODE))
+            self.assertIsNone(codex_registration(unforked_meta, CODE))
+            # Fork pointing to a missing or malformed parent ID must also fail closed
+            child_lines[0] = json.dumps(
+                {"type": "session_meta", "payload": {"id": child_sid, "source": "vscode", "forked_from_id": "not-a-uuid"}}
+            )
+            child_path.write_text("\n".join(child_lines) + "\n")
+            self.assertIsNone(codex_registration(child_meta, CODE))
+
     def test_manual_hook_with_true_transcript_has_no_authority(self):
         out = self.hook(trusted=False)
         self.assertNotIn("updatedInput", out)

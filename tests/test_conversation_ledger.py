@@ -350,6 +350,57 @@ class TestConversationLedgerAndTiers(unittest.TestCase):
         self.assertEqual(json.loads(r_stop.stdout), {})
         self.assertIsNone(self.ctx.ledger.get_session_context("demo", "codex-s1", require_open_turn=True))
 
+        # TurnEnd via generic `event` field also closes turns, and unknown dict sources are rejected
+        p_submit2 = {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "codex-s2",
+            "turn_id": "t2",
+            "prompt": INTENT,
+        }
+        subprocess.run(
+            [sys.executable, str(ROOT / "adapters" / "intent_hook.py")],
+            input=json.dumps(p_submit2) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**env, "SIGNET_HARNESS": "codex"},
+        )
+        self.assertIsNotNone(self.ctx.ledger.get_session_context("demo", "codex-s2", require_open_turn=True))
+        subprocess.run(
+            [sys.executable, str(ROOT / "adapters" / "intent_hook.py")],
+            input=json.dumps({"event": "turn_end", "session_id": "codex-s2", "turn_id": "t2"}) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**env, "SIGNET_HARNESS": "codex"},
+        )
+        self.assertIsNone(self.ctx.ledger.get_session_context("demo", "codex-s2", require_open_turn=True))
+
+        # Unknown tagged dict source in Codex session_meta fails closed
+        bad_rollout = self.root / "bad_dict_source.jsonl"
+        bad_rollout.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "codex-s3", "thread_source": "user", "source": {"automated": True}}}) + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [sys.executable, str(ROOT / "adapters" / "intent_hook.py")],
+            input=json.dumps(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "codex-s3",
+                    "turn_id": "t3",
+                    "transcript_path": str(bad_rollout),
+                    "prompt": INTENT,
+                }
+            )
+            + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**env, "SIGNET_HARNESS": "codex"},
+        )
+        self.assertIsNone(self.ctx.ledger.get_session_context("demo", "codex-s3", require_open_turn=False))
+
     def test_host_key_pairing_claim_double_lock_single_use_and_cli_connect(self):
         import io
         from contextlib import redirect_stdout
