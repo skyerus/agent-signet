@@ -764,10 +764,16 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                             if peer_row is not None and not peer_row["enabled"]:
                                 continue
                         seen_scopes.add(uid)
+                        manifest = ctx.registry.get(u_integ) if u_integ else None
                         entry: dict[str, Any] = {
                             "scope": f"{u_integ}/{u_inst}",
                             "description": str(up.get("description") or ""),
                         }
+                        if manifest:
+                            if manifest.get("display_name"):
+                                entry["display_name"] = str(manifest["display_name"])
+                            if manifest.get("category"):
+                                entry["category"] = str(manifest["category"])
                         if u_integ == "peer" and u_inst in peers_by_id:
                             entry["peer_status"] = peers_by_id[u_inst]["status"]
                             entry["traits"] = list(peers_by_id[u_inst].get("traits") or [])
@@ -2915,6 +2921,25 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     uf_parts = [p for p in upstream_filter.split("__") if p]
                     if len(uf_parts) >= 2:
                         upstream_filter = f"{uf_parts[0]}/{uf_parts[1]}"
+                _uf_aliases = {
+                    "ig": "instagram",
+                    "insta": "instagram",
+                    "yt": "youtube",
+                    "gh": "github",
+                    "sb": "supabase",
+                    "gmail": "google-gmail",
+                    "gdrive": "google-drive",
+                    "gcal": "google-calendar",
+                    "gsc": "google-search-console",
+                    "ga4": "google-analytics",
+                }
+                if "/" in upstream_filter:
+                    _uf_i, _uf_inst = upstream_filter.split("/", 1)
+                    _uf_i = _uf_aliases.get(_uf_i.strip(), _uf_i.strip())
+                    _uf_inst = _uf_inst.strip()
+                    upstream_filter = _uf_i if _uf_inst in ("", "*") else f"{_uf_i}/{_uf_inst}"
+                elif upstream_filter in _uf_aliases:
+                    upstream_filter = _uf_aliases[upstream_filter]
                 force_refresh = bool(params.get("refresh") or params.get("force"))
                 disabled_peers = {p["id"] for p in ctx.store.list_peers() if not p["enabled"]}
                 granted_upstreams: list[dict[str, Any]] = []

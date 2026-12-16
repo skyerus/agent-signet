@@ -232,6 +232,204 @@ class TestCodeModeSearchDiversity(unittest.TestCase):
         self.assertEqual(sum("peer/macbook:" in ln for ln in tool_lines), 4)
         self.assertEqual(sum("peer/studio:" in ln for ln in tool_lines), 4)
 
+    def test_instagram_discovery_aliases_wildcards_toc_metadata_and_stale_cache_refresh(self):
+        from agent_signet.servers import instagram_mcp
+        from agent_signet.supabase_tools import SUPABASE_STORAGE_TOOL_SPECS
+
+        ig_rack = [
+            {
+                "name": f"instagram__rack__{t['name']}",
+                "description": f"[mcp:instagram/rack:{t['name']}] {t['description']}",
+                "inputSchema": t["inputSchema"],
+                "annotations": t["annotations"],
+            }
+            for t in instagram_mcp.TOOLS
+        ]
+        ig_dev = [
+            {
+                "name": f"instagram__dev__{t['name']}",
+                "description": f"[mcp:instagram/dev:{t['name']}] {t['description']}",
+                "inputSchema": t["inputSchema"],
+                "annotations": t["annotations"],
+            }
+            for t in instagram_mcp.TOOLS
+        ]
+        sb_storage = [
+            {
+                "name": f"supabase__sable-house__{t['name']}",
+                "description": f"[mcp:supabase/sable-house:{t['name']}] {t['description']}",
+                "inputSchema": t["inputSchema"],
+                "annotations": t["annotations"],
+            }
+            for t in SUPABASE_STORAGE_TOOL_SPECS
+        ]
+        gh_tools = _make_tools("github", "personal", ["list_repos", "get_me"])
+        all_tools = gh_tools + sb_storage + ig_rack + ig_dev
+
+        bridge = self._bridge()
+        # Populate /v1/toc metadata so handle/account descriptions & manifest display_name/category are indexed
+        with mock.patch.object(
+            bridge,
+            "_get",
+            return_value={
+                "accounts": [
+                    {
+                        "scope": "instagram/rack",
+                        "description": "RACK (@joinrack.app)",
+                        "display_name": "Instagram Graph API",
+                        "category": "social",
+                    },
+                    {
+                        "scope": "instagram/dev",
+                        "description": "Sable House Dev (@sable.devs)",
+                        "display_name": "Instagram Graph API",
+                        "category": "social",
+                    },
+                    {
+                        "scope": "supabase/sable-house",
+                        "description": "Supabase (Sable House)",
+                        "display_name": "Supabase",
+                        "category": "databases",
+                    },
+                ],
+                "peers": [],
+            },
+        ):
+            bridge.build_meta_tools()
+
+        with (
+            mock.patch.object(bridge, "fetch_peers", return_value=[]),
+            mock.patch.object(bridge, "fetch_downstream_tools", return_value=all_tools),
+            mock.patch.object(bridge, "_emit_telemetry"),
+        ):
+            # 1. Searching "instagram" returns tools across both Instagram accounts
+            res_ig = bridge.handle_search({"query": "instagram"})
+            txt_ig = res_ig["content"][0]["text"]
+            self.assertIn("instagram/rack:", txt_ig)
+            self.assertIn("instagram/dev:", txt_ig)
+
+            # 2. Alias query "ig" prioritizes instagram/* over incidental "signed" substring in storage_create_signed_url
+            res_alias = bridge.handle_search({"query": "ig", "limit": 6})
+            alias_lines = res_alias["content"][0]["text"].splitlines()[1:]
+            self.assertEqual(len(alias_lines), 6)
+            self.assertTrue(all("instagram/" in ln for ln in alias_lines), alias_lines)
+
+            # 3. Wildcard & alias integration filters ("instagram/*", "ig", "ig/rack", "insta")
+            for integ in ("instagram/*", "ig", "insta", "ig/rack"):
+                r = bridge.handle_search({"query": "", "integration": integ})
+                self.assertIn("instagram/rack:", r["content"][0]["text"], f"Missed integration={integ!r}")
+            r_rack_only = bridge.handle_search({"query": "", "integration": "ig/rack"})
+            self.assertNotIn("instagram/dev:", r_rack_only["content"][0]["text"])
+
+            # 4. Handle / TOC metadata discovery ("sable.devs", "joinrack.app", "social")
+            r_handle = bridge.handle_search({"query": "sable.devs"})
+            self.assertIn("instagram/dev:", r_handle["content"][0]["text"])
+            self.assertNotIn("instagram/rack:", r_handle["content"][0]["text"])
+
+            # 5. Supabase Storage queries from Patterns Digest Issue #5 all hit and rank upload tools first
+            for q in ("storage", "storage_create_upload_session", "storage bucket object url upload"):
+                r_sb = bridge.handle_search({"query": q, "integration": "supabase/sable-house"})
+                sb_txt = r_sb["content"][0]["text"]
+                self.assertIn("supabase/sable-house:storage_create_upload_session", sb_txt, f"Missed {q!r}")
+                if q != "storage_create_upload_session":
+                    self.assertIn("supabase/sable-house:storage_upload_object", sb_txt, f"Missed upload tool for {q!r}")
+                    self.assertIn("supabase/sable-house:storage_get_public_url", sb_txt, f"Missed public url for {q!r}")
+                    self.assertIn("supabase/sable-house:storage_create_signed_url", sb_txt, f"Missed signed url for {q!r}")
+            top_upload_lines = bridge.handle_search(
+                {"query": "storage bucket object url upload", "integration": "supabase/sable-house"}
+            )["content"][0]["text"].splitlines()
+            self.assertIn("storage_create_upload_session", top_upload_lines[0])
+            self.assertIn("storage_upload_object", top_upload_lines[1])
+
+        # 6. Stale local bridge cache auto-refreshes once on 0-hit search (e.g. newly granted instagram)
+        bridge2 = self._bridge()
+        with (
+            mock.patch.object(bridge2, "fetch_peers", return_value=[]),
+            mock.patch.object(
+                bridge2,
+                "_post",
+                side_effect=[
+                    {"jsonrpc": "2.0", "id": 1, "result": {"tools": gh_tools}},
+                    {"jsonrpc": "2.0", "id": 2, "result": {"tools": gh_tools + ig_rack}},
+                ],
+            ) as mock_post,
+            mock.patch.object(bridge2, "_emit_telemetry"),
+        ):
+            # Populate cache before instagram was granted
+            first = bridge2.handle_search({"query": "github"})
+            self.assertIn("github/personal:list_repos", first["content"][0]["text"])
+            self.assertEqual(mock_post.call_count, 1)
+            # Now search "instagram" without refresh=True: cached tools miss -> auto-refreshes live once!
+            second = bridge2.handle_search({"query": "instagram"})
+            self.assertEqual(mock_post.call_count, 2)
+            self.assertIn("instagram/rack:get_account_profile", second["content"][0]["text"])
+
+    def test_hub_e2e_instagram_and_broken_supabase_storage_discovery(self):
+        import os
+        import tempfile
+        import threading
+        from agent_signet.alignment import JudgeConfig
+        from agent_signet.server import SignetContext, create_server
+
+        with tempfile.TemporaryDirectory(prefix="signet-search-e2e-") as td:
+            ctx = SignetContext(Path(td), judge_config=JudgeConfig(provider="heuristic"))
+            self.addCleanup(ctx.close)
+            ctx.store.upsert_upstream(
+                "instagram",
+                "rack",
+                "stdio",
+                {
+                    "command": sys.executable,
+                    "args": ["-m", "agent_signet.servers.instagram_mcp"],
+                    "env": {"PYTHONPATH": str(ROOT / "src")},
+                },
+                description="RACK (@joinrack.app)",
+            )
+            ctx.store.upsert_upstream(
+                "supabase",
+                "sable-house",
+                "stdio",
+                {
+                    "command": "/nonexistent/mcp-server-supabase",
+                    "args": ["--project-ref=zmuxlmkyyluctcxsafdn"],
+                },
+                description="Supabase (Sable House / zmuxlmkyyluctcxsafdn)",
+            )
+            _, tok = ctx.store.create_agent(
+                "laptop-codex",
+                "Laptop Codex",
+                [
+                    {"integration": "instagram", "instance": "rack"},
+                    {"integration": "supabase", "instance": "sable-house"},
+                ],
+            )
+            srv = create_server("127.0.0.1", 0, ctx)
+            self.addCleanup(srv.server_close)
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            self.addCleanup(srv.shutdown)
+            hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+            bridge = codemode_bridge.CodeModeBridge(hub_url, tok)
+            self.addCleanup(bridge.close)
+            with mock.patch.dict(os.environ, {"SIGNET_DISABLE_TELEMETRY": "1"}, clear=False):
+                meta = bridge.build_meta_tools()
+                self.assertIn("instagram/rack", meta[0]["description"])
+                self.assertIn("supabase/sable-house", meta[0]["description"])
+
+                ig_res = bridge.handle_search({"query": "instagram"})
+                self.assertIn("instagram/rack:get_account_profile", ig_res["content"][0]["text"])
+                self.assertIn("instagram/rack:publish_reel", ig_res["content"][0]["text"])
+
+                ig_wc = bridge.handle_search({"query": "", "integration": "instagram/*"})
+                self.assertIn("instagram/rack:get_media_insights", ig_wc["content"][0]["text"])
+
+                ig_handle = bridge.handle_search({"query": "joinrack.app"})
+                self.assertIn("instagram/rack:get_account_profile", ig_handle["content"][0]["text"])
+
+                for q in ("storage", "storage_create_upload_session", "storage bucket object url upload"):
+                    sb_res = bridge.handle_search({"query": q, "integration": "supabase/sable-house"})
+                    self.assertIn("supabase/sable-house:storage_create_upload_session", sb_res["content"][0]["text"])
+
     def test_wildcard_and_empty_queries_list_supabase_accounts_without_search_miss(self):
         rack_tools = _make_tools("supabase", "rack", ["list_tables", "execute_sql", "storage_list_buckets"])
         sable_tools = _make_tools("supabase", "sable-house", ["list_tables", "apply_migration", "storage_list_objects"])
