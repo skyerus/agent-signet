@@ -138,7 +138,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_media_insights",
         "description": (
-            "Fetch performance insights for a Reel, feed post, carousel, or story "
+            "Fetch Instagram performance insights for a Reel, feed post, carousel, or story "
             "(views, reach, likes, comments, shares, saved, total_interactions, and for Reels "
             "ig_reels_avg_watch_time / ig_reels_video_view_total_time with automatic seconds conversion)."
         ),
@@ -205,7 +205,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_container_status",
-        "description": "Check processing status_code (EXPIRED, ERROR, FINISHED, IN_PROGRESS, PUBLISHED) for an unpublished media container.",
+        "description": "Check Instagram media container processing status_code (EXPIRED, ERROR, FINISHED, IN_PROGRESS, PUBLISHED) for an unpublished container.",
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
@@ -317,8 +317,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "upload_resumable_video",
         "description": (
-            "Upload a local MP4/MOV file directly to a Meta rupload.facebook.com resumable upload URI "
-            "returned by create_media_container(upload_type='resumable')."
+            "Upload a local MP4/MOV video file for an Instagram Reel directly to a Meta rupload.facebook.com "
+            "resumable upload URI returned by create_media_container(upload_type='resumable')."
         ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {

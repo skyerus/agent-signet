@@ -479,6 +479,13 @@ class TestInstagramMCP(unittest.TestCase):
             self.assertFalse(tools_by_name["publish_reel"]["annotations"]["readOnlyHint"])
             self.assertFalse(tools_by_name["send_private_reply"]["annotations"]["readOnlyHint"])
             self.assertTrue(tools_by_name["delete_comment"]["annotations"]["destructiveHint"])
+            for tool in list_resp["result"]["tools"]:
+                self.assertIn(
+                    "instagram",
+                    str(tool.get("description") or "").lower(),
+                    f"Instagram tool '{tool.get('name')}' description must include 'Instagram' for search discovery",
+                )
+                self.assertIn("readOnlyHint", tool.get("annotations") or {})
         finally:
             proc.terminate()
             proc.wait(timeout=5)

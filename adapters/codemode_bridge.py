@@ -80,6 +80,18 @@ FORBIDDEN_CALLS = frozenset(
     }
 )
 SEARCH_WILDCARD_QUERIES = frozenset({"*", ".*", "all"})
+SEARCH_INTEGRATION_ALIASES: dict[str, str] = {
+    "ig": "instagram",
+    "insta": "instagram",
+    "yt": "youtube",
+    "gh": "github",
+    "sb": "supabase",
+    "gmail": "google-gmail",
+    "gdrive": "google-drive",
+    "gcal": "google-calendar",
+    "gsc": "google-search-console",
+    "ga4": "google-analytics",
+}
 SEARCH_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "search": ("query", "find", "list", "filter", "lookup"),
     "find": ("search", "query", "list", "lookup"),
@@ -89,6 +101,24 @@ SEARCH_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "mail": ("email", "gmail", "message", "messages", "inbox"),
     "message": ("messages", "email", "mail", "gmail"),
     "messages": ("message", "email", "mail", "gmail"),
+    "instagram": ("insta",),
+    "insta": ("instagram",),
+    "ig": ("instagram",),
+    "dm": ("direct message", "conversation", "conversations", "private_reply", "messages"),
+    "dms": ("direct message", "conversation", "conversations", "private_reply", "messages"),
+    "reel": ("reels", "instagram"),
+    "reels": ("reel", "instagram"),
+    "story": ("stories",),
+    "stories": ("story",),
+    "storage": ("bucket", "buckets", "object", "objects", "upload", "blob"),
+    "bucket": ("buckets", "storage"),
+    "buckets": ("bucket", "storage"),
+    "object": ("objects", "storage"),
+    "objects": ("object", "storage"),
+    "upload": ("uploads", "put", "storage_create_upload_session", "storage_upload_object"),
+    "uploads": ("upload", "put"),
+    "url": ("urls", "signed_url", "public_url", "upload_url", "link"),
+    "urls": ("url", "signed_url", "public_url", "upload_url", "link"),
 }
 MAX_STDOUT_CHARS = 32_000
 DEFAULT_EXEC_TIMEOUT = float(os.environ.get("SIGNET_EXEC_TIMEOUT") or 60.0)
@@ -426,6 +456,8 @@ class CodeModeBridge:
         self._wire_index: dict[str, tuple[float, dict[str, Any]]] = {}
         self._toc_cache: tuple[float, list[str], list[str]] | None = None
         self._peers_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._scope_metadata: dict[str, str] = {}
+        self._last_fetch_from_cache = False
         # Pre-warmed single-use secretless child process to eliminate ~45ms Python startup per signet_execute
         self._warm_lock = threading.Lock()
         self._warm_proc: subprocess.Popen[str] | None = None
@@ -596,11 +628,23 @@ class CodeModeBridge:
             val = val[4:].strip()
         if val.endswith(":"):
             val = val[:-1].strip()
+        if val.endswith("/*"):
+            val = val[:-2].strip()
+        val = val.rstrip("/").strip()
+        if val in ("*", ".*"):
+            return ""
         if "/" not in val and "__" in val:
             parts = [p for p in val.split("__") if p]
             if len(parts) >= 2:
                 val = f"{parts[0]}/{parts[1]}"
-        return val
+        if "/" in val:
+            integ_part, inst_part = val.split("/", 1)
+            integ_part = SEARCH_INTEGRATION_ALIASES.get(integ_part.strip(), integ_part.strip())
+            inst_part = inst_part.strip()
+            if inst_part in ("", "*"):
+                return integ_part
+            return f"{integ_part}/{inst_part}"
+        return SEARCH_INTEGRATION_ALIASES.get(val, val)
 
     def fetch_downstream_tools(self, force: bool = False, upstream_filter: str = "") -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -610,7 +654,9 @@ class CodeModeBridge:
             if not force:
                 cached = self._upstream_cache.get(key)
                 if cached and now < cached[0]:
+                    self._last_fetch_from_cache = True
                     return cached[1]
+            self._last_fetch_from_cache = False
             self._rpc_id += 1
             res = self._post(
                 "/mcp",
@@ -624,7 +670,9 @@ class CodeModeBridge:
                 self._index_tools(tools, exp)
             return tools
         if not force and self._cached_tools and now < self._cache_expires:
+            self._last_fetch_from_cache = True
             return self._cached_tools
+        self._last_fetch_from_cache = False
         self._rpc_id += 1
         res = self._post("/mcp", {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {}}, timeout=45)
         tools = list((res.get("result") or {}).get("tools") or [])
@@ -718,11 +766,18 @@ class CodeModeBridge:
                 toc_res = self._get("/v1/toc", timeout=1.5)
                 peers_data = [p for p in (toc_res.get("peers") or []) if isinstance(p, dict)]
                 peer_scopes = {str(p.get("scope") or "") for p in peers_data}
+                scope_meta_map: dict[str, str] = {}
                 for item in toc_res.get("accounts") or []:
                     scope = str(item.get("scope") or "").strip()
                     desc = str(item.get("description") or "").strip()
+                    display_name = str(item.get("display_name") or "").strip()
+                    category = str(item.get("category") or "").strip()
+                    if scope:
+                        meta_parts = [p for p in (scope, desc, display_name, category) if p]
+                        scope_meta_map[scope.lower()] = " ".join(meta_parts).lower()
                     if scope and scope not in peer_scopes:
                         toc_lines.append(f"  - {scope}" + (f" ({desc})" if desc else ""))
+                self._scope_metadata = scope_meta_map
                 for p in peers_data:
                     scope = str(p.get("scope") or "").strip()
                     status = str(p.get("status") or "unknown")
@@ -869,7 +924,8 @@ class CodeModeBridge:
         if query in SEARCH_WILDCARD_QUERIES:
             tokens: list[str] = []
         else:
-            tokens = [tok for tok in query.split() if tok and tok not in ("*", ".*")]
+            raw_tokens = [tok.strip(",;()[]\"'") for tok in query.split()]
+            tokens = [tok for tok in raw_tokens if tok and tok not in ("*", ".*")]
         matched_peers: list[str] = []
         matched_peer_scopes: set[str] = set()
 
@@ -919,11 +975,17 @@ class CodeModeBridge:
         scope_meta: dict[str, list[Any]] = {}
         total_tools = 0
 
-        if tool_slots > 0:
-            downstream = self.fetch_downstream_tools(force=force, upstream_filter=integ_filter)
-            if not downstream and integ_filter and not force:
-                downstream = self.fetch_downstream_tools(force=True, upstream_filter=integ_filter)
-            for t in downstream:
+        def _collect_matches(
+            downstream_list: list[dict[str, Any]],
+        ) -> tuple[
+            dict[tuple[int, int, int], dict[str, list[tuple[str, str, str, str, dict[str, Any]]]]],
+            dict[str, list[Any]],
+            int,
+        ]:
+            local_tiers: dict[tuple[int, int, int], dict[str, list[tuple[str, str, str, str, dict[str, Any]]]]] = {}
+            local_scope_meta: dict[str, list[Any]] = {}
+            local_total = 0
+            for t in downstream_list:
                 wire = str(t.get("name") or "")
                 integ, inst, tool_name = self._parse_wire(wire)
                 scope = f"{integ}/{inst}"
@@ -937,15 +999,25 @@ class CodeModeBridge:
                     f"{k} {str(v.get('description') or '') if isinstance(v, dict) else ''}"
                     for k, v in props.items()
                 )
-                haystack = f"{scope} {tool_name} {desc}".lower()
-                extended_haystack = f"{haystack} {param_text}".lower() if param_text else haystack
+                scope_extra = self._scope_metadata.get(scope_low, "")
+                tool_words = tool_name.replace("_", " ")
+                haystack = f"{scope} {scope}:{tool_name} {tool_name} {tool_words} {desc}".lower()
+                extra_parts = [p for p in (param_text, scope_extra) if p]
+                extended_haystack = f"{haystack} {' '.join(extra_parts)}".lower() if extra_parts else haystack
                 peer_matched = scope_low in matched_peer_scopes
                 # Also surface tools belonging to a peer that matched by capability/trait
                 if tokens:
-                    matched_toks = sum(1 for tok in tokens if tok in haystack)
+                    matched_toks = 0
                     syn_toks = 0
+                    alias_scope_hit = False
                     for tok in tokens:
+                        alias_target = SEARCH_INTEGRATION_ALIASES.get(tok)
+                        if alias_target and alias_target in scope_low:
+                            matched_toks += 1
+                            alias_scope_hit = True
+                            continue
                         if tok in haystack:
+                            matched_toks += 1
                             continue
                         if tok in extended_haystack:
                             syn_toks += 1
@@ -955,20 +1027,39 @@ class CodeModeBridge:
                             syn_toks += 1
                     if matched_toks == 0 and syn_toks == 0 and not peer_matched:
                         continue
-                    scope_hit = 1 if (peer_matched or any(tok in scope_low for tok in tokens)) else 0
+                    scope_hit = 1 if (peer_matched or alias_scope_hit or any(tok in scope_low for tok in tokens)) else 0
                     score = (max(matched_toks, 1 if peer_matched else 0), scope_hit, syn_toks)
                 else:
                     score = (0, 0, 0)
 
-                total_tools += 1
-                meta_entry = scope_meta.get(scope_low)
+                local_total += 1
+                meta_entry = local_scope_meta.get(scope_low)
                 if meta_entry is None:
-                    scope_meta[scope_low] = [scope if integ else "default", 1, score, len(scope_meta)]
+                    local_scope_meta[scope_low] = [scope if integ else "default", 1, score, len(local_scope_meta)]
                 else:
                     meta_entry[1] += 1
                     if score > meta_entry[2]:
                         meta_entry[2] = score
-                tiers.setdefault(score, {}).setdefault(scope_low, []).append((scope_low, scope, tool_name, desc, t))
+                local_tiers.setdefault(score, {}).setdefault(scope_low, []).append((scope_low, scope, tool_name, desc, t))
+            return local_tiers, local_scope_meta, local_total
+
+        if tool_slots > 0:
+            self._last_fetch_from_cache = False
+            downstream = self.fetch_downstream_tools(force=force, upstream_filter=integ_filter)
+            used_cache = self._last_fetch_from_cache
+            if not downstream and integ_filter and not force:
+                downstream = self.fetch_downstream_tools(force=True, upstream_filter=integ_filter)
+                used_cache = False
+            tiers, scope_meta, total_tools = _collect_matches(downstream)
+            if total_tools == 0 and not force and used_cache:
+                if self._toc_cache is not None:
+                    self._toc_cache = None
+                    try:
+                        self.build_meta_tools()
+                    except Exception:
+                        pass
+                downstream = self.fetch_downstream_tools(force=True, upstream_filter=integ_filter)
+                tiers, scope_meta, total_tools = _collect_matches(downstream)
 
         selected_tool_lines: list[str] = []
         shown_per_scope: dict[str, int] = {}

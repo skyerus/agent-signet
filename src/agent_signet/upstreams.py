@@ -452,32 +452,42 @@ class UpstreamManager:
                         self._tool_cache[uid] = (now + 300.0, by_name)
                     return persisted
         transport = upstream["transport"]
-        if transport == "builtin_demo":
-            tools = self._get_demo(uid).list_tools()
-        elif transport == "http":
-            tools = list((self._http_rpc(upstream, "tools/list", {})).get("tools") or [])
-        elif transport == "peer_rpc":
-            tools = list((self._peer_rpc(upstream, "tools/list", {})).get("tools") or [])
-        elif transport == "stdio":
-            tools = list((self._stdio_rpc(upstream, "tools/list", {})).get("tools") or [])
-        else:
-            raise ValueError(f"Unsupported upstream transport: {transport}")
+        upstream_error: Exception | None = None
+        tools: list[dict[str, Any]] = []
+        try:
+            if transport == "builtin_demo":
+                tools = self._get_demo(uid).list_tools()
+            elif transport == "http":
+                tools = list((self._http_rpc(upstream, "tools/list", {})).get("tools") or [])
+            elif transport == "peer_rpc":
+                tools = list((self._peer_rpc(upstream, "tools/list", {})).get("tools") or [])
+            elif transport == "stdio":
+                tools = list((self._stdio_rpc(upstream, "tools/list", {})).get("tools") or [])
+            else:
+                raise ValueError(f"Unsupported upstream transport: {transport}")
+        except Exception as exc:
+            upstream_error = exc
+
+        synthetic_tools: list[dict[str, Any]] = []
         if upstream.get("integration_id") == "supabase":
-            storage_tools = self._supabase_storage.list_tools(upstream)
-            if storage_tools:
-                seen_names = {str(t.get("name") or "") for t in tools if isinstance(t, dict)}
-                for st in storage_tools:
-                    if st["name"] not in seen_names:
-                        tools.append(st)
-                        seen_names.add(st["name"])
+            synthetic_tools.extend(self._supabase_storage.list_tools(upstream))
         if is_google_drive_upstream(upstream):
-            dl_tools = self.drive_downloads.list_tools(upstream)
-            if dl_tools:
-                seen_names = {str(t.get("name") or "") for t in tools if isinstance(t, dict)}
-                for dt in dl_tools:
-                    if dt["name"] not in seen_names:
-                        tools.append(dt)
-                        seen_names.add(dt["name"])
+            synthetic_tools.extend(self.drive_downloads.list_tools(upstream))
+
+        if upstream_error is not None:
+            # Hub-hosted synthetic tools (e.g. Supabase Storage REST tools, Drive download sessions)
+            # execute inside the Hub without requiring the upstream MCP transport. Return them when
+            # the upstream MCP is temporarily unavailable, without poisoning persistent schema caches.
+            if synthetic_tools:
+                return synthetic_tools
+            raise upstream_error
+
+        if synthetic_tools:
+            seen_names = {str(t.get("name") or "") for t in tools if isinstance(t, dict)}
+            for st in synthetic_tools:
+                if st["name"] not in seen_names:
+                    tools.append(st)
+                    seen_names.add(st["name"])
         by_name = {str(t.get("name") or ""): t for t in tools if isinstance(t, dict) and t.get("name")}
         if by_name:
             with self._lock:
