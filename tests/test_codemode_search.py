@@ -3,12 +3,15 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
 
 def _load_codemode_bridge():
@@ -426,6 +429,99 @@ class TestCodeModeSearchDiversity(unittest.TestCase):
                 for q in ("storage", "storage_create_upload_session", "storage bucket object url upload"):
                     sb_res = bridge.handle_search({"query": q, "integration": "supabase/sable-house"})
                     self.assertIn("supabase/sable-house:storage_create_upload_session", sb_res["content"][0]["text"])
+
+    def test_wildcard_and_empty_queries_list_supabase_accounts_without_search_miss(self):
+        rack_tools = _make_tools("supabase", "rack", ["list_tables", "execute_sql", "storage_list_buckets"])
+        sable_tools = _make_tools("supabase", "sable-house", ["list_tables", "apply_migration", "storage_list_objects"])
+        all_tools = rack_tools + sable_tools
+
+        bridge = self._bridge()
+        telemetry_events: list[dict] = []
+
+        def fake_fetch(force: bool = False, upstream_filter: str = ""):
+            norm = bridge._normalize_integration_filter(upstream_filter)
+            if not norm:
+                return all_tools
+            return [
+                t
+                for t in all_tools
+                if norm in f"{bridge._parse_wire(t['name'])[0]}/{bridge._parse_wire(t['name'])[1]}".lower()
+            ]
+
+        with (
+            mock.patch.object(bridge, "fetch_peers", return_value=[]),
+            mock.patch.object(bridge, "fetch_downstream_tools", side_effect=fake_fetch),
+            mock.patch.object(bridge, "_emit_telemetry", side_effect=telemetry_events.append),
+        ):
+            # Wildcard '*', whitespace/empty, '**', '*:*', 'all', and glob-suffixed integration filters
+            for q in ("*", " * ", "", "   ", "**", ".*", ".+", "*:*", "*/*", "?", "all"):
+                res_rack = bridge.handle_search({"query": q, "integration": "supabase/rack"})
+                txt_rack = res_rack["content"][0]["text"]
+                self.assertIn("supabase/rack:list_tables", txt_rack, f"Missed rack for query={q!r}")
+                self.assertIn("supabase/rack:execute_sql", txt_rack, f"Missed rack for query={q!r}")
+                self.assertNotIn("supabase/sable-house:", txt_rack, f"Leaked sable-house for query={q!r}")
+
+                res_sable = bridge.handle_search({"query": q, "integration": "supabase/sable-house"})
+                txt_sable = res_sable["content"][0]["text"]
+                self.assertIn("supabase/sable-house:list_tables", txt_sable, f"Missed sable-house for query={q!r}")
+                self.assertIn("supabase/sable-house:apply_migration", txt_sable, f"Missed sable-house for query={q!r}")
+                self.assertNotIn("supabase/rack:", txt_sable, f"Leaked rack for query={q!r}")
+
+            # Omitted query key with integration filter lists all tools for that integration
+            res_omitted = bridge.handle_search({"integration": "supabase/rack"})
+            self.assertIn("supabase/rack:storage_list_buckets", res_omitted["content"][0]["text"])
+
+            # Glob-style integration filters and glob-style query tokens
+            for args, expected in (
+                ({"query": "*", "integration": "supabase/rack:*"}, "supabase/rack:list_tables"),
+                ({"query": "*", "integration": "supabase/sable-house/*"}, "supabase/sable-house:apply_migration"),
+                ({"query": "*", "integration": "supabase/*"}, "supabase/rack:list_tables"),
+                ({"query": "*", "integration": "*"}, "supabase/sable-house:storage_list_objects"),
+                ({"query": "supabase/rack:*"}, "supabase/rack:execute_sql"),
+                ({"query": "list_*", "integration": "supabase/rack"}, "supabase/rack:list_tables"),
+                ({"query": "*storage*", "integration": "supabase/sable-house"}, "supabase/sable-house:storage_list_objects"),
+            ):
+                res = bridge.handle_search(args)
+                self.assertIn(expected, res["content"][0]["text"], f"Missed {expected} for {args!r}")
+
+            # Prefix glob narrows instead of acting as unbounded wildcard
+            res_list = bridge.handle_search({"query": "list_*", "integration": "supabase/rack"})
+            self.assertIn("supabase/rack:list_tables", res_list["content"][0]["text"])
+            self.assertNotIn("supabase/rack:execute_sql", res_list["content"][0]["text"])
+
+        self.assertEqual([ev for ev in telemetry_events if ev.get("event_type") == "search_miss"], [])
+
+    def test_hub_tools_list_normalizes_wildcard_upstream_and_forwards_refresh(self):
+        import tempfile
+        import threading
+        from agent_signet.alignment import JudgeConfig
+        from agent_signet.server import SignetContext, create_server
+
+        with tempfile.TemporaryDirectory(prefix="signet-search-wild-") as td, mock.patch.dict(os.environ, {"SIGNET_QUIET": "1"}):
+            ctx = SignetContext(Path(td), judge_config=JudgeConfig(provider="heuristic"))
+            self.addCleanup(ctx.close)
+            ctx.store.upsert_upstream("demo-mail", "work", "builtin_demo", {})
+            _, token = ctx.store.create_agent("search-agent", "Search Agent", [{"integration": "*", "instance": "*"}])
+            srv = create_server("127.0.0.1", 0, ctx)
+            self.addCleanup(srv.server_close)
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            self.addCleanup(srv.shutdown)
+
+            bridge = codemode_bridge.CodeModeBridge(f"http://127.0.0.1:{srv.server_address[1]}", token)
+            self.addCleanup(bridge.close)
+            with mock.patch.object(bridge, "_emit_telemetry"):
+                res_star = bridge.handle_search({"query": "*", "integration": "demo-mail/work:*"})
+                self.assertIn("demo-mail/work:list_messages", res_star["content"][0]["text"])
+
+                # Direct Hub /mcp tools/list with wildcard upstream filter and refresh flag
+                with mock.patch.object(ctx.upstreams, "list_tools", wraps=ctx.upstreams.list_tools) as spy:
+                    rpc_res = bridge._post(
+                        "/mcp",
+                        {"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {"upstream": "demo-mail/*", "refresh": True}},
+                    )
+                names = [t["name"] for t in rpc_res["result"]["tools"]]
+                self.assertIn("demo-mail__work__list_messages", names)
+                self.assertTrue(spy.call_args.kwargs.get("force"))
 
 
 if __name__ == "__main__":

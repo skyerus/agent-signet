@@ -51,6 +51,7 @@ SAFE_IMPORTS = frozenset(
         "decimal",
         "functools",
         "hashlib",
+        "io",
         "itertools",
         "json",
         "math",
@@ -58,8 +59,128 @@ SAFE_IMPORTS = frozenset(
         "re",
         "statistics",
         "string",
+        "time",
     }
 )
+RESTRICTED_IMPORT_ATTRS: dict[str, frozenset[str]] = {
+    "base64": frozenset(
+        {
+            "b64encode",
+            "b64decode",
+            "standard_b64encode",
+            "standard_b64decode",
+            "urlsafe_b64encode",
+            "urlsafe_b64decode",
+            "b32encode",
+            "b32decode",
+            "b32hexencode",
+            "b32hexdecode",
+            "b16encode",
+            "b16decode",
+            "a85encode",
+            "a85decode",
+            "b85encode",
+            "b85decode",
+            "encodebytes",
+            "decodebytes",
+        }
+    ),
+    "functools": frozenset({"reduce", "partial", "cmp_to_key", "lru_cache"}),
+    "hashlib": frozenset(
+        {
+            "md5",
+            "sha1",
+            "sha224",
+            "sha256",
+            "sha384",
+            "sha512",
+            "blake2b",
+            "blake2s",
+            "sha3_224",
+            "sha3_256",
+            "sha3_384",
+            "sha3_512",
+            "shake_128",
+            "shake_256",
+            "new",
+            "pbkdf2_hmac",
+            "scrypt",
+            "algorithms_available",
+            "algorithms_guaranteed",
+        }
+    ),
+    "io": frozenset({"StringIO", "BytesIO", "SEEK_SET", "SEEK_CUR", "SEEK_END", "UnsupportedOperation"}),
+    "operator": frozenset(
+        {
+            "add",
+            "sub",
+            "mul",
+            "truediv",
+            "floordiv",
+            "mod",
+            "pow",
+            "neg",
+            "pos",
+            "abs",
+            "eq",
+            "ne",
+            "lt",
+            "le",
+            "gt",
+            "ge",
+            "not_",
+            "truth",
+            "is_",
+            "is_not",
+            "and_",
+            "or_",
+            "xor",
+            "inv",
+            "lshift",
+            "rshift",
+            "concat",
+            "contains",
+            "getitem",
+            "itemgetter",
+            "index",
+            "countOf",
+            "indexOf",
+        }
+    ),
+    "string": frozenset(
+        {
+            "ascii_letters",
+            "ascii_lowercase",
+            "ascii_uppercase",
+            "digits",
+            "hexdigits",
+            "octdigits",
+            "punctuation",
+            "whitespace",
+            "printable",
+            "capwords",
+        }
+    ),
+    "time": frozenset(
+        {
+            "time",
+            "time_ns",
+            "monotonic",
+            "monotonic_ns",
+            "perf_counter",
+            "perf_counter_ns",
+            "sleep",
+            "gmtime",
+            "localtime",
+            "mktime",
+            "strftime",
+            "strptime",
+            "asctime",
+            "ctime",
+            "struct_time",
+        }
+    ),
+}
 SAFE_DUNDER_ATTRS = frozenset({"__name__"})
 SAFE_DUNDER_NAMES = frozenset({"__name__"})
 FORBIDDEN_CALLS = frozenset(
@@ -79,7 +200,8 @@ FORBIDDEN_CALLS = frozenset(
         "delattr",
     }
 )
-SEARCH_WILDCARD_QUERIES = frozenset({"*", ".*", "all"})
+SEARCH_PURE_WILDCARDS = frozenset({"*", "**", ".*", ".+", "*/*", "*:*", "?"})
+SEARCH_WILDCARD_QUERIES = SEARCH_PURE_WILDCARDS | frozenset({"all"})
 SEARCH_INTEGRATION_ALIASES: dict[str, str] = {
     "ig": "instagram",
     "insta": "instagram",
@@ -121,6 +243,8 @@ SEARCH_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "urls": ("url", "signed_url", "public_url", "upload_url", "link"),
 }
 MAX_STDOUT_CHARS = 32_000
+MAX_SANDBOX_SLEEP_SECONDS = 5.0
+MAX_SANDBOX_TOTAL_SLEEP_SECONDS = 15.0
 DEFAULT_EXEC_TIMEOUT = float(os.environ.get("SIGNET_EXEC_TIMEOUT") or 60.0)
 DEFAULT_UPSTREAM_TIMEOUT = float(os.environ.get("SIGNET_UPSTREAM_TIMEOUT") or 200.0)
 
@@ -128,7 +252,7 @@ DEFAULT_UPSTREAM_TIMEOUT = float(os.environ.get("SIGNET_UPSTREAM_TIMEOUT") or 20
 # Communicates tool calls with the parent bridge over stdin/stdout JSON frames;
 # user `print()` output is captured into an internal buffer and returned at the end.
 CHILD_RUNNER_CODE = r"""
-import base64 as _raw_base64, builtins, collections, datetime, decimal, functools as _raw_functools, hashlib as _raw_hashlib, io, itertools, json, math, operator as _raw_operator, re, statistics, string as _raw_string, sys, traceback, types
+import base64 as _raw_base64, builtins, collections, datetime, decimal, functools as _raw_functools, hashlib as _raw_hashlib, io as _raw_io, itertools, json, math, operator as _raw_operator, re, statistics, string as _raw_string, sys, time as _raw_time, traceback, types
 
 def _make_safe_module(name, source, attr_names):
     mod = types.ModuleType(name)
@@ -163,6 +287,11 @@ functools = _make_safe_module(
     _raw_functools,
     ("reduce", "partial", "cmp_to_key", "lru_cache"),
 )
+io = _make_safe_module(
+    "io",
+    _raw_io,
+    ("StringIO", "BytesIO", "SEEK_SET", "SEEK_CUR", "SEEK_END", "UnsupportedOperation"),
+)
 operator = _make_safe_module(
     "operator",
     _raw_operator,
@@ -182,6 +311,38 @@ string = _make_safe_module(
     ),
 )
 
+_sleep_state = {"max_call": 5.0, "max_total": 15.0, "used": 0.0}
+
+def _safe_sleep(seconds):
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise TypeError("time.sleep() argument must be a real number.")
+    secs = builtins.float(seconds)
+    if math.isnan(secs) or math.isinf(secs) or secs < 0.0:
+        raise ValueError("time.sleep() length must be a finite non-negative number.")
+    max_call = _sleep_state["max_call"]
+    max_total = _sleep_state["max_total"]
+    if secs > max_call:
+        raise ValueError(
+            f"time.sleep({secs:g}) exceeds Agent Signet Code Mode sandbox limit ({max_call:g}s per call, {max_total:g}s total)."
+        )
+    if (_sleep_state["used"] + secs) > (max_total + 1e-9):
+        raise ValueError(
+            f"Cumulative time.sleep() exceeds Agent Signet Code Mode sandbox budget ({max_total:g}s total)."
+        )
+    _sleep_state["used"] += secs
+    if secs > 0.0:
+        _raw_time.sleep(secs)
+
+time = _make_safe_module(
+    "time",
+    _raw_time,
+    (
+        "time", "time_ns", "monotonic", "monotonic_ns", "perf_counter", "perf_counter_ns",
+        "gmtime", "localtime", "mktime", "strftime", "strptime", "asctime", "ctime", "struct_time",
+    ),
+)
+time.sleep = _safe_sleep
+
 _SAFE_IMPORTS = {
     "base64": base64,
     "collections": collections,
@@ -189,6 +350,7 @@ _SAFE_IMPORTS = {
     "decimal": decimal,
     "functools": functools,
     "hashlib": hashlib,
+    "io": io,
     "itertools": itertools,
     "json": json,
     "math": math,
@@ -196,13 +358,17 @@ _SAFE_IMPORTS = {
     "re": re,
     "statistics": statistics,
     "string": string,
+    "time": time,
 }
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    root = name.split(".")[0]
-    if root not in _SAFE_IMPORTS:
+    if level != 0 or name not in _SAFE_IMPORTS:
         raise ImportError(f"Import of '{name}' is blocked in Agent Signet Code Mode sandbox.")
-    return _SAFE_IMPORTS[root]
+    mod = _SAFE_IMPORTS[name]
+    for attr in fromlist or ():
+        if attr == "*" or str(attr).startswith("_") or not hasattr(mod, attr):
+            raise ImportError(f"Import of '{attr}' from '{name}' is blocked in Agent Signet Code Mode sandbox.")
+    return mod
 
 def _safe_type(*args):
     if len(args) != 1:
@@ -260,16 +426,16 @@ class SignetClient:
             raise SignetBlockedError(resp.get("error") or "Peer lookup failed.")
         return resp.get("data")
 
-_out = io.StringIO()
+_out = _raw_io.StringIO()
 def _safe_print(*args, sep=" ", end="\n", **kwargs):
     _out.write(sep.join(str(a) for a in args) + end)
 
 _allowed_builtin_names = (
     "abs", "all", "any", "bin", "bool", "bytearray", "bytes", "chr", "dict", "divmod",
-    "enumerate", "filter", "float", "frozenset", "hash", "hex", "int", "isinstance",
-    "len", "list", "map", "max", "min", "oct", "ord", "pow", "range", "repr",
+    "enumerate", "filter", "float", "frozenset", "hash", "hex", "int", "isinstance", "iter",
+    "len", "list", "map", "max", "min", "next", "oct", "ord", "pow", "range", "repr",
     "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip",
-    "Exception", "ValueError", "KeyError", "TypeError", "RuntimeError", "IndexError",
+    "Exception", "StopIteration", "ValueError", "KeyError", "TypeError", "RuntimeError", "IndexError",
 )
 _safe_builtins = {k: getattr(builtins, k) for k in _allowed_builtin_names}
 _safe_builtins["print"] = _safe_print
@@ -279,6 +445,8 @@ _safe_builtins["__import__"] = _safe_import
 
 _init = json.loads(sys.__stdin__.readline())
 _code = _init["code"]
+_sleep_state["max_call"] = max(0.0, float(_init.get("max_sleep_seconds", 5.0)))
+_sleep_state["max_total"] = max(0.0, float(_init.get("max_total_sleep_seconds", 15.0)))
 
 _env = {
     "__builtins__": _safe_builtins,
@@ -316,13 +484,22 @@ def validate_code_ast(code: str) -> str | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".")[0]
-                if root not in SAFE_IMPORTS:
+                if alias.name not in SAFE_IMPORTS:
                     return f"Blocked import '{alias.name}': only pure data stdlib modules ({', '.join(sorted(SAFE_IMPORTS))}) are allowed."
         elif isinstance(node, ast.ImportFrom):
-            root = (node.module or "").split(".")[0]
-            if root not in SAFE_IMPORTS:
+            if node.level:
+                return "Blocked relative import in Code Mode sandbox."
+            mod_name = node.module or ""
+            if mod_name not in SAFE_IMPORTS:
                 return f"Blocked import from '{node.module}': only pure data stdlib modules are allowed."
+            allowed_attrs = RESTRICTED_IMPORT_ATTRS.get(mod_name)
+            for alias in node.names:
+                if alias.name == "*":
+                    return f"Blocked wildcard import from '{mod_name}' in Code Mode sandbox."
+                if alias.name.startswith("_"):
+                    return f"Blocked private import '{alias.name}' from '{mod_name}' in Code Mode sandbox."
+                if allowed_attrs is not None and alias.name not in allowed_attrs:
+                    return f"Blocked import '{alias.name}' from '{mod_name}' in Code Mode sandbox."
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in FORBIDDEN_CALLS:
                 return f"Blocked call to '{node.func.id}()' in Code Mode sandbox."
@@ -626,12 +803,15 @@ class CodeModeBridge:
         val = str(raw or "").strip().lower()
         if val.startswith("mcp:"):
             val = val[4:].strip()
-        if val.endswith(":"):
-            val = val[:-1].strip()
-        if val.endswith("/*"):
-            val = val[:-2].strip()
-        val = val.rstrip("/").strip()
-        if val in ("*", ".*"):
+        if val in SEARCH_WILDCARD_QUERIES:
+            return ""
+        while val.endswith((":*", "/*", "*", ":")):
+            if val.endswith((":*", "/*")):
+                val = val[:-2].strip()
+            else:
+                val = val[:-1].strip()
+        val = val.rstrip("/")
+        if not val or val in SEARCH_WILDCARD_QUERIES:
             return ""
         if "/" not in val and "__" in val:
             parts = [p for p in val.split("__") if p]
@@ -646,6 +826,37 @@ class CodeModeBridge:
             return f"{integ_part}/{inst_part}"
         return SEARCH_INTEGRATION_ALIASES.get(val, val)
 
+    @staticmethod
+    def _tokenize_search_query(raw_query: Any) -> list[str]:
+        query = str(raw_query or "").strip().lower()
+        if not query or query in SEARCH_WILDCARD_QUERIES:
+            return []
+        tokens: list[str] = []
+        for raw_tok in query.split():
+            tok = raw_tok.strip().strip(",;()[]\"'")
+            if not tok or tok in SEARCH_PURE_WILDCARDS:
+                continue
+            if ("*" in tok or "?" in tok) and set(tok) <= {"*", "?", ".", "/", ":", "+"}:
+                continue
+            if "*" in tok or "?" in tok:
+                if tok.startswith("mcp:"):
+                    tok = tok[4:]
+                while tok.endswith((":*", "/*", "*", "?")):
+                    if tok.endswith((":*", "/*")):
+                        tok = tok[:-2]
+                    else:
+                        tok = tok[:-1]
+                tok = tok.strip("*?").rstrip(":/")
+                if not tok or tok in SEARCH_PURE_WILDCARDS:
+                    continue
+                for part in tok.replace("?", "*").split("*"):
+                    part = part.strip(":/")
+                    if part and not (set(part) <= {".", "/", ":"}):
+                        tokens.append(part)
+            else:
+                tokens.append(tok)
+        return tokens
+
     def fetch_downstream_tools(self, force: bool = False, upstream_filter: str = "") -> list[dict[str, Any]]:
         now = time.monotonic()
         norm_filter = self._normalize_integration_filter(upstream_filter)
@@ -658,9 +869,12 @@ class CodeModeBridge:
                     return cached[1]
             self._last_fetch_from_cache = False
             self._rpc_id += 1
+            rpc_params: dict[str, Any] = {"upstream": norm_filter}
+            if force:
+                rpc_params["refresh"] = True
             res = self._post(
                 "/mcp",
-                {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {"upstream": norm_filter}},
+                {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": rpc_params},
                 timeout=45,
             )
             tools = list((res.get("result") or {}).get("tools") or [])
@@ -674,7 +888,8 @@ class CodeModeBridge:
             return self._cached_tools
         self._last_fetch_from_cache = False
         self._rpc_id += 1
-        res = self._post("/mcp", {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": {}}, timeout=45)
+        rpc_params = {"refresh": True} if force else {}
+        res = self._post("/mcp", {"jsonrpc": "2.0", "id": self._rpc_id, "method": "tools/list", "params": rpc_params}, timeout=45)
         tools = list((res.get("result") or {}).get("tools") or [])
         if tools:
             exp = now + 120.0
@@ -843,8 +1058,10 @@ class CodeModeBridge:
                     "and `print(...)` only the concise result. "
                     "Prefer batching API reads/writes here in a single turn over multi-turn browser UI automation. "
                     "Every write/external call is checked by Agent Signet's Alignment Judge with concrete runtime arguments.\n"
-                    f"Sandbox allowlist: pure-data stdlib imports ({', '.join(sorted(SAFE_IMPORTS))}), "
-                    "read-only introspection (`type(obj)`, `dir(obj)`, `.__name__`), and standard data builtins (`bytes`, `json`, `base64`, `hashlib`, `re`, `datetime`, `math` pre-imported). "
+                    f"Sandbox allowlist: pure-data stdlib imports ({', '.join(sorted(SAFE_IMPORTS))}; "
+                    "`io` exposes `StringIO`/`BytesIO` only; `time.sleep` is capped at "
+                    f"{MAX_SANDBOX_SLEEP_SECONDS:g}s/call and {MAX_SANDBOX_TOTAL_SLEEP_SECONDS:g}s total), "
+                    "read-only introspection (`type(obj)`, `dir(obj)`, `.__name__`), and standard data builtins (`next`, `iter`, `bytes`; `json`, `base64`, `hashlib`, `re`, `datetime`, `math` pre-imported). "
                     "Blocked: `os`, `sys`, `subprocess`, `pathlib`, file I/O (`open`), network modules, `eval`/`exec`/`getattr`, and dunder escapes. "
                     "Tool results: single text blocks unwrap to parsed JSON or `str`; multi-block, `resource` (e.g. `resource['text']`/`resource['blob']`), or `structuredContent` results return the full MCP result dict (`{'content': [...]}`)."
                 ),
@@ -921,11 +1138,7 @@ class CodeModeBridge:
         limit = max(1, min(int(args.get("limit") or 20), 60))
         force = bool(args.get("refresh"))
 
-        if query in SEARCH_WILDCARD_QUERIES:
-            tokens: list[str] = []
-        else:
-            raw_tokens = [tok.strip(",;()[]\"'") for tok in query.split()]
-            tokens = [tok for tok in raw_tokens if tok and tok not in ("*", ".*")]
+        tokens = self._tokenize_search_query(query)
         matched_peers: list[str] = []
         matched_peer_scopes: set[str] = set()
 
@@ -1002,8 +1215,14 @@ class CodeModeBridge:
                 scope_extra = self._scope_metadata.get(scope_low, "")
                 tool_words = tool_name.replace("_", " ")
                 haystack = f"{scope} {scope}:{tool_name} {tool_name} {tool_words} {desc}".lower()
-                extra_parts = [p for p in (param_text, scope_extra) if p]
-                extended_haystack = f"{haystack} {' '.join(extra_parts)}".lower() if extra_parts else haystack
+                extended_parts = [haystack]
+                if wire:
+                    extended_parts.append(wire.lower())
+                if param_text:
+                    extended_parts.append(param_text.lower())
+                if scope_extra:
+                    extended_parts.append(scope_extra.lower())
+                extended_haystack = " ".join(extended_parts)
                 peer_matched = scope_low in matched_peer_scopes
                 # Also surface tools belonging to a peer that matched by capability/trait
                 if tokens:
@@ -1210,7 +1429,16 @@ class CodeModeBridge:
         deadline = time.monotonic() + DEFAULT_EXEC_TIMEOUT
 
         try:
-            proc.stdin.write(json.dumps({"code": code}) + "\n")
+            proc.stdin.write(
+                json.dumps(
+                    {
+                        "code": code,
+                        "max_sleep_seconds": MAX_SANDBOX_SLEEP_SECONDS,
+                        "max_total_sleep_seconds": MAX_SANDBOX_TOTAL_SLEEP_SECONDS,
+                    }
+                )
+                + "\n"
+            )
             proc.stdin.flush()
 
             while True:

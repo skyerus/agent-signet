@@ -2906,13 +2906,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 upstream_filter = str(params.get("upstream") or "").strip().lower()
                 if upstream_filter.startswith("mcp:"):
                     upstream_filter = upstream_filter[4:].strip()
-                if upstream_filter.endswith(":"):
-                    upstream_filter = upstream_filter[:-1].strip()
-                if upstream_filter.endswith("/*"):
-                    upstream_filter = upstream_filter[:-2].strip()
-                upstream_filter = upstream_filter.rstrip("/").strip()
-                if upstream_filter in ("*", ".*"):
+                if upstream_filter in ("*", "**", ".*", ".+", "*/*", "*:*", "?", "all"):
                     upstream_filter = ""
+                else:
+                    while upstream_filter.endswith((":*", "/*", "*", ":")):
+                        if upstream_filter.endswith((":*", "/*")):
+                            upstream_filter = upstream_filter[:-2].strip()
+                        else:
+                            upstream_filter = upstream_filter[:-1].strip()
+                    upstream_filter = upstream_filter.rstrip("/")
+                    if upstream_filter in ("*", "**", ".*", ".+", "*/*", "*:*", "?", "all"):
+                        upstream_filter = ""
                 if "/" not in upstream_filter and "__" in upstream_filter:
                     uf_parts = [p for p in upstream_filter.split("__") if p]
                     if len(uf_parts) >= 2:
@@ -2936,6 +2940,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     upstream_filter = _uf_i if _uf_inst in ("", "*") else f"{_uf_i}/{_uf_inst}"
                 elif upstream_filter in _uf_aliases:
                     upstream_filter = _uf_aliases[upstream_filter]
+                force_refresh = bool(params.get("refresh") or params.get("force"))
                 disabled_peers = {p["id"] for p in ctx.store.list_peers() if not p["enabled"]}
                 granted_upstreams: list[dict[str, Any]] = []
                 for up in ctx.store.list_upstreams():
@@ -2957,7 +2962,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
                 def _fetch(up_item: dict[str, Any]) -> list[dict[str, Any]]:
                     try:
-                        tools = ctx.upstreams.list_tools(up_item)
+                        tools = ctx.upstreams.list_tools(up_item, force=force_refresh)
                     except Exception:
                         return []
                     return filter_tools_for_agent(
