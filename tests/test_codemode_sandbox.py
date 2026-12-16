@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import importlib.util
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_codemode_bridge():
+    spec = importlib.util.spec_from_file_location("codemode_bridge_sandbox_test", ROOT / "adapters" / "codemode_bridge.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+codemode_bridge = _load_codemode_bridge()
+
+
+class TestCodeModeSandboxBuiltinsAndStdlib(unittest.TestCase):
+    def _run_code(self, code: str) -> dict:
+        bridge = codemode_bridge.CodeModeBridge("http://127.0.0.1:8787", "test-token")
+        with mock.patch.object(bridge, "_emit_telemetry"):
+            try:
+                return bridge.handle_execute({"code": code})
+            finally:
+                bridge.close()
+
+    def test_next_iter_and_stopiteration_work_in_sandbox(self) -> None:
+        code = (
+            "rows = [{'id': 1, 'name': 'alpha'}, {'id': 2, 'name': 'beta'}]\n"
+            "hit = next((r for r in rows if r['id'] == 2), None)\n"
+            "miss = next((r for r in rows if r['id'] == 99), 'fallback')\n"
+            "it = iter([10, 20])\n"
+            "first = next(it)\n"
+            "second = next(it)\n"
+            "caught = False\n"
+            "try:\n"
+            "    next(it)\n"
+            "except StopIteration:\n"
+            "    caught = True\n"
+            "assert hit == {'id': 2, 'name': 'beta'}\n"
+            "assert miss == 'fallback'\n"
+            "assert (first, second, caught) == (10, 20, True)\n"
+            "print(hit['name'], miss, first, second, caught)\n"
+        )
+        out = self._run_code(code)
+        self.assertFalse(out.get("isError"), out)
+        self.assertIn("beta fallback 10 20 True", out["content"][0]["text"])
+
+    def test_safe_time_subset_and_bounded_sleep_work(self) -> None:
+        code = (
+            "import time\n"
+            "from time import monotonic, perf_counter, sleep, gmtime, strftime\n"
+            "t0 = monotonic()\n"
+            "now = time.time()\n"
+            "p0 = perf_counter()\n"
+            "sleep(0.01)\n"
+            "time.sleep(0)\n"
+            "dt = monotonic() - t0\n"
+            "assert now > 1_000_000_000\n"
+            "assert dt >= 0.0\n"
+            "assert perf_counter() >= p0\n"
+            "ts = strftime('%Y-%m-%d', gmtime(0))\n"
+            "assert ts == '1970-01-01'\n"
+            "print('ok', ts)\n"
+        )
+        out = self._run_code(code)
+        self.assertFalse(out.get("isError"), out)
+        self.assertIn("ok 1970-01-01", out["content"][0]["text"])
+
+    def test_safe_io_in_memory_buffers_work(self) -> None:
+        code = (
+            "import io\n"
+            "from io import StringIO, BytesIO\n"
+            "s = StringIO()\n"
+            "s.write('hello ')\n"
+            "s.write('signet')\n"
+            "s.seek(0, io.SEEK_SET)\n"
+            "text = s.read()\n"
+            "b = BytesIO(b'abc')\n"
+            "b.seek(0, io.SEEK_END)\n"
+            "b.write(b'def')\n"
+            "raw = b.getvalue()\n"
+            "assert text == 'hello signet'\n"
+            "assert raw == b'abcdef'\n"
+            "pub = set(dir(io))\n"
+            "assert 'StringIO' in pub and 'BytesIO' in pub\n"
+            "assert 'open' not in pub and 'FileIO' not in pub and 'open_code' not in pub\n"
+            "print(text, raw.decode('ascii'))\n"
+        )
+        out = self._run_code(code)
+        self.assertFalse(out.get("isError"), out)
+        self.assertIn("hello signet abcdef", out["content"][0]["text"])
+
+    def test_time_sleep_enforces_per_call_total_and_value_bounds(self) -> None:
+        t0 = time.monotonic()
+        bad_sleeps = [
+            "import time\ntime.sleep(60)",
+            "from time import sleep\nsleep(5.1)",
+            "import time\ntime.sleep(-1)",
+            "import time\ntime.sleep(float('inf'))",
+            "import time\ntime.sleep(float('nan'))",
+            "import time\ntime.sleep(True)",
+            "import time\ntime.sleep('1')",
+        ]
+        for snippet in bad_sleeps:
+            out = self._run_code(snippet)
+            self.assertTrue(out.get("isError"), f"Expected sleep block for {snippet!r}, got {out}")
+        # All rejections must fail fast without sleeping
+        self.assertLess(time.monotonic() - t0, 5.0)
+
+        # Cumulative budget enforcement across multiple small sleeps
+        with (
+            mock.patch.object(codemode_bridge, "MAX_SANDBOX_SLEEP_SECONDS", 0.05),
+            mock.patch.object(codemode_bridge, "MAX_SANDBOX_TOTAL_SLEEP_SECONDS", 0.05),
+        ):
+            out_cum = self._run_code(
+                "import time\n"
+                "time.sleep(0.02)\n"
+                "time.sleep(0.02)\n"
+                "time.sleep(0.02)\n"
+            )
+            self.assertTrue(out_cum.get("isError"), out_cum)
+            self.assertIn("budget", out_cum["content"][0]["text"].lower())
+
+    def test_unsafe_io_and_time_attributes_and_imports_fail_closed(self) -> None:
+        blocked_snippets = [
+            # Unsafe io attributes & imports
+            "from io import open\nopen('/etc/passwd')",
+            "from io import FileIO\nFileIO('/etc/passwd')",
+            "from io import open_code\nopen_code('/etc/passwd')",
+            "from io import TextIOWrapper",
+            "from io import *",
+            "import io\nio.open('/etc/passwd')",
+            "import io\nio.FileIO('/etc/passwd')",
+            "import io\nio.FileIO(0)",
+            "import io\nio.open_code('/etc/passwd')",
+            "import io.open",
+            "from .io import StringIO",
+            # Unsafe time attributes & imports
+            "from time import tzset\ntzset()",
+            "from time import clock_settime",
+            "from time import *",
+            "import time\ntime.tzset()",
+            "import time\ntime.clock_settime(0, 0)",
+            "import time\ntime.sleep.__globals__",
+            "import time.sleep",
+            # Existing sandbox security invariants remain strict
+            "import os",
+            "import pathlib",
+            "from json import _default_decoder",
+            "import io\nio.StringIO.__mro__",
+            "import io\nio.StringIO().fileno()",
+        ]
+        for snippet in blocked_snippets:
+            out = self._run_code(snippet)
+            self.assertTrue(out.get("isError"), f"Expected fail-closed block for {snippet!r}, got {out}")
+
+    def test_meta_tool_description_reflects_new_allowlist(self) -> None:
+        bridge = codemode_bridge.CodeModeBridge("http://127.0.0.1:8787", "test-token")
+        with mock.patch.object(bridge, "_get", return_value={"accounts": [], "peers": []}):
+            tools = {t["name"]: t for t in bridge.build_meta_tools()}
+        desc = tools["signet_execute"]["description"]
+        self.assertIn("io", desc)
+        self.assertIn("time", desc)
+        self.assertIn("next", desc)
+        self.assertIn("StringIO", desc)
+
+
+if __name__ == "__main__":
+    unittest.main()
