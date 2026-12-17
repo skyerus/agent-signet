@@ -167,10 +167,88 @@ class TestCodeModeSandboxBuiltinsAndStdlib(unittest.TestCase):
         with mock.patch.object(bridge, "_get", return_value={"accounts": [], "peers": []}):
             tools = {t["name"]: t for t in bridge.build_meta_tools()}
         desc = tools["signet_execute"]["description"]
+        code_desc = tools["signet_execute"]["inputSchema"]["properties"]["code"]["description"]
         self.assertIn("io", desc)
         self.assertIn("time", desc)
         self.assertIn("next", desc)
         self.assertIn("StringIO", desc)
+        self.assertIn("plain Python 3 source", desc)
+        self.assertIn("```", desc)
+        self.assertIn("Plain Python 3 source", code_desc)
+        self.assertIn("```", code_desc)
+
+    def test_line_1_syntax_errors_surface_clear_self_correcting_hints(self) -> None:
+        cases = [
+            ("```python\nprint(1)\n```", "markdown code fence"),
+            ("curl -s https://example.com", "shell/CLI command"),
+            ("python3 -c 'print(1)'", "shell/CLI command"),
+            ("$ ls -la", "shell/CLI command"),
+            (r"x = 1\nprint(x)", "literal '\\n'"),
+            ("    print(1)", "leading quote or indentation"),
+            ('"print(1)', "leading quote or indentation"),
+        ]
+        for bad_code, expected_phrase in cases:
+            out = self._run_code(bad_code)
+            self.assertTrue(out.get("isError"), f"Expected SyntaxError block for {bad_code!r}")
+            txt = out["content"][0]["text"]
+            self.assertIn("SyntaxError in code:", txt)
+            self.assertIn(expected_phrase, txt, f"Missing targeted diagnosis for {bad_code!r}: {txt}")
+            self.assertIn("Hint: pass plain Python 3 source directly", txt)
+
+        # Later-line syntax error still reports normal SyntaxError without misleading line-1 markdown/shell hint
+        out_line2 = self._run_code("x = 1\ny = [\n")
+        self.assertTrue(out_line2.get("isError"))
+        self.assertIn("SyntaxError in code:", out_line2["content"][0]["text"])
+        self.assertNotIn("markdown code fence", out_line2["content"][0]["text"])
+
+    def test_box_host_mcp_bridge_exposes_same_sandbox_builtins_and_stdlib(self) -> None:
+        import json
+        import socket
+        import tempfile
+        from agent_signet.box import HostMcpBridgeServer
+
+        with tempfile.TemporaryDirectory(prefix="signet-box-sb-") as td:
+            key_file = Path(td) / "host.key"
+            key_file.write_text("00" * 32 + "\n", encoding="ascii")
+            srv = HostMcpBridgeServer(
+                hub_url="http://127.0.0.1:8787",
+                token="test-token",
+                host_key_file=str(key_file),
+                session_id_fn=lambda: "sess-1",
+                transport="tcp",
+            )
+            info = srv.start()
+            self.addCleanup(srv.stop)
+            with socket.create_connection((info["host"], info["port"]), timeout=5) as sock:
+                r = sock.makefile("r", encoding="utf-8")
+                w = sock.makefile("w", encoding="utf-8")
+                w.write(json.dumps({"signet_box_hello": info["pipe_secret"]}) + "\n")
+                w.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "signet_execute",
+                                "arguments": {
+                                    "code": (
+                                        "import io, time\n"
+                                        "val = next(iter([42, 99]))\n"
+                                        "buf = io.StringIO()\n"
+                                        "buf.write(f'val={val} t={time.monotonic() >= 0}')\n"
+                                        "print(buf.getvalue())\n"
+                                    )
+                                },
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                w.flush()
+                resp = json.loads(r.readline())
+            self.assertFalse(resp["result"].get("isError"), resp)
+            self.assertIn("val=42 t=True", resp["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

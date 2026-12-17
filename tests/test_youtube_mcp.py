@@ -223,6 +223,156 @@ class TestYouTubeMCP(unittest.TestCase):
             self.assertEqual(len(cdata["records"]), 2)
             self.assertEqual(cdata["records"][1]["views"], 820)
 
+    def test_analytics_preflight_validation_shorts_normalization_smart_defaults_and_400_hints(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_request(url, method="GET", headers=None, body=None, timeout=45.0, raise_for_status=False):
+            seen_urls.append(url)
+            if "filters=country%3D%3DZZ" in url:
+                return _FakeResp(
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": "The query is not supported.",
+                            "errors": [{"reason": "badRequest"}],
+                        }
+                    },
+                    status=400,
+                )
+            return _FakeResp({"columnHeaders": [{"name": "views"}], "rows": [[123]]})
+
+        with (
+            mock.patch.dict(os.environ, {"access_token": "ya29.ANALYTICS_TEST"}, clear=True),
+            mock.patch.object(youtube_mcp._HTTP_POOL, "request", side_effect=fake_request),
+        ):
+            # 1. Uppercase Shorts/VOD/Live filter values auto-normalize to camelCase required by YouTube Analytics API v2
+            res_shorts = youtube_mcp._handle_call(
+                "get_channel_analytics",
+                {
+                    "start_date": "2026-12-01",
+                    "end_date": "2026-12-16",
+                    "dimensions": "video",
+                    "filters": "creatorContentType==SHORTS",
+                    "sort": "-views",
+                    "max_results": 10,
+                },
+            )
+            self.assertFalse(res_shorts.get("isError", False), res_shorts)
+            self.assertIn("filters=creatorContentType%3D%3Dshorts", seen_urls[-1])
+
+            res_vod = youtube_mcp._handle_call(
+                "get_channel_analytics",
+                {"start_date": "2026-12-01", "end_date": "2026-12-16", "filters": "creatorContentType==VIDEO_ON_DEMAND,LIVE_STREAM"},
+            )
+            self.assertFalse(res_vod.get("isError", False), res_vod)
+            self.assertIn("filters=creatorContentType%3D%3DvideoOnDemand%2CliveStream", seen_urls[-1])
+
+            # 2. Smart dimension-aware defaults when metrics is omitted
+            res_traffic = youtube_mcp._handle_call(
+                "get_channel_analytics",
+                {"start_date": "2026-12-01", "end_date": "2026-12-16", "dimensions": "insightTrafficSourceType"},
+            )
+            self.assertFalse(res_traffic.get("isError", False), res_traffic)
+            self.assertIn("metrics=views%2CestimatedMinutesWatched", seen_urls[-1])
+
+            res_ret = youtube_mcp._handle_call(
+                "get_video_analytics",
+                {"video_id": "WrQuXnIM28Y", "start_date": "2026-12-01", "end_date": "2026-12-16", "dimensions": "elapsedVideoTimeRatio"},
+            )
+            self.assertFalse(res_ret.get("isError", False), res_ret)
+            self.assertIn("metrics=audienceWatchRatio%2CrelativeRetentionPerformance", seen_urls[-1])
+
+            res_demo = youtube_mcp._handle_call(
+                "get_channel_analytics",
+                {"start_date": "2026-12-01", "end_date": "2026-12-16", "dimensions": "ageGroup,gender"},
+            )
+            self.assertFalse(res_demo.get("isError", False), res_demo)
+            self.assertIn("metrics=viewerPercentage", seen_urls[-1])
+
+            # 3. Pre-flight rejections catch invalid combinations BEFORE hitting YouTube API
+            url_count_before = len(seen_urls)
+            invalid_cases = [
+                # video dimension without sort + max_results
+                ("get_channel_analytics", {"dimensions": "video"}, "requires BOTH `sort`"),
+                ("get_channel_analytics", {"dimensions": "video", "sort": "-views"}, "requires BOTH `sort`"),
+                ("get_channel_analytics", {"dimensions": "video", "max_results": 10}, "requires BOTH `sort`"),
+                # video + creatorContentType combined in dimensions
+                (
+                    "get_channel_analytics",
+                    {"dimensions": "video,creatorContentType", "sort": "-views", "max_results": 10},
+                    "filters='creatorContentType==shorts'",
+                ),
+                # unknown creatorContentType filter value
+                ("get_channel_analytics", {"filters": "creatorContentType==reel"}, "Valid YouTube Analytics API v2 values"),
+                # insightTrafficSourceType / deviceType with unsupported metrics
+                (
+                    "get_channel_analytics",
+                    {"dimensions": "insightTrafficSourceType", "metrics": "views,likes,averageViewPercentage"},
+                    "views,engagedViews,estimatedMinutesWatched",
+                ),
+                (
+                    "get_video_analytics",
+                    {"video_id": "WrQuXnIM28Y", "dimensions": "deviceType", "metrics": "views,subscribersGained"},
+                    "does not support metric(s) subscribersGained",
+                ),
+                # elapsedVideoTimeRatio without single video filter or with bad metric
+                (
+                    "get_channel_analytics",
+                    {"dimensions": "elapsedVideoTimeRatio"},
+                    "single video",
+                ),
+                (
+                    "get_video_analytics",
+                    {"video_id": "WrQuXnIM28Y", "dimensions": "elapsedVideoTimeRatio", "metrics": "views"},
+                    "audienceWatchRatio,relativeRetentionPerformance",
+                ),
+                # ageGroup/gender with bad metric
+                (
+                    "get_channel_analytics",
+                    {"dimensions": "ageGroup,gender", "metrics": "views"},
+                    "viewerPercentage",
+                ),
+                # sort referencing unrequested metric/dimension
+                (
+                    "get_channel_analytics",
+                    {"dimensions": "day", "metrics": "views", "sort": "-likes"},
+                    "every `sort` column",
+                ),
+                # start_date > end_date
+                (
+                    "get_channel_analytics",
+                    {"start_date": "2026-12-20", "end_date": "2026-12-10"},
+                    "must be <= end_date",
+                ),
+            ]
+            for tool_name, targs, expected_hint in invalid_cases:
+                bad_res = youtube_mcp._handle_call(tool_name, targs)
+                self.assertTrue(bad_res.get("isError"), f"Expected pre-flight error for {tool_name}({targs})")
+                self.assertIn(expected_hint, bad_res["content"][0]["text"], f"Missing hint for {tool_name}({targs})")
+            self.assertEqual(len(seen_urls), url_count_before, "Pre-flight errors must not issue upstream HTTP calls")
+
+            # 4. Upstream HTTP 400 fallback appends actionable YouTube Analytics v2 query hints
+            res_400 = youtube_mcp._handle_call(
+                "get_channel_analytics",
+                {"start_date": "2026-12-01", "end_date": "2026-12-16", "filters": "country==ZZ"},
+            )
+            self.assertTrue(res_400.get("isError"))
+            err_text = res_400["content"][0]["text"]
+            self.assertIn("The query is not supported", err_text)
+            self.assertIn("creatorContentType==shorts", err_text)
+            self.assertIn("insightTrafficSourceType", err_text)
+            self.assertIn("elapsedVideoTimeRatio", err_text)
+
+        # 5. Tool schemas clearly document valid combinations
+        tools_by_name = {t["name"]: t for t in youtube_mcp.TOOLS}
+        ch_desc = tools_by_name["get_channel_analytics"]["description"]
+        self.assertIn("creatorContentType==shorts", ch_desc)
+        self.assertIn("dimensions='video'", ch_desc)
+        self.assertIn("insightTrafficSourceType", ch_desc)
+        vid_desc = tools_by_name["get_video_analytics"]["description"]
+        self.assertIn("elapsedVideoTimeRatio", vid_desc)
+        self.assertIn("insightTrafficSourceType", vid_desc)
+
     def test_resumable_upload_session_scheduling_and_host_validation(self) -> None:
         seen_bodies: list[dict] = []
 

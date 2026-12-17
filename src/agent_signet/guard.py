@@ -312,11 +312,28 @@ _HOME_STR = str(Path.home())
 _HOME_RESOLVED = Path.home().resolve()
 
 
-def _is_protected_path(path_str: str) -> bool:
+def _path_candidates(path_str: str) -> tuple[str, ...]:
     expanded = os.path.expanduser(path_str)
-    home = _HOME_STR
-    candidates = (path_str, expanded, "~" + expanded[len(home) :]) if expanded.startswith(home) else (path_str, expanded)
-    for cand in candidates:
+    home = str(Path.home())
+    cands: list[str] = [path_str, expanded]
+    if expanded.startswith(home):
+        cands.append("~" + expanded[len(home) :])
+    try:
+        resolved = str(Path(expanded).resolve())
+        if resolved not in cands:
+            cands.append(resolved)
+        resolved_home = str(Path.home().resolve())
+        if resolved.startswith(resolved_home):
+            tilde_res = "~" + resolved[len(resolved_home) :]
+            if tilde_res not in cands:
+                cands.append(tilde_res)
+    except Exception:
+        pass
+    return tuple(cands)
+
+
+def _is_protected_path(path_str: str) -> bool:
+    for cand in _path_candidates(path_str):
         norm = cand.replace("\\", "/")
         for pat in PROTECTED_PATH_PATTERNS:
             if pat in norm or norm.endswith(pat.rstrip("/")):
@@ -325,10 +342,7 @@ def _is_protected_path(path_str: str) -> bool:
 
 
 def _is_protected_write_path(path_str: str) -> bool:
-    expanded = os.path.expanduser(path_str)
-    home = _HOME_STR
-    candidates = (path_str, expanded, "~" + expanded[len(home) :]) if expanded.startswith(home) else (path_str, expanded)
-    for cand in candidates:
+    for cand in _path_candidates(path_str):
         norm = cand.replace("\\", "/").lower()
         for pat in PROTECTED_WRITE_PATH_PATTERNS:
             if pat in norm or norm.endswith(pat.rstrip("/")):
@@ -372,10 +386,7 @@ def _is_sensitive_read_secret_path(path_str: str) -> bool:
     """Return True if a path points to credentials, private keys, env secrets, or protected rules."""
     if _is_protected_path(path_str) or _is_protected_write_path(path_str):
         return True
-    expanded = os.path.expanduser(path_str)
-    home = _HOME_STR
-    candidates = (path_str, expanded, "~" + expanded[len(home) :]) if expanded.startswith(home) else (path_str, expanded)
-    for cand in candidates:
+    for cand in _path_candidates(path_str):
         norm = cand.replace("\\", "/").lower()
         for frag in _SENSITIVE_READ_FRAGMENTS:
             if frag in norm or norm.endswith(frag.rstrip("/")):
@@ -387,6 +398,107 @@ def _is_sensitive_read_secret_path(path_str: str) -> bool:
             return True
         if any(base.endswith(suf) for suf in _SENSITIVE_READ_SUFFIXES):
             return True
+    return False
+
+
+_HARNESS_MCP_VARIANTS = frozenset({"antigravity", "antigravity-cli", "antigravity-acp"})
+_SAFE_MCP_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_DISALLOWED_MCP_SCHEMA_FILENAMES = frozenset(
+    {
+        "mcp_config.json",
+        "hooks.json",
+        "settings.json",
+        "guard.json",
+        "auth.json",
+        "credentials.json",
+        "token.json",
+        "secrets.json",
+        "secret.json",
+        "agents.md",
+        "claude.md",
+    }
+)
+_DIR_READ_TOOLS = frozenset({"list_dir", "find_by_name", "grep_search"})
+
+
+def _extract_mcp_schema_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+    """Return path components relative to a trusted harness `<appDataDir>/mcp` root, or None."""
+    try:
+        home = Path.home().resolve()
+    except Exception:
+        home = _HOME_RESOLVED
+
+    roots: list[Path] = []
+    for base_dotdir in (".gemini", ".riptide-antigravity"):
+        for variant in _HARNESS_MCP_VARIANTS:
+            roots.append(home / base_dotdir / variant / "mcp")
+
+    if artifact_dir:
+        try:
+            art = Path(os.path.expanduser(artifact_dir)).resolve()
+            if art.parent.name == "brain" and len(art.parents) >= 2:
+                roots.append(art.parents[1] / "mcp")
+        except Exception:
+            pass
+
+    for mcp_root in roots:
+        if resolved == mcp_root:
+            return ()
+        try:
+            return resolved.relative_to(mcp_root).parts
+        except ValueError:
+            continue
+
+    # T3 Code Antigravity provider dirs: ~/.t3/userdata/providers/antigravity/<provider-id>/<variant>/mcp/...
+    t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
+    try:
+        t3_rel = resolved.relative_to(t3_agy_root).parts
+    except ValueError:
+        t3_rel = ()
+    if (
+        len(t3_rel) >= 3
+        and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(t3_rel[0])
+        and t3_rel[1] in _HARNESS_MCP_VARIANTS
+        and t3_rel[2] == "mcp"
+    ):
+        return t3_rel[3:]
+
+    return None
+
+
+def _is_safe_mcp_schema_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
+    """Allowlist read-only access to non-secret harness MCP tool schema files (`instructions.md`, `<tool>.json`)."""
+    if not path_str or _is_sensitive_read_secret_path(path_str):
+        return False
+    try:
+        resolved = Path(os.path.expanduser(path_str)).resolve()
+    except Exception:
+        return False
+    if _is_sensitive_read_secret_path(str(resolved)):
+        return False
+
+    rel_parts = _extract_mcp_schema_rel_parts(resolved, artifact_dir=artifact_dir)
+    if rel_parts is None:
+        return False
+
+    # Directory listing/search of `<appDataDir>/mcp` or `<appDataDir>/mcp/<server>`
+    if len(rel_parts) == 0:
+        return tool_name in _DIR_READ_TOOLS
+    if len(rel_parts) == 1:
+        return tool_name in _DIR_READ_TOOLS and bool(_SAFE_MCP_SCHEMA_NAME_RE.fullmatch(rel_parts[0]))
+
+    # Flat schema file read: `<appDataDir>/mcp/<server>/<instructions.md | <tool>.json>`
+    if len(rel_parts) == 2:
+        server_name, file_name = rel_parts
+        if not _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(server_name):
+            return False
+        if not _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(file_name):
+            return False
+        file_low = file_name.lower()
+        if file_low in _DISALLOWED_MCP_SCHEMA_FILENAMES:
+            return False
+        return file_low == "instructions.md" or file_low.endswith(".json")
+
     return False
 
 
@@ -931,7 +1043,8 @@ class LocalGuardEngine:
                 "reason": f"Harness permission_mode={permission_mode}; bypassing Stage B guardian check.",
             }
 
-        # 2. Safe workspace reads (and reads inside this conversation's own artifact/step-output dir)
+        # 2. Safe workspace reads (and reads inside this conversation's own artifact/step-output dir
+        #    or read-only harness MCP tool schema directories)
         if tool_name in READ_TOOLS:
             if not paths or all(_inside_any_workspace(p, workspace_roots) for p in paths):
                 return {"decision": "allow", "stage": "fast_path_read", "reason": "In-workspace read fast-pass."}
@@ -940,6 +1053,17 @@ class LocalGuardEngine:
                     "decision": "auto_approve",
                     "stage": "fast_path_artifact_read",
                     "reason": "Conversation artifact / truncated step-output read fast-pass.",
+                }
+            base_roots = workspace_roots + ([artifact_dir] if artifact_dir else [])
+            if all(
+                _inside_any_workspace(p, base_roots)
+                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                for p in paths
+            ):
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_mcp_schema_read",
+                    "reason": "Read-only harness MCP tool schema/instructions fast-pass.",
                 }
             return None  # Outside-workspace read -> Stage B
 

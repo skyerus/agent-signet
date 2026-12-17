@@ -229,6 +229,9 @@ SIGNET_TOKEN_KEYCHAIN=dev-agent ./deploy/install-mac-guard.sh
 # Or run directly on Linux/macOS
 agent-signet guard serve --host 127.0.0.1 --port 8788
 
+# On a Linux VPS: deploy a git-archive release while preserving persistent mcp-node binaries
+git archive --format=tar origin/main | ssh root@your-server.example.com '/opt/agent-signet/deploy/vps-deploy.sh --tar-stdin'
+
 # On a Linux VPS: migrate Hermes profile tokens to systemd LoadCredentialEncrypted=
 ./deploy/install-linux-systemd-creds.sh
 
@@ -247,6 +250,7 @@ SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
 | [`install-linux-systemd-creds.sh`](deploy/install-linux-systemd-creds.sh) | Migrates VPS Hermes profile tokens into `systemd-creds` (`LoadCredentialEncrypted=`) and removes plaintext `signet.token` files. |
 | [`install-mac-guard.sh`](deploy/install-mac-guard.sh) | Generic macOS LaunchAgent installer (`127.0.0.1:8788`), harness hooks, and baseline Layer 1 permission rails. |
 | [`ssh-tunnel.sh`](deploy/ssh-tunnel.sh) | Parameterized SSH local-forward helper (`SIGNET_SSH_HOST`) for connecting to a remotely hosted Hub. |
+| [`vps-deploy.sh`](deploy/vps-deploy.sh) | Atomic VPS Hub code-tree deployer that relocates/preserves `mcp-node` (`/opt/agent-signet-mcp-node` symlinked into `/opt/agent-signet/mcp-node`), verifies `mcp-server-supabase`, `netlify-mcp`, and `porkbun-mcp` before and after swap, restarts services, and checks `/healthz`. |
 | [`vps-isolate.sh`](deploy/vps-isolate.sh) | Two-user Linux isolation (`signet-host` + `agent-exec` + `bwrap`) for `isolated`-tier VPS agents. |
 | [`vps-split-ops.sh`](deploy/vps-split-ops.sh) | Splits general VPS app ops (`ops` user + scoped `sudoers`) away from root-only Agent Signet control plane directories and service. |
 

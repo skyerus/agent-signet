@@ -523,6 +523,109 @@ class TestCodeModeSearchDiversity(unittest.TestCase):
                 self.assertIn("demo-mail__work__list_messages", names)
                 self.assertTrue(spy.call_args.kwargs.get("force"))
 
+    def test_github_get_repository_search_aliases_hit_repo_inspection_tools(self):
+        gh_copilot_tools = [
+            {
+                "name": "github__personal__create_pull_request",
+                "description": "[github/personal] Create a new pull request in a GitHub repository.",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": False},
+            },
+            {
+                "name": "github__personal__delete_file",
+                "description": "[github/personal] Delete a file from a GitHub repository",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": False},
+            },
+            {
+                "name": "github__personal__get_file_contents",
+                "description": "[github/personal] Get the contents of a file or directory from a GitHub repository",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "github__personal__get_latest_release",
+                "description": "[github/personal] Get the latest release in a GitHub repository",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "github__personal__list_branches",
+                "description": "[github/personal] List branches in a GitHub repository",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "github__personal__list_commits",
+                "description": "[github/personal] Get list of commits of a branch in a GitHub repository.",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "github__personal__list_releases",
+                "description": "[github/personal] List releases in a GitHub repository",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "github__personal__list_repository_collaborators",
+                "description": "[github/personal] List collaborators of a GitHub repository.",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "github__personal__list_tags",
+                "description": "[github/personal] List git tags in a GitHub repository",
+                "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "github__personal__search_repositories",
+                "description": "[github/personal] Find GitHub repositories by name, description, readme, topics, or other metadata.",
+                "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+        ]
+        other_tools = _make_tools("supabase", "rack", ["list_tables", "execute_sql"])
+        all_tools = gh_copilot_tools + other_tools
+
+        bridge = self._bridge()
+        telemetry_events: list[dict] = []
+        with (
+            mock.patch.object(bridge, "fetch_peers", return_value=[]),
+            mock.patch.object(bridge, "fetch_downstream_tools", return_value=all_tools),
+            mock.patch.object(bridge, "_emit_telemetry", side_effect=telemetry_events.append),
+        ):
+            for q, integ in (
+                ("get_repository", "github/personal"),
+                ("get_repo", "github/personal"),
+                ("get repository", "github/personal"),
+                ("list_repositories", "github/personal"),
+                ("repo_info", "github/personal"),
+                ("repository", "github/personal"),
+                ("get_repository", ""),
+                ("github get_repository", ""),
+            ):
+                res = bridge.handle_search({"query": q, "integration": integ})
+                txt = res["content"][0]["text"]
+                self.assertIn("github/personal:search_repositories", txt, f"Missed search_repositories for q={q!r}, integ={integ!r}")
+                if q in ("get_repository", "get_repo", "github get_repository"):
+                    lines = txt.splitlines()
+                    self.assertIn("github/personal:search_repositories", lines[0], f"Expected search_repositories #1 for {q!r}: {lines}")
+                    self.assertIn("github/personal:get_file_contents", txt)
+                    self.assertIn("github/personal:list_branches", txt)
+                    if q in ("get_repository", "get_repo"):
+                        self.assertNotIn("delete_file", txt)
+
+            # Exact literal `get_repository` tool still outranks alias hits if an upstream provides it
+            with_literal = all_tools + _make_tools("github", "personal", ["get_repository"])
+            with mock.patch.object(bridge, "fetch_downstream_tools", return_value=with_literal):
+                res_lit = bridge.handle_search({"query": "get_repository", "integration": "github/personal"})
+                first_line = res_lit["content"][0]["text"].splitlines()[0]
+                self.assertIn("github/personal:get_repository", first_line)
+
+        self.assertEqual([ev for ev in telemetry_events if ev.get("event_type") == "search_miss"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
