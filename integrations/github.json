@@ -3,7 +3,7 @@
   "display_name": "GitHub",
   "protocol": "mcp",
   "category": "developer",
-  "description": "Official GitHub remote MCP integration.",
+  "description": "Official GitHub remote MCP integration for repository discovery/inspection (search_repositories, files, branches, commits, releases, tags), issues, pull requests, and code search.",
   "auth": {
     "type": "bearer",
     "provider": "github"

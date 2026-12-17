@@ -18,6 +18,7 @@ set -euo pipefail
 OPS_USER="${OPS_USER:-ops}"
 OPS_SSH_PUBKEY="${OPS_SSH_PUBKEY:-}"
 SIGNET_CODE_DIR="${SIGNET_CODE_DIR:-/opt/agent-signet}"
+SIGNET_MCP_NODE_DIR="${SIGNET_MCP_NODE_DIR:-/opt/agent-signet-mcp-node}"
 SIGNET_DATA_DIR="${SIGNET_DATA_DIR:-/var/lib/agent-signet}"
 CREDSTORE_DIR="${CREDSTORE_DIR:-/etc/credstore.encrypted}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -60,6 +61,10 @@ echo "==> 3. Locking Agent Signet control plane directories to root-only"
 if [ -d "$SIGNET_CODE_DIR" ]; then
   run chown -R root:root "$SIGNET_CODE_DIR"
   run chmod 0750 "$SIGNET_CODE_DIR"
+fi
+if [ -d "$SIGNET_MCP_NODE_DIR" ]; then
+  run chown -R root:root "$SIGNET_MCP_NODE_DIR"
+  run chmod 0750 "$SIGNET_MCP_NODE_DIR"
 fi
 if [ -d "$SIGNET_DATA_DIR" ]; then
   run chown -R root:root "$SIGNET_DATA_DIR"

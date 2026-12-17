@@ -64,6 +64,59 @@ DEFAULT_ANALYTICS_METRICS = (
     "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,"
     "likes,comments,shares,subscribersGained,subscribersLost"
 )
+TRAFFIC_DEVICE_DEFAULT_METRICS = "views,estimatedMinutesWatched"
+RETENTION_DEFAULT_METRICS = "audienceWatchRatio,relativeRetentionPerformance"
+DEMOGRAPHICS_DEFAULT_METRICS = "viewerPercentage"
+
+_CREATOR_CONTENT_TYPE_ALIASES: dict[str, str] = {
+    "shorts": "shorts",
+    "short": "shorts",
+    "videoondemand": "videoOnDemand",
+    "video_on_demand": "videoOnDemand",
+    "vod": "videoOnDemand",
+    "livestream": "liveStream",
+    "live_stream": "liveStream",
+    "live": "liveStream",
+    "story": "story",
+}
+_VALID_CREATOR_CONTENT_TYPES = ("shorts", "videoOnDemand", "liveStream", "story")
+_TRAFFIC_OR_DEVICE_DIMS = frozenset(
+    {
+        "insightTrafficSourceType",
+        "insightTrafficSourceDetail",
+        "insightPlaybackLocationType",
+        "deviceType",
+        "operatingSystem",
+    }
+)
+_TRAFFIC_OR_DEVICE_UNSUPPORTED_METRICS = frozenset(
+    {
+        "averageViewDuration",
+        "averageViewPercentage",
+        "likes",
+        "dislikes",
+        "comments",
+        "shares",
+        "subscribersGained",
+        "subscribersLost",
+        "videosAddedToPlaylists",
+        "videosRemovedFromPlaylists",
+        "cardClicks",
+        "cardImpressions",
+        "cardClickRate",
+        "cardTeaserClicks",
+        "cardTeaserImpressions",
+        "annotationImpressions",
+        "annotationClicks",
+        "audienceWatchRatio",
+        "relativeRetentionPerformance",
+        "viewerPercentage",
+    }
+)
+_RETENTION_METRICS = frozenset({"audienceWatchRatio", "relativeRetentionPerformance"})
+_DEMOGRAPHICS_DIMS = frozenset({"ageGroup", "gender"})
+_DEMOGRAPHICS_METRICS = frozenset({"viewerPercentage"})
+
 VALID_PRIVACY_STATUSES = frozenset({"private", "unlisted", "public"})
 VALID_THUMBNAIL_MIMES = frozenset({"image/jpeg", "image/png"})
 
@@ -153,51 +206,97 @@ TOOLS: list[dict[str, Any]] = [
         "name": "get_channel_analytics",
         "description": (
             "Query YouTube Analytics API v2 reports for the connected channel "
-            "(views, watch minutes, avg view duration, avg view percentage, likes, comments, shares, subscribers)."
+            "(channel totals, daily trends, Shorts vs. VOD breakdowns, top videos, traffic sources, devices, demographics). "
+            "Valid combinations: "
+            "(1) Channel totals or dimensions='day'|'month'|'country'|'creatorContentType'|'day,creatorContentType' "
+            "support full default metrics + 'engagedViews' (filter Shorts with filters='creatorContentType==shorts'; "
+            "valid values: shorts, videoOnDemand, liveStream, story — uppercase SHORTS is auto-normalized). "
+            "(2) Top videos/Shorts: dimensions='video' REQUIRES BOTH sort (e.g. '-views') and max_results (1-200) "
+            "unless filtered to video==<id>; combine with filters='creatorContentType==shorts' (do NOT pass dimensions='video,creatorContentType'). "
+            "(3) Traffic/device/OS: dimensions='insightTrafficSourceType'|'deviceType'|'operatingSystem' only support "
+            "'views,engagedViews,estimatedMinutesWatched' (auto-selected when metrics is omitted; likes/comments/shares/subscribers/avgView* are unsupported). "
+            "(4) Demographics: dimensions='ageGroup,gender' only supports metrics='viewerPercentage'."
         ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "start_date": {"type": "string", "description": "Start date YYYY-MM-DD (default: 28 days ago UTC)."},
+                "start_date": {"type": "string", "description": "Start date YYYY-MM-DD (default: 28 days ago UTC). Must be <= end_date."},
                 "end_date": {"type": "string", "description": "End date YYYY-MM-DD (default: today UTC)."},
                 "metrics": {
                     "type": "string",
-                    "description": f"Comma-separated YouTube Analytics metrics (default: '{DEFAULT_ANALYTICS_METRICS}').",
+                    "description": (
+                        "Comma-separated YouTube Analytics v2 metrics. Omit to auto-select safe defaults for the requested dimension: "
+                        f"channel/day/video/creatorContentType -> '{DEFAULT_ANALYTICS_METRICS}' (also supports 'engagedViews'); "
+                        f"insightTrafficSourceType/deviceType/operatingSystem -> '{TRAFFIC_DEVICE_DEFAULT_METRICS}' (also supports 'engagedViews'); "
+                        f"elapsedVideoTimeRatio -> '{RETENTION_DEFAULT_METRICS}'; "
+                        f"ageGroup/gender -> '{DEMOGRAPHICS_DEFAULT_METRICS}'."
+                    ),
                 },
                 "dimensions": {
                     "type": "string",
-                    "description": "Optional comma-separated dimensions (e.g. 'day', 'video', 'insightTrafficSourceType').",
+                    "description": (
+                        "Optional comma-separated dimensions: 'day', 'month', 'country', 'creatorContentType', 'day,creatorContentType', "
+                        "'video' (requires sort + max_results unless filtered by video==<id>; cannot combine with creatorContentType), "
+                        "'insightTrafficSourceType', 'deviceType', 'operatingSystem', 'ageGroup,gender', or 'elapsedVideoTimeRatio' (single video==<id> filter required)."
+                    ),
                 },
                 "filters": {
                     "type": "string",
-                    "description": "Optional Analytics filter expression (e.g. 'video==WrQuXnIM28Y' or 'country==GB').",
+                    "description": (
+                        "Optional semicolon-separated Analytics filters, e.g. 'creatorContentType==shorts' "
+                        "(valid creatorContentType values: shorts, videoOnDemand, liveStream, story; uppercase SHORTS is auto-normalized), "
+                        "'video==WrQuXnIM28Y', 'country==GB', or 'creatorContentType==shorts;country==US'."
+                    ),
                 },
-                "sort": {"type": "string", "description": "Optional sort metric/dimension (e.g. '-views' or 'day')."},
-                "max_results": {"type": "integer", "description": "Optional max rows (1-200)."},
+                "sort": {
+                    "type": "string",
+                    "description": (
+                        "Optional sort column prefixed with '-' for descending (e.g. '-views' or 'day'). "
+                        "Must appear in metrics or dimensions. REQUIRED alongside max_results when dimensions='video' without a video==<id> filter."
+                    ),
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Optional max rows (1-200). REQUIRED alongside sort when dimensions='video' without a video==<id> filter.",
+                },
             },
         },
     },
     {
         "name": "get_video_analytics",
         "description": (
-            "Fetch YouTube Analytics retention and engagement metrics for a single video or Short "
-            "(views, avg view duration, avg view percentage, watch time, likes, comments, shares, subscribers)."
+            "Fetch YouTube Analytics API v2 retention, traffic source, and engagement metrics for a single video or Short "
+            "(auto-filtered to video==<video_id>). "
+            "Omit dimensions for full video totals (views, watch minutes, avg view duration/percentage, likes, comments, shares, subscribers). "
+            "Use dimensions='day' for daily trend, dimensions='insightTrafficSourceType' (or 'deviceType'/'operatingSystem') "
+            "with metrics='views,engagedViews,estimatedMinutesWatched' (auto-selected if omitted), or dimensions='elapsedVideoTimeRatio' "
+            "for the audience retention curve (metrics='audienceWatchRatio,relativeRetentionPerformance', auto-selected if omitted)."
         ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
                 "video_id": {"type": "string", "description": "YouTube video ID."},
-                "start_date": {"type": "string", "description": "Start date YYYY-MM-DD (default: 90 days ago UTC)."},
+                "start_date": {"type": "string", "description": "Start date YYYY-MM-DD (default: 90 days ago UTC). Must be <= end_date."},
                 "end_date": {"type": "string", "description": "End date YYYY-MM-DD (default: today UTC)."},
-                "metrics": {"type": "string", "description": "Optional comma-separated metric list override."},
+                "metrics": {
+                    "type": "string",
+                    "description": (
+                        "Optional comma-separated metric list override. Omit to auto-select dimension-compatible defaults "
+                        "(totals/day -> full engagement metrics; insightTrafficSourceType/deviceType/operatingSystem -> 'views,estimatedMinutesWatched'; "
+                        "elapsedVideoTimeRatio -> 'audienceWatchRatio,relativeRetentionPerformance')."
+                    ),
+                },
                 "dimensions": {
                     "type": "string",
-                    "description": "Optional breakdown dimension (e.g. 'day' or 'insightTrafficSourceType'). Omit for totals.",
+                    "description": (
+                        "Optional breakdown dimension: 'day', 'insightTrafficSourceType', 'deviceType', 'operatingSystem', "
+                        "'elapsedVideoTimeRatio' (audience retention curve), or 'ageGroup,gender'. Omit for totals."
+                    ),
                 },
-                "sort": {"type": "string", "description": "Optional sort order."},
-                "max_results": {"type": "integer", "description": "Optional max rows when dimensions is set."},
+                "sort": {"type": "string", "description": "Optional sort column (must appear in metrics or dimensions, e.g. '-views' or 'day')."},
+                "max_results": {"type": "integer", "description": "Optional max rows (1-200) when dimensions is set."},
             },
             "required": ["video_id"],
         },
@@ -577,6 +676,212 @@ def _format_video_summary(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _normalize_analytics_filters(raw_filters: str) -> tuple[str, dict[str, str]]:
+    """Validate and normalize semicolon-separated YouTube Analytics v2 filter expressions."""
+    flt = str(raw_filters or "").strip()
+    if not flt:
+        return "", {}
+    if not _FILTERS_RE.fullmatch(flt):
+        raise ValueError("Invalid filters parameter.")
+    normalized_clauses: list[str] = []
+    filter_map: dict[str, str] = {}
+    for clause in flt.split(";"):
+        part = clause.strip()
+        if not part:
+            continue
+        if "==" not in part:
+            raise ValueError(
+                f"Invalid filter clause '{part}': YouTube Analytics API v2 filters use 'dimension==value' "
+                "(semicolon-separated for multiple filters, e.g. 'creatorContentType==shorts;country==GB')."
+            )
+        key, raw_val = part.split("==", 1)
+        key = key.strip()
+        raw_val = raw_val.strip()
+        if not key or not raw_val:
+            raise ValueError(f"Invalid filter clause '{part}': expected non-empty 'dimension==value'.")
+        if key == "creatorContentType":
+            norm_vals: list[str] = []
+            for item in raw_val.split(","):
+                tok = item.strip()
+                if not tok:
+                    continue
+                mapped = _CREATOR_CONTENT_TYPE_ALIASES.get(tok.lower())
+                if not mapped:
+                    raise ValueError(
+                        f"Invalid creatorContentType filter value '{tok}'. "
+                        f"Valid YouTube Analytics API v2 values are: {', '.join(_VALID_CREATOR_CONTENT_TYPES)} "
+                        "(e.g. filters='creatorContentType==shorts')."
+                    )
+                norm_vals.append(mapped)
+            if not norm_vals:
+                raise ValueError(
+                    "Invalid creatorContentType filter: expected one of "
+                    f"{', '.join(_VALID_CREATOR_CONTENT_TYPES)}."
+                )
+            raw_val = ",".join(norm_vals)
+        filter_map[key] = raw_val
+        normalized_clauses.append(f"{key}=={raw_val}")
+    return ";".join(normalized_clauses), filter_map
+
+
+def _prepare_analytics_query(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+    """Build and pre-flight validate a YouTube Analytics API v2 reports.query request."""
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    default_days = 90 if name == "get_video_analytics" else 28
+    default_start = (today - datetime.timedelta(days=default_days)).isoformat()
+    start_date = _validate_date(args.get("start_date"), default_start, "start_date")
+    end_date = _validate_date(args.get("end_date"), today.isoformat(), "end_date")
+    if start_date > end_date:
+        raise ValueError(f"Invalid date range: start_date ({start_date}) must be <= end_date ({end_date}).")
+
+    dims = ""
+    dim_list: list[str] = []
+    if args.get("dimensions"):
+        dims = str(args["dimensions"]).strip()
+        if not _DIMS_RE.fullmatch(dims):
+            raise ValueError("Invalid dimensions parameter.")
+        dim_list = [d.strip() for d in dims.split(",") if d.strip()]
+        dims = ",".join(dim_list)
+    dim_set = set(dim_list)
+
+    filter_str = ""
+    filter_map: dict[str, str] = {}
+    if name == "get_video_analytics":
+        video_id = _validate_id(args.get("video_id"), "video_id")
+        filter_str = f"video=={video_id}"
+        filter_map = {"video": video_id}
+    elif args.get("filters"):
+        filter_str, filter_map = _normalize_analytics_filters(str(args["filters"]))
+
+    raw_metrics = str(args.get("metrics") or "").strip()
+    if raw_metrics:
+        metrics = raw_metrics
+    elif "elapsedVideoTimeRatio" in dim_set:
+        metrics = RETENTION_DEFAULT_METRICS
+    elif dim_set & _DEMOGRAPHICS_DIMS:
+        metrics = DEMOGRAPHICS_DEFAULT_METRICS
+    elif dim_set & _TRAFFIC_OR_DEVICE_DIMS:
+        metrics = TRAFFIC_DEVICE_DEFAULT_METRICS
+    else:
+        metrics = DEFAULT_ANALYTICS_METRICS
+
+    if not _METRICS_RE.fullmatch(metrics):
+        raise ValueError("Invalid metrics parameter.")
+    metric_list = [m.strip() for m in metrics.split(",") if m.strip()]
+    if not metric_list:
+        raise ValueError("Invalid metrics parameter: at least one metric is required.")
+    metrics = ",".join(metric_list)
+    metric_set = set(metric_list)
+
+    srt = ""
+    if args.get("sort"):
+        srt = str(args["sort"]).strip()
+        if not _SORT_RE.fullmatch(srt):
+            raise ValueError("Invalid sort parameter.")
+
+    max_results_val: int | None = None
+    if args.get("max_results") is not None:
+        max_results_val = max(1, min(200, int(args["max_results"])))
+
+    # Pre-flight YouTube Analytics API v2 compatibility checks
+    if "video" in dim_set and "creatorContentType" in dim_set:
+        raise ValueError(
+            "YouTube Analytics API v2 does not support combining 'video' and 'creatorContentType' in `dimensions`. "
+            "Use `dimensions='video'` with `filters='creatorContentType==shorts'` (plus `sort='-views'` and `max_results=20`) instead."
+        )
+    if "video" in dim_set and "video" not in filter_map:
+        if not srt or max_results_val is None:
+            raise ValueError(
+                "YouTube Analytics API v2 requires BOTH `sort` (e.g. '-views' or '-estimatedMinutesWatched') "
+                "and `max_results` (1-200) when `dimensions` includes 'video' without a `video==<id>` filter. "
+                "Example: dimensions='video', filters='creatorContentType==shorts', sort='-views', max_results=20."
+            )
+
+    if "elapsedVideoTimeRatio" in dim_set:
+        if len(dim_set) > 1:
+            raise ValueError(
+                "YouTube Analytics API v2 requires `dimensions='elapsedVideoTimeRatio'` by itself "
+                "(cannot be combined with other dimensions)."
+            )
+        vid_flt = filter_map.get("video", "")
+        if not vid_flt or "," in vid_flt:
+            raise ValueError(
+                "YouTube Analytics API v2 requires filtering to a single video (`filters='video==<video_id>'`, "
+                "or call `get_video_analytics`) when `dimensions='elapsedVideoTimeRatio'`."
+            )
+        bad_ret = sorted(metric_set - _RETENTION_METRICS)
+        if bad_ret:
+            raise ValueError(
+                f"YouTube Analytics API v2 does not support metric(s) {', '.join(bad_ret)} with `dimensions='elapsedVideoTimeRatio'`. "
+                f"Use `metrics='{RETENTION_DEFAULT_METRICS}'` (or omit `metrics`)."
+            )
+
+    if dim_set & _DEMOGRAPHICS_DIMS:
+        bad_demo = sorted(metric_set - _DEMOGRAPHICS_METRICS)
+        if bad_demo:
+            raise ValueError(
+                f"YouTube Analytics API v2 does not support metric(s) {', '.join(bad_demo)} with `dimensions='{dims}'`. "
+                f"Demographics reports only support `metrics='{DEMOGRAPHICS_DEFAULT_METRICS}'`."
+            )
+
+    if dim_set & _TRAFFIC_OR_DEVICE_DIMS:
+        bad_td = sorted(metric_set & _TRAFFIC_OR_DEVICE_UNSUPPORTED_METRICS)
+        if bad_td:
+            raise ValueError(
+                f"YouTube Analytics API v2 does not support metric(s) {', '.join(bad_td)} with `dimensions='{dims}'`. "
+                "Traffic source, playback location, device, and OS reports only support view/watch-time metrics such as "
+                "'views,engagedViews,estimatedMinutesWatched' (or 'views,estimatedMinutesWatched')."
+            )
+        if "insightTrafficSourceDetail" in dim_set and "insightTrafficSourceType" not in filter_map:
+            raise ValueError(
+                "YouTube Analytics API v2 requires an `insightTrafficSourceType==...` filter "
+                "(e.g. filters='insightTrafficSourceType==YT_SEARCH') when `dimensions` includes 'insightTrafficSourceDetail'."
+            )
+
+    if srt:
+        allowed_sort_cols = metric_set | dim_set
+        for sort_tok in srt.split(","):
+            col = sort_tok.strip().lstrip("-")
+            if col and col not in allowed_sort_cols:
+                raise ValueError(
+                    f"Invalid sort column '{sort_tok.strip()}': YouTube Analytics API v2 requires every `sort` column "
+                    f"to appear in `metrics` or `dimensions` (available: {', '.join(sorted(allowed_sort_cols))})."
+                )
+
+    q: dict[str, Any] = {
+        "ids": "channel==MINE",
+        "startDate": start_date,
+        "endDate": end_date,
+        "metrics": metrics,
+    }
+    if dims:
+        q["dimensions"] = dims
+    if filter_str:
+        q["filters"] = filter_str
+    if srt:
+        q["sort"] = srt
+    if max_results_val is not None:
+        q["maxResults"] = max_results_val
+    return q, start_date, end_date
+
+
+def _format_analytics_400_hint(tool_name: str, query: dict[str, Any]) -> str:
+    """Build a concise self-correcting hint when YouTube Analytics API v2 returns HTTP 400."""
+    dims = query.get("dimensions") or "(none)"
+    flt = query.get("filters") or "(none)"
+    metrics = query.get("metrics") or "(default)"
+    return (
+        f" [YouTube Analytics v2 query hint for {tool_name} — sent dimensions={dims}, filters={flt}, metrics={metrics}: "
+        "Valid combinations include: "
+        "(1) Channel/Shorts totals or daily trend: dimensions=''|'day'|'creatorContentType'|'day,creatorContentType' with default metrics (+ engagedViews), "
+        "optional filters='creatorContentType==shorts' (values: shorts, videoOnDemand, liveStream, story); "
+        "(2) Top videos/Shorts: dimensions='video', sort='-views', max_results=20 (optional filters='creatorContentType==shorts'; do not combine video+creatorContentType in dimensions); "
+        "(3) Traffic/device/OS: dimensions='insightTrafficSourceType'|'deviceType'|'operatingSystem' with metrics='views,engagedViews,estimatedMinutesWatched' (no likes/comments/shares/subscribers/avgView*); "
+        "(4) Single-video retention curve: get_video_analytics(..., dimensions='elapsedVideoTimeRatio', metrics='audienceWatchRatio,relativeRetentionPerformance'); "
+        "(5) Demographics: dimensions='ageGroup,gender', metrics='viewerPercentage'.]"
+    )
+
+
 def _normalize_analytics(payload: dict[str, Any]) -> dict[str, Any]:
     headers = payload.get("columnHeaders") if isinstance(payload.get("columnHeaders"), list) else []
     col_names = [str(h.get("name") or f"col_{idx}") for idx, h in enumerate(headers) if isinstance(h, dict)]
@@ -742,41 +1047,14 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
 
         elif name in {"get_channel_analytics", "get_video_analytics"}:
-            today = datetime.datetime.now(datetime.timezone.utc).date()
-            default_days = 90 if name == "get_video_analytics" else 28
-            default_start = (today - datetime.timedelta(days=default_days)).isoformat()
-            start_date = _validate_date(args.get("start_date"), default_start, "start_date")
-            end_date = _validate_date(args.get("end_date"), today.isoformat(), "end_date")
-            metrics = str(args.get("metrics") or DEFAULT_ANALYTICS_METRICS).strip()
-            if not _METRICS_RE.fullmatch(metrics):
-                raise ValueError("Invalid metrics parameter.")
-            q = {
-                "ids": "channel==MINE",
-                "startDate": start_date,
-                "endDate": end_date,
-                "metrics": metrics,
-            }
-            if args.get("dimensions"):
-                dims = str(args["dimensions"]).strip()
-                if not _DIMS_RE.fullmatch(dims):
-                    raise ValueError("Invalid dimensions parameter.")
-                q["dimensions"] = dims
-            if name == "get_video_analytics":
-                video_id = _validate_id(args.get("video_id"), "video_id")
-                q["filters"] = f"video=={video_id}"
-            elif args.get("filters"):
-                flt = str(args["filters"]).strip()
-                if not _FILTERS_RE.fullmatch(flt):
-                    raise ValueError("Invalid filters parameter.")
-                q["filters"] = flt
-            if args.get("sort"):
-                srt = str(args["sort"]).strip()
-                if not _SORT_RE.fullmatch(srt):
-                    raise ValueError("Invalid sort parameter.")
-                q["sort"] = srt
-            if args.get("max_results") is not None:
-                q["maxResults"] = max(1, min(200, int(args["max_results"])))
-            _, _, body = _api_request("GET", f"{ANALYTICS_API_BASE}/reports", token=token, query=q)
+            q, start_date, end_date = _prepare_analytics_query(name, args)
+            try:
+                _, _, body = _api_request("GET", f"{ANALYTICS_API_BASE}/reports", token=token, query=q)
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "HTTP 400" in msg:
+                    raise RuntimeError(msg + _format_analytics_400_hint(name, q)) from exc
+                raise
             data = _normalize_analytics(body if isinstance(body, dict) else {})
             data["start_date"] = start_date
             data["end_date"] = end_date

@@ -241,6 +241,43 @@ SEARCH_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "uploads": ("upload", "put"),
     "url": ("urls", "signed_url", "public_url", "upload_url", "link"),
     "urls": ("url", "signed_url", "public_url", "upload_url", "link"),
+    "repo": ("repository", "repositories", "search_repositories", "get_file_contents"),
+    "repos": ("repositories", "repository", "search_repositories"),
+    "repository": ("repositories", "search_repositories", "repo"),
+    "repositories": ("repository", "search_repositories", "repo"),
+}
+# Ranked replacement tool-name aliases when an upstream MCP omits a commonly guessed tool name
+# (e.g. GitHub Copilot MCP exposes `search_repositories` + `get_file_contents` instead of `get_repository`).
+SEARCH_TOOL_ALIASES: dict[str, tuple[str, ...]] = {
+    "get_repository": (
+        "search_repositories",
+        "get_file_contents",
+        "list_branches",
+        "list_commits",
+        "list_releases",
+        "get_latest_release",
+        "list_tags",
+        "list_repository_collaborators",
+    ),
+    "get_repo": (
+        "search_repositories",
+        "get_file_contents",
+        "list_branches",
+        "list_commits",
+        "list_releases",
+        "get_latest_release",
+        "list_tags",
+        "list_repository_collaborators",
+    ),
+    "repo_info": (
+        "search_repositories",
+        "get_file_contents",
+        "list_branches",
+        "list_commits",
+        "list_releases",
+    ),
+    "list_repositories": ("search_repositories",),
+    "list_repos": ("search_repositories",),
 }
 MAX_STDOUT_CHARS = 32_000
 MAX_SANDBOX_SLEEP_SECONDS = 5.0
@@ -474,12 +511,64 @@ except Exception:
 """
 
 
+def _format_syntax_error_hint(code: str, exc: SyntaxError) -> str:
+    """Return a clear, self-correcting SyntaxError message (with targeted hints for line-1 formatting errors)."""
+    base = f"SyntaxError in code: {exc}"
+    lines = code.splitlines()
+    first_nonempty_lineno = next((idx + 1 for idx, ln in enumerate(lines) if ln.strip()), 1)
+    is_line1_err = exc.lineno is None or exc.lineno <= first_nonempty_lineno
+    if not is_line1_err:
+        return base
+
+    stripped = code.lstrip()
+    reasons: list[str] = []
+    if stripped.startswith("```"):
+        reasons.append("Detected markdown code fence (```) on line 1 — strip markdown fences and pass raw Python 3 source only.")
+    elif (
+        stripped.startswith("$ ")
+        or any(
+            stripped.startswith(cmd)
+            for cmd in (
+                "curl ",
+                "wget ",
+                "bash ",
+                "sh ",
+                "zsh ",
+                "python ",
+                "python3 ",
+                "gh ",
+                "git ",
+                "ssh ",
+                "scp ",
+                "npm ",
+                "npx ",
+                "node ",
+                "jq ",
+            )
+        )
+    ):
+        reasons.append("Detected shell/CLI command syntax on line 1 — signet_execute runs Python 3 only (use signet.call(...) instead of shell commands).")
+    elif "line continuation character" in str(exc).lower() or ("\\n" in code and "\n" not in code):
+        reasons.append("Detected literal '\\n' escape sequence — pass real newline characters in `code`, not a JSON-escaped string.")
+    elif isinstance(exc, IndentationError) or stripped.startswith(('"', "'")):
+        reasons.append("Detected unexpected leading quote or indentation on line 1 — pass plain, unquoted, unindented Python 3 source starting at column 0.")
+
+    hint = (
+        "Hint: pass plain Python 3 source directly in `code` "
+        "(no ``` markdown fences, no shell commands, no wrapping quotes, and real newlines), "
+        "e.g. `res = signet.call('integration/instance:tool', ...); print(res)`."
+    )
+    if reasons:
+        return f"{base}. {' '.join(reasons)} {hint}"
+    return f"{base}. {hint}"
+
+
 def validate_code_ast(code: str) -> str | None:
     """Static AST guard rejecting unsafe imports, builtins, and dunder attribute escapes."""
     try:
         tree = ast.parse(code, mode="exec")
     except SyntaxError as exc:
-        return f"SyntaxError in code: {exc}"
+        return _format_syntax_error_hint(code, exc)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1052,7 +1141,8 @@ class CodeModeBridge:
             {
                 "name": "signet_execute",
                 "description": (
-                    "Execute a short Python snippet inside a secretless sandbox with a pre-injected `signet` client. "
+                    "Execute a short Python 3 snippet inside a secretless sandbox with a pre-injected `signet` client. "
+                    "Pass plain Python 3 source code only in `code` (no markdown ``` fences, no shell/CLI commands, no wrapping quotes, and real newlines). "
                     "Call tools via `signet.call('<integration>/<instance>:<tool>', arg=val)`, inspect network peers via `signet.peers(trait=..., query=...)`, "
                     "inspect this agent's active/missing standing cron mandates via `signet.cron_mandates()`, "
                     "and `print(...)` only the concise result. "
@@ -1069,7 +1159,14 @@ class CodeModeBridge:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "code": {"type": "string", "description": "Python snippet using signet.call(...), signet.peers(...), and print(...)."},
+                        "code": {
+                            "type": "string",
+                            "description": (
+                                "Plain Python 3 source code only — no markdown ``` fences, shell commands, or leading/trailing wrapping quotes; use real newlines "
+                                "(e.g. \"res = signet.call('github/personal:get_me')\\nprint(res)\"). "
+                                "Uses signet.call(...), signet.peers(...), and print(...)."
+                            ),
+                        },
                         "intent": {"type": "string", "description": "Optional brief note on what you are trying to accomplish (diagnostic telemetry only; never used for authorization)."},
                         "_signet_ticket": {"type": "string", "description": "Internal single-use host execution ticket injected by Signet hooks."},
                     },
@@ -1229,6 +1326,7 @@ class CodeModeBridge:
                     matched_toks = 0
                     syn_toks = 0
                     alias_scope_hit = False
+                    tool_name_low = tool_name.lower()
                     for tok in tokens:
                         alias_target = SEARCH_INTEGRATION_ALIASES.get(tok)
                         if alias_target and alias_target in scope_low:
@@ -1241,9 +1339,17 @@ class CodeModeBridge:
                         if tok in extended_haystack:
                             syn_toks += 1
                             continue
+                        alias_tools = SEARCH_TOOL_ALIASES.get(tok)
+                        if alias_tools and tool_name_low in alias_tools:
+                            syn_toks += len(alias_tools) - alias_tools.index(tool_name_low)
+                            continue
                         syns = SEARCH_TOKEN_SYNONYMS.get(tok)
                         if syns and any(s in extended_haystack for s in syns):
                             syn_toks += 1
+                    if len(tokens) >= 2:
+                        joined_alias = SEARCH_TOOL_ALIASES.get("_".join(tokens))
+                        if joined_alias and tool_name_low in joined_alias:
+                            syn_toks += len(joined_alias) - joined_alias.index(tool_name_low)
                     if matched_toks == 0 and syn_toks == 0 and not peer_matched:
                         continue
                     scope_hit = 1 if (peer_matched or alias_scope_hit or any(tok in scope_low for tok in tokens)) else 0
