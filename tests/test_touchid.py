@@ -433,6 +433,263 @@ class TestTouchIdApproval(unittest.TestCase):
         self.assertEqual(tamp_ev["decision"], "deny")
         self.assertEqual(tamp_ev["tier"], "policy_tamper_detected")
 
+    def test_touchid_timeout_config_and_clear_expired_prompt_messages(self):
+        from agent_signet.cli import _admin_http_with_owner_touchid
+        from agent_signet.touchid import (
+            DEFAULT_TOUCHID_TIMEOUT,
+            OwnerPolicyChallengeManager,
+            TouchIdChallengeManager,
+            resolve_touchid_timeout,
+        )
+
+        sys.path.insert(0, str(ROOT / "adapters"))
+        import codemode_bridge
+
+        # 1. Default timeout is 180s and SIGNET_TOUCHID_TIMEOUT overrides + clamps safely
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SIGNET_TOUCHID_TIMEOUT", None)
+            self.assertEqual(resolve_touchid_timeout(), DEFAULT_TOUCHID_TIMEOUT)
+            self.assertEqual(resolve_touchid_timeout(), 180.0)
+            self.assertEqual(codemode_bridge._get_touchid_timeout(), 180.0)
+            mgr = TouchIdChallengeManager()
+            ch = mgr.create("mac-agent", "mcp:demo-mail/work:delete_permanently", {}, "test")
+            self.assertGreaterEqual(ch.expires_at, int(__import__("time").time()) + 170)
+            omgr = OwnerPolicyChallengeManager()
+            och = omgr.create(action="test", target_id="x", payload_fn=lambda n: b"p", reason="test")
+            self.assertGreaterEqual(och.expires_at, int(__import__("time").time()) + 170)
+
+        with patch.dict(os.environ, {"SIGNET_TOUCHID_TIMEOUT": "240"}):
+            self.assertEqual(resolve_touchid_timeout(), 240.0)
+            self.assertEqual(codemode_bridge._get_touchid_timeout(), 240.0)
+
+        with patch.dict(os.environ, {"SIGNET_TOUCHID_TIMEOUT": "9999"}):
+            self.assertEqual(resolve_touchid_timeout(), 600.0)
+            self.assertEqual(codemode_bridge._get_touchid_timeout(), 600.0)
+
+        with patch.dict(os.environ, {"SIGNET_TOUCHID_TIMEOUT": "not-a-number"}):
+            self.assertEqual(resolve_touchid_timeout(), 180.0)
+            self.assertEqual(codemode_bridge._get_touchid_timeout(), 180.0)
+
+        # 2. CodeModeBridge surfaces a clear [touchid_timeout] retry message and passes configured timeout
+        fake_bin = self.root / "fake-touchid"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        bridge = codemode_bridge.CodeModeBridge(self.url, self.token)
+        self.addCleanup(bridge.close)
+        seen_timeouts: list[float] = []
+
+        def fake_subproc_timeout(cmd, **kwargs):
+            seen_timeouts.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SIGNET_TOUCHID_BIN": str(fake_bin),
+                    "SIGNET_TOUCHID_TAG": "io.agent-signet.touchid.laptop",
+                    "SIGNET_TOUCHID_TIMEOUT": "195",
+                },
+            ),
+            patch.object(
+                bridge,
+                "_resolve_tool",
+                return_value=(
+                    "supabase__rack__execute_sql",
+                    {"name": "supabase__rack__execute_sql", "annotations": {"readOnlyHint": False, "destructiveHint": True}},
+                ),
+            ),
+            patch.object(
+                bridge,
+                "_post",
+                return_value={
+                    "decision": "touchid_required",
+                    "challenge": {
+                        "challenge_id": "tch_abc",
+                        "tool_uri": "mcp:supabase/rack:execute_sql",
+                        "payload_to_sign": "signet-touchid-v1\ntch_abc\nmac-agent\nmcp:supabase/rack:execute_sql",
+                    },
+                },
+            ),
+            patch.object(codemode_bridge.subprocess, "run", side_effect=fake_subproc_timeout),
+        ):
+            res = bridge._execute_nested_call("supabase/rack:execute_sql", {"query": "DELETE FROM x"}, "exec-1")
+            self.assertFalse(res["ok"])
+            self.assertEqual(seen_timeouts, [195.0])
+            self.assertIn("[touchid_timeout]", res["error"])
+            self.assertIn("195s", res["error"])
+            self.assertIn("expired", res["error"].lower())
+            self.assertIn("retry", res["error"].lower())
+
+        # 3. CLI _admin_http_with_owner_touchid also honors SIGNET_TOUCHID_TIMEOUT and emits clear timeout error
+        _, owner_pub = _openssl_generate_p256_keypair(self.root / "own-to" if (self.root / "own-to").mkdir() is None else self.root)
+        st_enr, _ = self._post(
+            "/admin/api/owner-keys",
+            {"pubkey_hex": owner_pub, "label": "Owner Timeout Key"},
+            admin=True,
+        )
+        self.assertEqual(st_enr, 200)
+        cli_timeouts: list[float] = []
+
+        def fake_cli_timeout(cmd, **kwargs):
+            cli_timeouts.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SIGNET_ADMIN_TOKEN": self.ctx.admin_token,
+                    "SIGNET_TOUCHID_TIMEOUT": "210",
+                },
+            ),
+            patch("subprocess.run", side_effect=fake_cli_timeout),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_err:
+                _admin_http_with_owner_touchid(
+                    self.url,
+                    self.root,
+                    "/admin/api/agents/mac-agent/grants",
+                    {"grants": [{"integration": "demo-mail", "instance": "work"}]},
+                    touchid_bin=str(fake_bin),
+                    touchid_tag="io.agent-signet.touchid.laptop",
+                )
+            self.assertEqual(cli_timeouts, [210.0])
+            self.assertIn("210s", str(ctx_err.exception))
+            self.assertIn("expired", str(ctx_err.exception).lower())
+            self.assertIn("retry", str(ctx_err.exception).lower())
+
+    def test_readonly_supabase_execute_sql_does_not_trigger_touchid_while_writes_remain_guarded(self):
+        from agent_signet.policy import evaluate_rbac_and_tier, is_strictly_readonly_sql
+
+        # 1. Policy unit check: EXPLAIN SELECT allowed, EXPLAIN ANALYZE/ANALYSE and mutations rejected
+        for safe_sql in (
+            "SELECT id FROM workouts LIMIT 5",
+            "WITH recent AS (SELECT id FROM workouts LIMIT 10) SELECT * FROM recent",
+            "EXPLAIN SELECT id FROM workouts WHERE id = 1",
+            "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT id FROM workouts",
+            "EXPLAIN (VERBOSE) WITH r AS (SELECT 1) SELECT * FROM r",
+        ):
+            self.assertTrue(is_strictly_readonly_sql(safe_sql), f"Expected read-only SQL to pass: {safe_sql}")
+
+        for unsafe_sql in (
+            "EXPLAIN ANALYZE SELECT id FROM workouts",
+            "EXPLAIN ANALYSE SELECT id FROM workouts",
+            "EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM workouts",
+            "EXPLAIN (ANALYSE true) SELECT id FROM workouts",
+            "EXPLAIN DELETE FROM workouts WHERE id = 1",
+            "INSERT INTO workouts (name) VALUES ('bench')",
+            "UPDATE workouts SET name = 'squat' WHERE id = 1",
+            "DELETE FROM workouts WHERE id = 1",
+            "DROP TABLE workouts",
+            "SELECT 1; DELETE FROM workouts",
+            "WITH d AS (DELETE FROM workouts RETURNING *) SELECT * FROM d",
+        ):
+            self.assertFalse(is_strictly_readonly_sql(unsafe_sql), f"Expected mutating SQL to fail: {unsafe_sql}")
+
+        # 2. Policy tier check with MCP destructiveHint=True (official @supabase/mcp-server-supabase metadata)
+        supa_meta = {"name": "execute_sql", "annotations": {"readOnlyHint": False, "destructiveHint": True}}
+        default_grant = [{"integration": "supabase", "instance": "rack"}]
+        ro_dec = evaluate_rbac_and_tier(
+            default_grant,
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_meta=supa_meta,
+            tool_args={"query": "SELECT id FROM workouts LIMIT 5"},
+            confirm_destructive=True,
+        )
+        self.assertEqual(ro_dec.tier, "silent_allow")
+
+        explain_dec = evaluate_rbac_and_tier(
+            default_grant,
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_meta=supa_meta,
+            tool_args={"query": "EXPLAIN SELECT id FROM workouts LIMIT 5"},
+            confirm_destructive=True,
+        )
+        self.assertEqual(explain_dec.tier, "silent_allow")
+
+        rw_dec = evaluate_rbac_and_tier(
+            default_grant,
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_meta=supa_meta,
+            tool_args={"query": "DELETE FROM workouts WHERE id = 1"},
+            confirm_destructive=True,
+        )
+        self.assertEqual(rw_dec.tier, "hard_confirm")
+
+        explain_analyze_dec = evaluate_rbac_and_tier(
+            default_grant,
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_meta=supa_meta,
+            tool_args={"query": "EXPLAIN ANALYZE SELECT id FROM workouts"},
+            confirm_destructive=True,
+        )
+        self.assertEqual(explain_analyze_dec.tier, "hard_confirm")
+
+        # Explicit grant hard_confirm override or auto_approve_reads=False MUST still require hard_confirm!
+        explicit_hc = evaluate_rbac_and_tier(
+            [{"integration": "supabase", "instance": "rack", "hard_confirm": ["execute_sql"]}],
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_meta=supa_meta,
+            tool_args={"query": "SELECT 1"},
+            confirm_destructive=True,
+        )
+        self.assertEqual(explicit_hc.tier, "hard_confirm")
+
+        no_auto_reads = evaluate_rbac_and_tier(
+            [{"integration": "supabase", "instance": "rack", "auto_approve_reads": False}],
+            "mcp:supabase/rack:execute_sql",
+            registry=self.ctx.registry,
+            tool_meta=supa_meta,
+            tool_args={"query": "SELECT 1"},
+            confirm_destructive=True,
+        )
+        self.assertEqual(no_auto_reads.tier, "hard_confirm")
+
+        # 3. End-to-end Hub /v1/evaluate with standard-tier Touch ID agent + cached destructiveHint execute_sql
+        _, pub_hex = _openssl_generate_p256_keypair(self.root / "sql-tid" if (self.root / "sql-tid").mkdir() is None else self.root)
+        supa_up = self.ctx.store.upsert_upstream("supabase", "rack", "http", {"url": "https://mcp.supabase.com/mcp"})
+        cached_supa_tools = [supa_meta, *self.ctx.upstreams._supabase_storage.list_tools(supa_up)]
+        self.ctx.store.set_cached_tools("supabase/rack", cached_supa_tools)
+        _, supa_tok = self.ctx.store.create_agent(
+            "laptop-codex-test",
+            "Laptop Codex",
+            [{"integration": "supabase", "instance": "rack"}],
+            assurance_tier="standard",
+        )
+        self.ctx.store.register_touchid_key("laptop-codex-test", pub_hex, label="Laptop Touch ID")
+        supa_key = self.root / "supa-host.key"
+        supa_key.write_text(self.ctx.store.host_key_for_agent("laptop-codex-test").hex(), encoding="ascii")
+
+        def eval_as_codex(sql_query: str) -> dict:
+            body = json.dumps(
+                {
+                    "tool_name": "supabase__rack__execute_sql",
+                    "tool_args": {"query": sql_query},
+                    "conversation_id": "conv-supa-sql",
+                    "user_messages": ["Inspect workouts and delete broken test row"],
+                    "touchid_capable": True,
+                }
+            ).encode("utf-8")
+            with patch.dict(os.environ, {"SIGNET_HOST_KEY_FILE": str(supa_key)}):
+                headers = {"Content-Type": "application/json", "Authorization": f"Bearer {supa_tok}"}
+                headers.update(host_headers("/v1/evaluate", body))
+            req = urllib.request.Request(self.url + "/v1/evaluate", data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        ro_ev = eval_as_codex("SELECT id, title FROM workouts LIMIT 10")
+        self.assertEqual(ro_ev["decision"], "allow")
+        self.assertEqual(ro_ev["tier"], "silent_allow")
+
+        rw_ev = eval_as_codex("DELETE FROM workouts WHERE id = 999")
+        self.assertEqual(rw_ev["decision"], "touchid_required")
+        self.assertEqual(rw_ev["tier"], "touchid_required")
+
 
 if __name__ == "__main__":
     unittest.main()

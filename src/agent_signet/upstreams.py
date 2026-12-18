@@ -30,6 +30,100 @@ from .supabase_tools import (
     get_supabase_storage_tool_spec,
 )
 
+PEER_RPC_DEFAULT_TIMEOUT = 60.0
+PEER_RPC_LIST_TOOLS_TIMEOUT = 15.0
+PEER_RPC_LONG_RUNNING_DEFAULT_TIMEOUT = 210.0  # 180s peer turn default + 30s startup headroom
+PEER_RPC_TIMEOUT_HEADROOM = 30.0
+PEER_RPC_MIN_TIMEOUT = 0.1
+PEER_RPC_MAX_TIMEOUT = 660.0
+PEER_RPC_LONG_RUNNING_TOOLS = frozenset(
+    {
+        "riptide_send_message",
+        "t3_start_thread",
+        "t3_send_message",
+    }
+)
+
+
+def _parse_positive_timeout(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if f > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        return f if f > 0 else None
+    return None
+
+
+def resolve_peer_rpc_timeout(
+    cfg: dict[str, Any] | None,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout_override: float | None = None,
+) -> float:
+    """
+    Compute the HTTP timeout for a `peer_rpc` request:
+      - `tools/list` stays fast (default 15s, max 60s, or explicit probe override).
+      - Per-peer `config.timeout` / `config.timeout_seconds` overrides the baseline when configured.
+      - Long-running peer agent turns (`riptide_send_message`, `t3_start_thread`, `t3_send_message`)
+        default to 210s (180s peer default + 30s headroom) unless `wait=False`.
+      - Caller-supplied `timeout_seconds` / `wait_timeout_seconds` / `timeout` in `tool_args` is honored
+        with +30s headroom and safely clamped to [0.1s, 660s].
+    """
+    if timeout_override is not None:
+        return max(PEER_RPC_MIN_TIMEOUT, min(float(timeout_override), PEER_RPC_MAX_TIMEOUT))
+
+    cfg_map = cfg if isinstance(cfg, dict) else {}
+    cfg_timeout = _parse_positive_timeout(cfg_map.get("timeout"))
+    if cfg_timeout is None:
+        cfg_timeout = _parse_positive_timeout(cfg_map.get("timeout_seconds"))
+
+    if method == "tools/list":
+        base = cfg_timeout if cfg_timeout is not None else PEER_RPC_LIST_TOOLS_TIMEOUT
+        return max(PEER_RPC_MIN_TIMEOUT, min(base, 60.0))
+
+    p = params if isinstance(params, dict) else {}
+    tool_name = str(p.get("name") or "").strip() if method == "tools/call" else ""
+    tool_args = p.get("arguments") if isinstance(p.get("arguments"), dict) else {}
+    is_async_nowait = tool_args.get("wait") is False
+
+    arg_timeout: float | None = None
+    if method == "tools/call" and not is_async_nowait:
+        for key in ("timeout_seconds", "wait_timeout_seconds", "timeout"):
+            parsed = _parse_positive_timeout(tool_args.get(key))
+            if parsed is not None:
+                arg_timeout = parsed
+                break
+
+    if cfg_timeout is not None:
+        base = cfg_timeout
+    elif tool_name in PEER_RPC_LONG_RUNNING_TOOLS and not is_async_nowait:
+        base = PEER_RPC_LONG_RUNNING_DEFAULT_TIMEOUT
+    else:
+        base = PEER_RPC_DEFAULT_TIMEOUT
+
+    if arg_timeout is not None:
+        with_headroom = arg_timeout + PEER_RPC_TIMEOUT_HEADROOM
+        if cfg_timeout is not None:
+            effective = max(base, with_headroom)
+        elif tool_name in PEER_RPC_LONG_RUNNING_TOOLS:
+            effective = with_headroom
+        else:
+            effective = max(base, with_headroom)
+    else:
+        effective = base
+
+    return max(PEER_RPC_MIN_TIMEOUT, min(effective, PEER_RPC_MAX_TIMEOUT))
+
 
 @dataclass
 class _StdioEntry:
@@ -425,7 +519,13 @@ class UpstreamManager:
                 metadata=acct["metadata"],
             )
 
-    def list_tools(self, upstream: dict[str, Any], force: bool = False) -> list[dict[str, Any]]:
+    def list_tools(
+        self,
+        upstream: dict[str, Any],
+        force: bool = False,
+        *,
+        timeout_override: float | None = None,
+    ) -> list[dict[str, Any]]:
         uid = upstream["id"]
         now = time.monotonic()
         if not force:
@@ -460,7 +560,9 @@ class UpstreamManager:
             elif transport == "http":
                 tools = list((self._http_rpc(upstream, "tools/list", {})).get("tools") or [])
             elif transport == "peer_rpc":
-                tools = list((self._peer_rpc(upstream, "tools/list", {})).get("tools") or [])
+                tools = list(
+                    (self._peer_rpc(upstream, "tools/list", {}, timeout_override=timeout_override)).get("tools") or []
+                )
             elif transport == "stdio":
                 tools = list((self._stdio_rpc(upstream, "tools/list", {})).get("tools") or [])
             else:
@@ -598,13 +700,32 @@ class UpstreamManager:
         if transport == "http":
             return self._http_rpc(upstream, "tools/call", {"name": tool_name, "arguments": tool_args})
         if transport == "peer_rpc":
-            raw = self._peer_rpc(upstream, "tools/call", {"name": tool_name, "arguments": tool_args})
+            try:
+                raw = self._peer_rpc(upstream, "tools/call", {"name": tool_name, "arguments": tool_args})
+            except RuntimeError as exc:
+                if "unknown tool" in str(exc).lower():
+                    self.invalidate_tool_cache(upstream["id"])
+                    if tool_name == "t3_list_peers":
+                        return self._synthesize_single_peer_t3_list_peers(upstream)
+                raise
             if isinstance(raw, dict) and isinstance(raw.get("content"), list):
+                if raw.get("isError") and "unknown tool" in json.dumps(raw.get("content"), ensure_ascii=True).lower():
+                    self.invalidate_tool_cache(upstream["id"])
+                    if tool_name == "t3_list_peers":
+                        return self._synthesize_single_peer_t3_list_peers(upstream)
                 return raw
             result = raw.get("result") if (isinstance(raw, dict) and "result" in raw) else raw
             if isinstance(result, dict) and isinstance(result.get("content"), list):
+                if result.get("isError") and "unknown tool" in json.dumps(result.get("content"), ensure_ascii=True).lower():
+                    self.invalidate_tool_cache(upstream["id"])
+                    if tool_name == "t3_list_peers":
+                        return self._synthesize_single_peer_t3_list_peers(upstream)
                 return result
             is_err = bool(isinstance(result, dict) and result.get("error"))
+            if is_err and "unknown tool" in str(result.get("error") or "").lower():
+                self.invalidate_tool_cache(upstream["id"])
+                if tool_name == "t3_list_peers":
+                    return self._synthesize_single_peer_t3_list_peers(upstream)
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=True)
             out: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
             if is_err:
@@ -614,13 +735,45 @@ class UpstreamManager:
             return self._stdio_rpc(upstream, "tools/call", {"name": tool_name, "arguments": tool_args})
         raise ValueError(f"Unsupported upstream transport: {transport}")
 
-    def _peer_rpc(self, upstream: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _synthesize_single_peer_t3_list_peers(self, upstream: dict[str, Any]) -> dict[str, Any]:
+        """Fallback when a peer t3_bridge_server advertises t3_list_peers in tools/list without implementing it.
+
+        Scoped strictly to the single target peer the caller already passed RBAC for (never discloses other peers).
+        """
+        peer_id = str(upstream.get("instance_id") or "").strip() or "default"
+        peer = self._store.get_peer(peer_id) if peer_id else None
+        peer_name = str((peer or {}).get("name") or peer_id)
+        payload = {
+            "defaultPeer": peer_id,
+            "peers": [
+                {
+                    "id": peer_id,
+                    "name": peer_name,
+                    "default": True,
+                    "online": True,
+                }
+            ],
+            "note": (
+                f"Peer 'peer/{peer_id}' is reachable (single-peer t3_bridge_server fallback; "
+                "use signet.peers() or signet_search(integration='peer') to list all Agent Signet peers in your scope)."
+            ),
+        }
+        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=True)}]}
+
+    def _peer_rpc(
+        self,
+        upstream: dict[str, Any],
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
         """Simple HTTP JSON RPC bridge (e.g. Riptide t3_bridge_server / riptide_bridge_server /rpc)."""
         cfg = upstream["config"]
         url = str(cfg.get("url") or "").strip()
         if not url:
             raise ValueError(f"Peer upstream '{upstream['id']}' missing url in config.")
-        timeout = float(cfg.get("timeout", 60))
+        timeout = resolve_peer_rpc_timeout(cfg, method, params, timeout_override=timeout_override)
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -630,13 +783,20 @@ class UpstreamManager:
         vault_headers, _ = self._resolve_account_auth(upstream.get("account_id"), fallback_url=url)
         headers.update(vault_headers)
         body = {"method": method, "params": params}
-        resp = self._http_pool.request(
-            url,
-            method="POST",
-            headers=headers,
-            body=json.dumps(body, separators=(",", ":")).encode("utf-8"),
-            timeout=timeout,
-        )
+        try:
+            resp = self._http_pool.request(
+                url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+                timeout=timeout,
+            )
+        except TimeoutError as exc:
+            target = str((params or {}).get("name") or method)
+            raise TimeoutError(
+                f"Peer RPC '{upstream['id']}:{target}' timed out after {int(round(timeout))}s "
+                "(pass a larger timeout_seconds or check peer availability)."
+            ) from exc
         raw = resp.body.decode("utf-8", errors="replace").strip()
         if not raw:
             return {}
@@ -685,7 +845,7 @@ class UpstreamManager:
             up = self._store.get_upstream(uid)
             if up is not None:
                 try:
-                    tools = self.list_tools(up, force=True)
+                    tools = self.list_tools(up, force=True, timeout_override=timeout)
                     tools_count = len(tools)
                 except Exception as exc:
                     tools_err = str(exc)

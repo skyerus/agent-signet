@@ -149,6 +149,8 @@ def _cmd_peers(args: argparse.Namespace) -> int:
             auth_token = args.auth_token.strip()
         traits = [t.strip() for t in (args.traits or "").split(",") if t.strip()]
         cfg = json.loads(args.config_json) if args.config_json else {}
+        if getattr(args, "timeout", None) is not None:
+            cfg["timeout"] = float(args.timeout)
         meta = json.loads(args.metadata_json) if args.metadata_json else {}
         payload: dict = {
             "id": args.id,
@@ -611,13 +613,22 @@ def _admin_http_with_owner_touchid(
         cid = str(ch.get("challenge_id") or "")
         to_sign = str(ch.get("payload_to_sign") or "")
         reason = str(ch.get("reason") or body.get("reason") or "Approve Agent Signet admin policy change")
-        proc = subprocess.run(
-            [tbin, "sign", "--tag", ttag, "--reason", reason],
-            input=to_sign,
-            text=True,
-            capture_output=True,
-            timeout=60,
-        )
+        from .touchid import resolve_touchid_timeout
+
+        touchid_timeout = resolve_touchid_timeout()
+        try:
+            proc = subprocess.run(
+                [tbin, "sign", "--tag", ttag, "--reason", reason],
+                input=to_sign,
+                text=True,
+                capture_output=True,
+                timeout=touchid_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Owner Touch ID confirmation prompt timed out after {int(touchid_timeout)}s without a tap. "
+                "The approval challenge expired — retry the command when ready to approve via Touch ID."
+            ) from exc
         if proc.returncode != 0:
             raise RuntimeError(f"Owner Touch ID approval cancelled or failed: {proc.stderr.strip()}")
         signed = json.loads(proc.stdout)
@@ -1677,6 +1688,7 @@ def main(argv: list[str] | None = None) -> int:
     p_preg.add_argument("--auth-token-file", default="", help="Read bearer token from file and encrypt in Vault")
     p_preg.add_argument("--auth-token", default="", help="Bearer token to encrypt in Vault")
     p_preg.add_argument("--config-json", default="", help="Optional extra JSON transport config (e.g. stdio command/args)")
+    p_preg.add_argument("--timeout", type=float, default=None, help="Optional per-peer RPC timeout in seconds (stored in config.timeout)")
     p_preg.add_argument("--metadata-json", default="", help="Optional public JSON metadata (projects, tailnet host, notes)")
     p_preg.add_argument("--owner-agent", default="", help="Signet agent ID allowed to send heartbeats for this peer")
     p_preg.add_argument("--ttl", type=int, default=180, help="Heartbeat freshness TTL in seconds (0 = static always-online)")

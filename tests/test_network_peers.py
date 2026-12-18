@@ -493,6 +493,331 @@ class TestAgentNetworkPeers(unittest.TestCase):
         self.assertIsNone(self.ctx.store.get_peer("macbook"))
         self.assertIsNone(self.ctx.store.get_upstream("peer/macbook"))
 
+    def test_03_peer_unknown_tool_invalidates_schema_and_t3_list_peers_fallback_scoped(self) -> None:
+        """Simulate t3_bridge_server.py advertising t3_list_peers in tools/list without implementing it."""
+        calls: list[dict[str, Any]] = []
+        removed_dropped = {"flag": False}
+        secret = "t3_bridge_secret_token_987654321"
+        expected = f"Bearer {secret}".encode("utf-8")
+        advertised_tools = [
+            {
+                "name": "t3_list_peers",
+                "description": "List T3 peers.",
+                "annotations": {"readOnlyHint": True},
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "t3_list_projects",
+                "description": "List projects.",
+                "annotations": {"readOnlyHint": True},
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "t3_removed_tool",
+                "description": "Stale tool no longer handled.",
+                "annotations": {"readOnlyHint": True},
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+        ]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization", "").encode("utf-8") != expected:
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode("utf-8"))
+                method = body.get("method")
+                params = body.get("params") or {}
+                if method == "tools/list":
+                    tools_now = advertised_tools[:2] if removed_dropped["flag"] else advertised_tools
+                    self._send(200, {"tools": tools_now})
+                    return
+                if method == "tools/call":
+                    name = params.get("name")
+                    calls.append({"name": name, "arguments": params.get("arguments") or {}})
+                    if name == "t3_list_projects":
+                        self._send(200, {"result": {"projects": ["agent-signet"]}})
+                        return
+                    if name == "t3_removed_tool":
+                        removed_dropped["flag"] = True
+                    self._send(200, {"result": {"error": f"Unknown tool: {name}"}})
+                    return
+                self._send(400, {"error": "unsupported"})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+
+        # Register two peers; agent is only granted access to skye-laptop (NOT secret-box)
+        _, vps_tok = self.ctx.store.create_agent(
+            "vps-hermes",
+            "VPS Hermes",
+            grants=[{"integration": "peer", "instance": "skye-laptop"}],
+        )
+        for pid, pname, ep in (
+            ("skye-laptop", "Skye's Laptop", f"http://127.0.0.1:{port}/rpc"),
+            ("secret-box", "Secret Box", f"{self.peer_base}/rpc"),
+        ):
+            st, reg = http_json(
+                f"{self.base_url}/admin/api/peers",
+                method="POST",
+                token=self.ctx.admin_token,
+                payload={
+                    "id": pid,
+                    "name": pname,
+                    "transport": "peer_rpc",
+                    "endpoint_url": ep,
+                    "auth_token": secret if pid == "skye-laptop" else self.peer_secret,
+                    "ttl_seconds": 0,
+                },
+            )
+            self.assertEqual(st, 200, reg)
+
+        # Prime schema cache via tools/list
+        st, listed1 = http_json(
+            f"{self.base_url}/mcp",
+            method="POST",
+            token=vps_tok,
+            payload={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"upstream": "peer/skye-laptop"}},
+        )
+        self.assertEqual(st, 200)
+        names1 = {t["name"] for t in listed1["result"]["tools"]}
+        self.assertIn("peer__skye-laptop__t3_removed_tool", names1)
+        self.assertIn("peer__skye-laptop__t3_list_peers", names1)
+
+        # 1. Calling t3_list_peers falls back cleanly scoped strictly to skye-laptop (zero cross-peer leak)
+        st, lp_res = http_json(
+            f"{self.base_url}/mcp",
+            method="POST",
+            token=vps_tok,
+            payload={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "peer__skye-laptop__t3_list_peers", "arguments": {}},
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(lp_res["result"].get("isError", False), lp_res)
+        lp_data = json.loads(lp_res["result"]["content"][0]["text"])
+        self.assertEqual(lp_data["defaultPeer"], "skye-laptop")
+        self.assertEqual(len(lp_data["peers"]), 1)
+        self.assertEqual(lp_data["peers"][0]["id"], "skye-laptop")
+        self.assertEqual(lp_data["peers"][0]["name"], "Skye's Laptop")
+        self.assertTrue(lp_data["peers"][0]["online"])
+        self.assertNotIn("secret-box", json.dumps(lp_data))
+        self.assertIn("signet.peers()", lp_data["note"])
+
+        # 2. Calling a genuine unknown tool returns isError=True AND invalidates Hub schema cache so next tools/list refreshes
+        st, rem_res = http_json(
+            f"{self.base_url}/mcp",
+            method="POST",
+            token=vps_tok,
+            payload={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "peer__skye-laptop__t3_removed_tool", "arguments": {}},
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(rem_res["result"].get("isError"))
+        self.assertIn("Unknown tool: t3_removed_tool", rem_res["result"]["content"][0]["text"])
+        self.assertIsNone(self.ctx.store.get_cached_tools("peer/skye-laptop", max_age_seconds=3600))
+
+        st, listed2 = http_json(
+            f"{self.base_url}/mcp",
+            method="POST",
+            token=vps_tok,
+            payload={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {"upstream": "peer/skye-laptop"}},
+        )
+        self.assertEqual(st, 200)
+        names2 = {t["name"] for t in listed2["result"]["tools"]}
+        self.assertNotIn("peer__skye-laptop__t3_removed_tool", names2)
+
+    def test_04_peer_rpc_smart_timeouts_and_no_duplicate_retry_on_timeout(self) -> None:
+        from agent_signet.upstreams import resolve_peer_rpc_timeout
+
+        # 1. Pure timeout resolution matrix
+        self.assertEqual(resolve_peer_rpc_timeout({}, "tools/list", {}), 15.0)
+        self.assertEqual(resolve_peer_rpc_timeout({"timeout": 300}, "tools/list", {}), 60.0)
+        self.assertEqual(resolve_peer_rpc_timeout({}, "tools/list", {}, timeout_override=8.0), 8.0)
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "riptide_list_agents", "arguments": {}}),
+            60.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "riptide_send_message", "arguments": {"profile": "default", "message": "hi"}}),
+            210.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "t3_start_thread", "arguments": {"project": "x", "message": "hi"}}),
+            210.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "t3_start_thread", "arguments": {"project": "x", "message": "hi", "wait": False}}),
+            60.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "riptide_send_message", "arguments": {"timeout_seconds": 300}}),
+            330.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "riptide_send_message", "arguments": {"timeout_seconds": 600}}),
+            630.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "riptide_send_message", "arguments": {"timeout_seconds": 9999}}),
+            660.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "riptide_send_message", "arguments": {"timeout_seconds": 20}}),
+            50.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({"timeout": 240}, "tools/call", {"name": "riptide_list_sessions", "arguments": {}}),
+            240.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({"timeout": 120}, "tools/call", {"name": "riptide_send_message", "arguments": {"timeout_seconds": 300}}),
+            330.0,
+        )
+
+        # 2. CodeModeBridge call timeout headroom matches long-running peer calls
+        self.assertGreaterEqual(
+            CodeModeBridge._resolve_call_timeout("peer__vps-riptide__riptide_send_message", {"profile": "default", "message": "hi"}),
+            240.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("peer__vps-riptide__riptide_send_message", {"timeout_seconds": 300}),
+            360.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("peer__vps-riptide__riptide_send_message", {"timeout_seconds": 9999}),
+            720.0,
+        )
+
+        # 3. Live slow peer server: fast call warms keep-alive socket, slow call times out ONCE (no duplicate POST retry!)
+        seen_slow_calls = {"count": 0}
+        secret = "slow_peer_secret_token_123456789"
+        expected = f"Bearer {secret}".encode("utf-8")
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except OSError:
+                    pass
+
+            def _send(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization", "").encode("utf-8") != expected:
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode("utf-8"))
+                method = body.get("method")
+                params = body.get("params") or {}
+                if method == "tools/list":
+                    self._send(
+                        200,
+                        {
+                            "tools": [
+                                {"name": "riptide_list_agents", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
+                                {"name": "riptide_send_message", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
+                            ]
+                        },
+                    )
+                    return
+                if method == "tools/call" and params.get("name") == "riptide_send_message":
+                    seen_slow_calls["count"] += 1
+                    time.sleep(0.8)
+                    try:
+                        self._send(200, {"result": {"reply": "late"}})
+                    except OSError:
+                        pass
+                    return
+                self._send(200, {"result": {"agents": []}})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+
+        _, caller_tok = self.ctx.store.create_agent(
+            "laptop-caller",
+            "Laptop Caller",
+            grants=[{"integration": "peer", "instance": "vps-riptide"}],
+        )
+        st, reg = http_json(
+            f"{self.base_url}/admin/api/peers",
+            method="POST",
+            token=self.ctx.admin_token,
+            payload={
+                "id": "vps-riptide",
+                "name": "VPS Riptide",
+                "transport": "peer_rpc",
+                "endpoint_url": f"http://127.0.0.1:{port}/rpc",
+                "auth_token": secret,
+                "config": {"timeout": 0.25},
+                "ttl_seconds": 0,
+            },
+        )
+        self.assertEqual(st, 200, reg)
+
+        # Warm the keep-alive connection with tools/list
+        st, _ = http_json(
+            f"{self.base_url}/mcp",
+            method="POST",
+            token=caller_tok,
+            payload={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"upstream": "peer/vps-riptide"}},
+        )
+        self.assertEqual(st, 200)
+
+        # Now invoke riptide_send_message -> must time out after ~0.25s with clear message and ONLY 1 upstream POST
+        st, res_to = http_json(
+            f"{self.base_url}/mcp",
+            method="POST",
+            token=caller_tok,
+            payload={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "peer__vps-riptide__riptide_send_message", "arguments": {"profile": "default", "message": "long turn"}},
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(res_to["result"].get("isError"))
+        err_txt = res_to["result"]["content"][0]["text"]
+        self.assertIn("peer/vps-riptide:riptide_send_message", err_txt)
+        self.assertIn("timed out", err_txt)
+        self.assertEqual(seen_slow_calls["count"], 1, "Timed-out peer_rpc POST must NOT be retried on keep-alive socket")
+
 
 if __name__ == "__main__":
     unittest.main()
