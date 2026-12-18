@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import threading
@@ -18,6 +19,23 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any
+
+DEFAULT_TOUCHID_TIMEOUT = 180.0
+MIN_TOUCHID_TIMEOUT = 10.0
+MAX_TOUCHID_TIMEOUT = 600.0
+
+
+def resolve_touchid_timeout(default: float = DEFAULT_TOUCHID_TIMEOUT) -> float:
+    """Resolve Touch ID prompt/challenge timeout from SIGNET_TOUCHID_TIMEOUT (default 180s, clamped 10..600s)."""
+    raw = (os.environ.get("SIGNET_TOUCHID_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = float(default)
+    else:
+        val = float(default)
+    return max(MIN_TOUCHID_TIMEOUT, min(val, MAX_TOUCHID_TIMEOUT))
 
 # NIST P-256 (secp256r1) domain parameters (FIPS 186-4)
 _P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
@@ -361,7 +379,7 @@ class TouchIdChallenge:
 class TouchIdChallengeManager:
     """Thread-safe ephemeral store of single-use Touch ID approval challenges."""
 
-    def __init__(self, default_ttl_seconds: float = 60.0) -> None:
+    def __init__(self, default_ttl_seconds: float | None = None) -> None:
         self._ttl = default_ttl_seconds
         self._lock = threading.Lock()
         self._challenges: dict[str, TouchIdChallenge] = {}
@@ -381,7 +399,8 @@ class TouchIdChallengeManager:
         ttl_seconds: float | None = None,
     ) -> TouchIdChallenge:
         now = int(time.time())
-        ttl = int(ttl_seconds if ttl_seconds is not None else self._ttl)
+        base_ttl = ttl_seconds if ttl_seconds is not None else (self._ttl if self._ttl is not None else resolve_touchid_timeout())
+        ttl = int(base_ttl)
         ch = TouchIdChallenge(
             challenge_id="tch_" + secrets.token_hex(12),
             agent_id=agent_id,
@@ -390,7 +409,7 @@ class TouchIdChallengeManager:
             args_sha256=canonical_args_sha256(tool_args),
             nonce=secrets.token_hex(16),
             reason=reason,
-            expires_at=now + max(10, min(ttl, 300)),
+            expires_at=now + max(int(MIN_TOUCHID_TIMEOUT), min(ttl, int(MAX_TOUCHID_TIMEOUT))),
         )
         with self._lock:
             self._prune_locked(now)
@@ -857,7 +876,7 @@ class OwnerPolicyChallenge:
 class OwnerPolicyChallengeManager:
     """Thread-safe ephemeral store of single-use Owner Touch ID admin/policy challenges."""
 
-    def __init__(self, default_ttl_seconds: float = 90.0) -> None:
+    def __init__(self, default_ttl_seconds: float | None = None) -> None:
         self._ttl = default_ttl_seconds
         self._lock = threading.Lock()
         self._challenges: dict[str, OwnerPolicyChallenge] = {}
@@ -877,7 +896,8 @@ class OwnerPolicyChallengeManager:
         ttl_seconds: float | None = None,
     ) -> OwnerPolicyChallenge:
         now = int(time.time())
-        ttl = int(ttl_seconds if ttl_seconds is not None else self._ttl)
+        base_ttl = ttl_seconds if ttl_seconds is not None else (self._ttl if self._ttl is not None else resolve_touchid_timeout())
+        ttl = int(base_ttl)
         nonce = secrets.token_hex(16)
         payload = payload_fn(nonce)
         ch = OwnerPolicyChallenge(
@@ -887,7 +907,7 @@ class OwnerPolicyChallengeManager:
             nonce=nonce,
             payload_to_sign=payload,
             reason=reason,
-            expires_at=now + max(15, min(ttl, 300)),
+            expires_at=now + max(15, min(ttl, int(MAX_TOUCHID_TIMEOUT))),
         )
         with self._lock:
             self._prune_locked(now)

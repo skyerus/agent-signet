@@ -116,6 +116,56 @@ _TRAFFIC_OR_DEVICE_UNSUPPORTED_METRICS = frozenset(
 _RETENTION_METRICS = frozenset({"audienceWatchRatio", "relativeRetentionPerformance"})
 _DEMOGRAPHICS_DIMS = frozenset({"ageGroup", "gender"})
 _DEMOGRAPHICS_METRICS = frozenset({"viewerPercentage"})
+_UNSUPPORTED_ANALYTICS_METRICS: dict[str, str] = {
+    "shortsfeedimpressions": (
+        "YouTube Analytics API v2 does not expose Shorts feed or thumbnail impression/CTR metrics "
+        "('shortsFeedImpressions' is YouTube Studio-only). Use `metrics='views,engagedViews,estimatedMinutesWatched,"
+        "averageViewDuration,averageViewPercentage'` with `filters='creatorContentType==shorts'` "
+        "(or `dimensions='insightTrafficSourceType'` for Shorts feed traffic)."
+    ),
+    "impressions": (
+        "YouTube Analytics API v2 does not expose thumbnail impression metrics ('impressions' is YouTube Studio-only). "
+        "Use `views,engagedViews,estimatedMinutesWatched` instead."
+    ),
+    "impressionsclickthroughrate": (
+        "YouTube Analytics API v2 does not expose thumbnail CTR ('impressionsClickThroughRate' is YouTube Studio-only). "
+        "Use `views,engagedViews,averageViewPercentage` instead."
+    ),
+    "thumbnailimpressions": (
+        "YouTube Analytics API v2 does not expose thumbnail impressions ('thumbnailImpressions' is YouTube Studio-only). "
+        "Use `views,engagedViews,estimatedMinutesWatched` instead."
+    ),
+    "videothumbnailimpressions": (
+        "YouTube Analytics API v2 reports.query does not expose 'videoThumbnailImpressions' (YouTube Studio/Reporting only). "
+        "Use `views,engagedViews,estimatedMinutesWatched` instead."
+    ),
+    "videothumbnailimpressionsclickrate": (
+        "YouTube Analytics API v2 reports.query does not expose 'videoThumbnailImpressionsClickRate' (YouTube Studio/Reporting only). "
+        "Use `views,engagedViews,averageViewPercentage` instead."
+    ),
+    "shortsviews": (
+        "'shortsViews' is not a valid YouTube Analytics API v2 metric. "
+        "Use `metrics='views,engagedViews'` with `filters='creatorContentType==shorts'` instead."
+    ),
+    "swipedaway": (
+        "'swipedAway' is not exposed by YouTube Analytics API v2 (YouTube Studio-only). "
+        "Use `views,engagedViews,averageViewDuration,averageViewPercentage` with `filters='creatorContentType==shorts'`."
+    ),
+    "viewedvsswipedaway": (
+        "'viewedVsSwipedAway' is not exposed by YouTube Analytics API v2 (YouTube Studio-only). "
+        "Use `views,engagedViews,averageViewDuration,averageViewPercentage` with `filters='creatorContentType==shorts'`."
+    ),
+    "stayedtowatch": (
+        "'stayedToWatch' is not exposed by YouTube Analytics API v2 (YouTube Studio-only). "
+        "Use `views,engagedViews,averageViewDuration,averageViewPercentage` with `filters='creatorContentType==shorts'`."
+    ),
+    "averagepercentageviewed": (
+        "'averagePercentageViewed' is not a valid YouTube Analytics API v2 metric name; use 'averageViewPercentage' instead."
+    ),
+    "watchtime": (
+        "'watchTime' is not a valid YouTube Analytics API v2 metric name; use 'estimatedMinutesWatched' instead."
+    ),
+}
 
 VALID_PRIVACY_STATUSES = frozenset({"private", "unlisted", "public"})
 VALID_THUMBNAIL_MIMES = frozenset({"image/jpeg", "image/png"})
@@ -188,7 +238,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_comments",
-        "description": "List top-level comment threads (and existing replies) on a YouTube video or Short.",
+        "description": (
+            "List top-level comment threads (and existing replies) on a YouTube video or Short. "
+            "Returns comments_disabled=true with an empty comments list if comments are turned off on the video."
+        ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
@@ -215,7 +268,9 @@ TOOLS: list[dict[str, Any]] = [
             "unless filtered to video==<id>; combine with filters='creatorContentType==shorts' (do NOT pass dimensions='video,creatorContentType'). "
             "(3) Traffic/device/OS: dimensions='insightTrafficSourceType'|'deviceType'|'operatingSystem' only support "
             "'views,engagedViews,estimatedMinutesWatched' (auto-selected when metrics is omitted; likes/comments/shares/subscribers/avgView* are unsupported). "
-            "(4) Demographics: dimensions='ageGroup,gender' only supports metrics='viewerPercentage'."
+            "(4) Demographics: dimensions='ageGroup,gender' only supports metrics='viewerPercentage'. "
+            "Note: YouTube Analytics API v2 does NOT expose Shorts feed or thumbnail impressions/CTR metrics "
+            "(e.g. shortsFeedImpressions, impressions, impressionsClickThroughRate are Studio-only); use views and engagedViews."
         ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
@@ -271,7 +326,8 @@ TOOLS: list[dict[str, Any]] = [
             "Omit dimensions for full video totals (views, watch minutes, avg view duration/percentage, likes, comments, shares, subscribers). "
             "Use dimensions='day' for daily trend, dimensions='insightTrafficSourceType' (or 'deviceType'/'operatingSystem') "
             "with metrics='views,engagedViews,estimatedMinutesWatched' (auto-selected if omitted), or dimensions='elapsedVideoTimeRatio' "
-            "for the audience retention curve (metrics='audienceWatchRatio,relativeRetentionPerformance', auto-selected if omitted)."
+            "for the audience retention curve (metrics='audienceWatchRatio,relativeRetentionPerformance', auto-selected if omitted). "
+            "Note: YouTube Analytics API v2 does NOT expose impressions/CTR metrics (e.g. shortsFeedImpressions, impressions, impressionsClickThroughRate); use views and engagedViews."
         ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
@@ -773,6 +829,11 @@ def _prepare_analytics_query(name: str, args: dict[str, Any]) -> tuple[dict[str,
     metrics = ",".join(metric_list)
     metric_set = set(metric_list)
 
+    for m in metric_list:
+        unsupported_hint = _UNSUPPORTED_ANALYTICS_METRICS.get(m.lower())
+        if unsupported_hint:
+            raise ValueError(f"Unsupported YouTube Analytics API v2 metric '{m}': {unsupported_hint}")
+
     srt = ""
     if args.get("sort"):
         srt = str(args["sort"]).strip()
@@ -878,7 +939,8 @@ def _format_analytics_400_hint(tool_name: str, query: dict[str, Any]) -> str:
         "(2) Top videos/Shorts: dimensions='video', sort='-views', max_results=20 (optional filters='creatorContentType==shorts'; do not combine video+creatorContentType in dimensions); "
         "(3) Traffic/device/OS: dimensions='insightTrafficSourceType'|'deviceType'|'operatingSystem' with metrics='views,engagedViews,estimatedMinutesWatched' (no likes/comments/shares/subscribers/avgView*); "
         "(4) Single-video retention curve: get_video_analytics(..., dimensions='elapsedVideoTimeRatio', metrics='audienceWatchRatio,relativeRetentionPerformance'); "
-        "(5) Demographics: dimensions='ageGroup,gender', metrics='viewerPercentage'.]"
+        "(5) Demographics: dimensions='ageGroup,gender', metrics='viewerPercentage'. "
+        "Note: impressions/CTR metrics (shortsFeedImpressions, impressions, impressionsClickThroughRate) are unavailable in YouTube Analytics API v2 — use views,engagedViews.]"
     )
 
 
@@ -1010,41 +1072,58 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 q["searchTerms"] = str(args["search_terms"]).strip()
             if args.get("page_token"):
                 q["pageToken"] = str(args["page_token"]).strip()
-            _, _, body = _api_request("GET", f"{DATA_API_BASE}/commentThreads", token=token, query=q)
-            threads: list[dict[str, Any]] = []
-            for item in (body.get("items") or []) if isinstance(body, dict) else []:
-                if not isinstance(item, dict):
-                    continue
-                top_snip = (((item.get("snippet") or {}).get("topLevelComment") or {}).get("snippet")) or {}
-                top_id = str((((item.get("snippet") or {}).get("topLevelComment") or {}).get("id")) or item.get("id") or "")
-                replies_out = []
-                for rep in ((item.get("replies") or {}).get("comments")) or []:
-                    if not isinstance(rep, dict):
+            try:
+                _, _, body = _api_request("GET", f"{DATA_API_BASE}/commentThreads", token=token, query=q)
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "HTTP 403" in msg and ("commentsDisabled" in msg or "disabled comments" in msg.lower()):
+                    data = {
+                        "video_id": video_id,
+                        "comments": [],
+                        "total_returned": 0,
+                        "comments_disabled": True,
+                        "next_page_token": None,
+                        "note": "Comments are disabled on this video.",
+                    }
+                else:
+                    raise
+            else:
+                threads: list[dict[str, Any]] = []
+                for item in (body.get("items") or []) if isinstance(body, dict) else []:
+                    if not isinstance(item, dict):
                         continue
-                    rs = rep.get("snippet") or {}
-                    replies_out.append({
-                        "id": rep.get("id"),
-                        "author": rs.get("authorDisplayName"),
-                        "text": rs.get("textOriginal") or rs.get("textDisplay"),
-                        "like_count": rs.get("likeCount"),
-                        "published_at": rs.get("publishedAt"),
+                    top_snip = (((item.get("snippet") or {}).get("topLevelComment") or {}).get("snippet")) or {}
+                    top_id = str((((item.get("snippet") or {}).get("topLevelComment") or {}).get("id")) or item.get("id") or "")
+                    replies_out = []
+                    for rep in ((item.get("replies") or {}).get("comments")) or []:
+                        if not isinstance(rep, dict):
+                            continue
+                        rs = rep.get("snippet") or {}
+                        replies_out.append({
+                            "id": rep.get("id"),
+                            "author": rs.get("authorDisplayName"),
+                            "text": rs.get("textOriginal") or rs.get("textDisplay"),
+                            "like_count": rs.get("likeCount"),
+                            "published_at": rs.get("publishedAt"),
+                        })
+                    threads.append({
+                        "thread_id": item.get("id"),
+                        "comment_id": top_id,
+                        "author": top_snip.get("authorDisplayName"),
+                        "author_channel_id": ((top_snip.get("authorChannelId") or {}).get("value")),
+                        "text": top_snip.get("textOriginal") or top_snip.get("textDisplay"),
+                        "like_count": top_snip.get("likeCount"),
+                        "published_at": top_snip.get("publishedAt"),
+                        "total_reply_count": (item.get("snippet") or {}).get("totalReplyCount", 0),
+                        "replies": replies_out,
                     })
-                threads.append({
-                    "thread_id": item.get("id"),
-                    "comment_id": top_id,
-                    "author": top_snip.get("authorDisplayName"),
-                    "author_channel_id": ((top_snip.get("authorChannelId") or {}).get("value")),
-                    "text": top_snip.get("textOriginal") or top_snip.get("textDisplay"),
-                    "like_count": top_snip.get("likeCount"),
-                    "published_at": top_snip.get("publishedAt"),
-                    "total_reply_count": (item.get("snippet") or {}).get("totalReplyCount", 0),
-                    "replies": replies_out,
-                })
-            data = {
-                "video_id": video_id,
-                "comments": threads,
-                "next_page_token": body.get("nextPageToken") if isinstance(body, dict) else None,
-            }
+                data = {
+                    "video_id": video_id,
+                    "comments": threads,
+                    "total_returned": len(threads),
+                    "comments_disabled": False,
+                    "next_page_token": body.get("nextPageToken") if isinstance(body, dict) else None,
+                }
 
         elif name in {"get_channel_analytics", "get_video_analytics"}:
             q, start_date, end_date = _prepare_analytics_query(name, args)

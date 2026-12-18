@@ -253,6 +253,9 @@ class HTTPConnectionPool:
                 else:
                     self._release(key, conn)
                 return PooledHTTPResponse(status=status, reason=reason, headers=resp_headers, body=data)
+            except TimeoutError:
+                self._close_quietly(conn)
+                raise
             except (
                 http.client.HTTPException,
                 BrokenPipeError,

@@ -23,7 +23,7 @@ from uuid import UUID
 from .host_auth import has_host_key
 
 _ROLLOUT_CACHE_LOCK = threading.Lock()
-_ROLLOUT_CACHE: dict[tuple[str, str], tuple[str, tuple[int, int, int, int], Path]] = {}
+_ROLLOUT_CACHE: dict[tuple[str, str], tuple[str, tuple[int, int, int, int, bytes], Path]] = {}
 _RUNNING_CELL_RE = re.compile(
     r"^Script running with cell ID ([A-Za-z0-9:_-]{1,64})\nWall time [0-9]+(?:\.[0-9]+)? seconds?\nOutput:(?:\n|$)"
 )
@@ -84,12 +84,16 @@ def _rollout(root: Path, session: str) -> Path | None:
             if index.is_symlink() or not index.is_file():
                 return None
             idx_st = index.stat()
+            with index.open("rb") as idx_fh:
+                # SQLite header bytes 24..28 hold the big-endian file change counter incremented on every commit,
+                # avoiding stale hits when rapid writes land within the same coarse OS mtime tick (e.g. Linux ext4).
+                idx_chg = idx_fh.read(28)[24:28]
             wal_path = Path(str(index) + "-wal")
             if wal_path.is_file():
                 wal_st = wal_path.stat()
-                idx_stamp = (idx_st.st_mtime_ns, idx_st.st_size, wal_st.st_mtime_ns, wal_st.st_size)
+                idx_stamp = (idx_st.st_mtime_ns, idx_st.st_size, wal_st.st_mtime_ns, wal_st.st_size, idx_chg)
             else:
-                idx_stamp = (idx_st.st_mtime_ns, idx_st.st_size, 0, 0)
+                idx_stamp = (idx_st.st_mtime_ns, idx_st.st_size, 0, 0, idx_chg)
             cache_key = (str(root), session)
             with _ROLLOUT_CACHE_LOCK:
                 hit = _ROLLOUT_CACHE.get(cache_key)

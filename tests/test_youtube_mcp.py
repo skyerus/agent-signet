@@ -344,12 +344,58 @@ class TestYouTubeMCP(unittest.TestCase):
                     {"start_date": "2026-12-20", "end_date": "2026-12-10"},
                     "must be <= end_date",
                 ),
+                # invalid/Studio-only metrics (shortsFeedImpressions, impressions, CTR, etc.)
+                (
+                    "get_channel_analytics",
+                    {"metrics": "views,shortsFeedImpressions", "filters": "creatorContentType==shorts"},
+                    "shortsFeedImpressions",
+                ),
+                (
+                    "get_video_analytics",
+                    {"video_id": "WrQuXnIM28Y", "metrics": "views,impressions,impressionsClickThroughRate"},
+                    "impressions",
+                ),
+                (
+                    "get_channel_analytics",
+                    {"metrics": "views,shortsViews"},
+                    "creatorContentType==shorts",
+                ),
+                (
+                    "get_channel_analytics",
+                    {"metrics": "views,averagePercentageViewed"},
+                    "averageViewPercentage",
+                ),
+                (
+                    "get_channel_analytics",
+                    {"metrics": "views,watchTime"},
+                    "estimatedMinutesWatched",
+                ),
+                # bare SHORTS filter without dimension==value
+                (
+                    "get_channel_analytics",
+                    {"filters": "SHORTS"},
+                    "dimension==value",
+                ),
             ]
             for tool_name, targs, expected_hint in invalid_cases:
                 bad_res = youtube_mcp._handle_call(tool_name, targs)
                 self.assertTrue(bad_res.get("isError"), f"Expected pre-flight error for {tool_name}({targs})")
                 self.assertIn(expected_hint, bad_res["content"][0]["text"], f"Missing hint for {tool_name}({targs})")
             self.assertEqual(len(seen_urls), url_count_before, "Pre-flight errors must not issue upstream HTTP calls")
+
+            # Valid metrics like engagedViews and cardImpressions must still pass pre-flight
+            res_engaged = youtube_mcp._handle_call(
+                "get_channel_analytics",
+                {
+                    "start_date": "2026-12-01",
+                    "end_date": "2026-12-16",
+                    "metrics": "views,engagedViews,cardImpressions",
+                    "filters": "creatorContentType==SHORTS",
+                },
+            )
+            self.assertFalse(res_engaged.get("isError", False), res_engaged)
+            self.assertIn("metrics=views%2CengagedViews%2CcardImpressions", seen_urls[-1])
+            self.assertIn("filters=creatorContentType%3D%3Dshorts", seen_urls[-1])
 
             # 4. Upstream HTTP 400 fallback appends actionable YouTube Analytics v2 query hints
             res_400 = youtube_mcp._handle_call(
@@ -369,9 +415,108 @@ class TestYouTubeMCP(unittest.TestCase):
         self.assertIn("creatorContentType==shorts", ch_desc)
         self.assertIn("dimensions='video'", ch_desc)
         self.assertIn("insightTrafficSourceType", ch_desc)
+        self.assertIn("shortsFeedImpressions", ch_desc)
         vid_desc = tools_by_name["get_video_analytics"]["description"]
         self.assertIn("elapsedVideoTimeRatio", vid_desc)
         self.assertIn("insightTrafficSourceType", vid_desc)
+        self.assertIn("shortsFeedImpressions", vid_desc)
+
+    def test_list_comments_handles_comments_disabled_gracefully_and_preserves_other_403s(self) -> None:
+        def fake_request(url, method="GET", headers=None, body=None, timeout=45.0, raise_for_status=False):
+            if "videoId=DisabledVid1" in url:
+                return _FakeResp(
+                    {
+                        "error": {
+                            "code": 403,
+                            "message": "The video identified by the videoId parameter has disabled comments.",
+                            "errors": [
+                                {
+                                    "message": "The video identified by the videoId parameter has disabled comments.",
+                                    "domain": "youtube.commentThread",
+                                    "reason": "commentsDisabled",
+                                }
+                            ],
+                        }
+                    },
+                    status=403,
+                )
+            if "videoId=QuotaVid1" in url:
+                return _FakeResp(
+                    {
+                        "error": {
+                            "code": 403,
+                            "message": "The request cannot be completed because you have exceeded your quota.",
+                            "errors": [{"reason": "quotaExceeded"}],
+                        }
+                    },
+                    status=403,
+                )
+            if "videoId=EnabledVid1" in url:
+                return _FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": "UgxThread1",
+                                "snippet": {
+                                    "totalReplyCount": 1,
+                                    "topLevelComment": {
+                                        "id": "UgxTop1",
+                                        "snippet": {
+                                            "authorDisplayName": "Alice",
+                                            "authorChannelId": {"value": "UC123"},
+                                            "textOriginal": "Great build!",
+                                            "likeCount": 7,
+                                            "publishedAt": "2026-12-17T10:00:00Z",
+                                        },
+                                    },
+                                },
+                                "replies": {
+                                    "comments": [
+                                        {
+                                            "id": "UgxRep1",
+                                            "snippet": {
+                                                "authorDisplayName": "Sable House",
+                                                "textOriginal": "Thanks!",
+                                                "likeCount": 2,
+                                                "publishedAt": "2026-12-17T10:05:00Z",
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                )
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        with (
+            mock.patch.dict(os.environ, {"access_token": "ya29.COMMENTS_TOK"}, clear=True),
+            mock.patch.object(youtube_mcp._HTTP_POOL, "request", side_effect=fake_request),
+        ):
+            # 1. commentsDisabled HTTP 403 returns clean structured non-error payload
+            res_dis = youtube_mcp._handle_call("list_comments", {"video_id": "DisabledVid1"})
+            self.assertFalse(res_dis.get("isError", False), res_dis)
+            payload = json.loads(res_dis["content"][0]["text"])
+            self.assertEqual(payload["video_id"], "DisabledVid1")
+            self.assertEqual(payload["comments"], [])
+            self.assertEqual(payload["total_returned"], 0)
+            self.assertTrue(payload["comments_disabled"])
+            self.assertIsNone(payload["next_page_token"])
+            self.assertIn("disabled", payload["note"].lower())
+
+            # 2. Normal video returns comments with total_returned and comments_disabled=False
+            res_ok = youtube_mcp._handle_call("list_comments", {"video_id": "EnabledVid1"})
+            self.assertFalse(res_ok.get("isError", False), res_ok)
+            ok_payload = json.loads(res_ok["content"][0]["text"])
+            self.assertEqual(ok_payload["total_returned"], 1)
+            self.assertFalse(ok_payload["comments_disabled"])
+            self.assertEqual(ok_payload["comments"][0]["text"], "Great build!")
+            self.assertEqual(ok_payload["comments"][0]["replies"][0]["text"], "Thanks!")
+
+            # 3. Other HTTP 403 reasons (e.g. quotaExceeded) MUST still fail with isError=True
+            res_quota = youtube_mcp._handle_call("list_comments", {"video_id": "QuotaVid1"})
+            self.assertTrue(res_quota.get("isError"))
+            self.assertIn("quotaExceeded", res_quota["content"][0]["text"])
 
     def test_resumable_upload_session_scheduling_and_host_validation(self) -> None:
         seen_bodies: list[dict] = []

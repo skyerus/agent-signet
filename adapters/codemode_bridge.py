@@ -284,6 +284,24 @@ MAX_SANDBOX_SLEEP_SECONDS = 5.0
 MAX_SANDBOX_TOTAL_SLEEP_SECONDS = 15.0
 DEFAULT_EXEC_TIMEOUT = float(os.environ.get("SIGNET_EXEC_TIMEOUT") or 60.0)
 DEFAULT_UPSTREAM_TIMEOUT = float(os.environ.get("SIGNET_UPSTREAM_TIMEOUT") or 200.0)
+DEFAULT_TOUCHID_TIMEOUT = 180.0
+MIN_TOUCHID_TIMEOUT = 10.0
+MAX_TOUCHID_TIMEOUT = 600.0
+LONG_RUNNING_PEER_TOOLS = frozenset({"riptide_send_message", "t3_start_thread", "t3_send_message"})
+LONG_RUNNING_PEER_BRIDGE_TIMEOUT = 240.0
+MAX_CALL_TIMEOUT = 720.0
+
+
+def _get_touchid_timeout(default: float = DEFAULT_TOUCHID_TIMEOUT) -> float:
+    raw = (os.environ.get("SIGNET_TOUCHID_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = float(default)
+    else:
+        val = float(default)
+    return max(MIN_TOUCHID_TIMEOUT, min(val, MAX_TOUCHID_TIMEOUT))
 
 # Child runner executed in a clean, secretless Python subprocess.
 # Communicates tool calls with the parent bridge over stdin/stdout JSON frames;
@@ -701,6 +719,9 @@ class _KeepAliveClient:
                     detail = raw.decode("utf-8", errors="replace")[:300]
                     raise RuntimeError(f"HTTP {resp.status}: {detail}")
                 return json.loads(raw.decode("utf-8")) if raw else {}
+            except TimeoutError:
+                self.close()
+                raise
             except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
                 self.close()
                 last_exc = exc
@@ -1671,6 +1692,21 @@ class CodeModeBridge:
             return parsed
         return result
 
+    @classmethod
+    def _resolve_call_timeout(cls, wire: str, call_args: dict[str, Any]) -> float:
+        timeout = DEFAULT_UPSTREAM_TIMEOUT
+        integ, _, tool_name = cls._parse_wire(wire)
+        is_async_nowait = isinstance(call_args, dict) and call_args.get("wait") is False
+        if integ == "peer" and tool_name in LONG_RUNNING_PEER_TOOLS and not is_async_nowait:
+            timeout = max(timeout, LONG_RUNNING_PEER_BRIDGE_TIMEOUT)
+        if isinstance(call_args, dict) and not is_async_nowait:
+            for key in ("timeout_seconds", "wait_timeout_seconds"):
+                val = call_args.get(key)
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
+                    timeout = max(timeout, min(float(val) + 60.0, MAX_CALL_TIMEOUT))
+                    break
+        return min(timeout, MAX_CALL_TIMEOUT)
+
     def _execute_nested_call(
         self,
         tool_ref: str,
@@ -1711,15 +1747,27 @@ class CodeModeBridge:
                     ch = verdict.get("challenge") if isinstance(verdict.get("challenge"), dict) else {}
                     payload_txt = str(ch.get("payload_to_sign") or "")
                     cid = str(ch.get("challenge_id") or "")
-                    reason_txt = f"Agent Signet: approve {ch.get('tool_uri') or wire}"
+                    tool_label = str(ch.get("tool_uri") or wire)
+                    reason_txt = f"Agent Signet: approve {tool_label}"
                     if payload_txt and cid:
-                        sign_proc = subprocess.run(
-                            [touchid_bin, "sign", "--tag", touchid_tag, "--reason", reason_txt],
-                            input=payload_txt,
-                            text=True,
-                            capture_output=True,
-                            timeout=60,
-                        )
+                        touchid_timeout = _get_touchid_timeout()
+                        try:
+                            sign_proc = subprocess.run(
+                                [touchid_bin, "sign", "--tag", touchid_tag, "--reason", reason_txt],
+                                input=payload_txt,
+                                text=True,
+                                capture_output=True,
+                                timeout=touchid_timeout,
+                            )
+                        except subprocess.TimeoutExpired:
+                            return {
+                                "ok": False,
+                                "error": (
+                                    f"[touchid_timeout] Touch ID confirmation prompt for '{tool_label}' "
+                                    f"timed out after {int(touchid_timeout)}s without a tap. "
+                                    "The approval prompt expired — retry the tool call when ready to approve via Touch ID."
+                                ),
+                            }
                         if sign_proc.returncode == 0:
                             signed_out = json.loads(sign_proc.stdout)
                             verdict = self._post(
@@ -1727,7 +1775,12 @@ class CodeModeBridge:
                                 {"challenge_id": cid, "signature_hex": str(signed_out.get("signature_hex") or "")},
                             )
                         else:
-                            return {"ok": False, "error": f"[touchid_denied] Touch ID confirmation cancelled or failed."}
+                            detail = (sign_proc.stderr or "").strip()
+                            suffix = f" ({detail})" if detail else ""
+                            return {
+                                "ok": False,
+                                "error": f"[touchid_denied] Touch ID confirmation cancelled or failed{suffix}.",
+                            }
             except Exception as exc:
                 return {"ok": False, "error": f"Agent Signet evaluation failed: {exc}"}
             if verdict.get("decision") != "allow":
@@ -1736,7 +1789,7 @@ class CodeModeBridge:
 
         # Call Hub /mcp (which enforces RBAC + consumes the 30s lease for writes + injects Vault creds)
         self._rpc_id += 1
-        call_timeout = DEFAULT_UPSTREAM_TIMEOUT
+        call_timeout = self._resolve_call_timeout(wire, call_args)
         integ, inst, _ = self._parse_wire(wire)
         scope = f"{integ}/{inst}" if integ else ""
         try:

@@ -34,7 +34,7 @@ from .registry import IntegrationRegistry
 READ_HINTS = ("read", "get", "list", "search", "fetch", "find", "view", "status", "check", "query", "describe")
 
 SQL_QUERY_TOOLS = frozenset({"execute_sql", "run_sql", "sql_query", "query_sql"})
-_SQL_READONLY_STARTERS = frozenset({"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC"})
+_SQL_READONLY_STARTERS = frozenset({"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"})
 _SQL_FORBIDDEN_KEYWORDS = frozenset(
     {
         "INSERT",
@@ -59,6 +59,7 @@ _SQL_FORBIDDEN_KEYWORDS = frozenset(
         "REINDEX",
         "CLUSTER",
         "ANALYZE",
+        "ANALYSE",
         "INTO",
         "EXECUTE",
         "EXEC",
@@ -97,9 +98,9 @@ _SQL_FOR_LOCK_RE = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|
 def is_strictly_readonly_sql(sql: str) -> bool:
     """
     Fail-closed static check returning True ONLY for strictly single-statement,
-    side-effect-free read-only SQL queries (SELECT / WITH ... SELECT / SHOW / DESCRIBE).
-    Any ambiguity, dollar-quoting, stacked statement, write/DDL/DCL/lock keyword, or
-    privileged function returns False so the Alignment Judge evaluates it.
+    side-effect-free read-only SQL queries (SELECT / WITH ... SELECT / SHOW / DESCRIBE / non-analyzing EXPLAIN ... SELECT).
+    Any ambiguity, dollar-quoting, stacked statement, write/DDL/DCL/lock keyword, EXPLAIN ANALYZE/ANALYSE, or
+    privileged function returns False so the Alignment Judge / hard-confirm guard evaluates it.
     """
     if not isinstance(sql, str) or not sql.strip():
         return False
@@ -165,7 +166,7 @@ def is_strictly_readonly_sql(sql: str) -> bool:
     tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cleaned.upper())
     if not tokens or tokens[0] not in _SQL_READONLY_STARTERS:
         return False
-    if tokens[0] == "WITH" and "SELECT" not in tokens:
+    if tokens[0] in ("WITH", "EXPLAIN") and "SELECT" not in tokens:
         return False
     for tok in tokens:
         if tok in _SQL_FORBIDDEN_KEYWORDS:
@@ -273,6 +274,14 @@ def _grant_matches_address(grant: dict[str, Any], addr: ToolAddress) -> bool:
     return g_up == addr.integration
 
 
+def _is_readonly_sql_call(tool_name: str, tool_args: dict[str, Any] | None = None) -> bool:
+    """Return True if `tool_name` is a SQL query tool invoked with strictly read-only SQL."""
+    if tool_name.lower() not in SQL_QUERY_TOOLS or not isinstance(tool_args, dict):
+        return False
+    sql = tool_args.get("query") if isinstance(tool_args.get("query"), str) else tool_args.get("sql")
+    return isinstance(sql, str) and is_strictly_readonly_sql(sql)
+
+
 def _is_read_only_tool(
     tool_name: str,
     tool_meta: dict[str, Any] | None,
@@ -280,10 +289,8 @@ def _is_read_only_tool(
 ) -> bool:
     """Prefer downstream MCP `annotations.readOnlyHint`; fall back to name prefix or strictly read-only SQL."""
     lower = tool_name.lower()
-    if lower in SQL_QUERY_TOOLS and isinstance(tool_args, dict):
-        sql = tool_args.get("query") if isinstance(tool_args.get("query"), str) else tool_args.get("sql")
-        if isinstance(sql, str) and is_strictly_readonly_sql(sql):
-            return True
+    if _is_readonly_sql_call(lower, tool_args):
+        return True
     if isinstance(tool_meta, dict):
         annotations = tool_meta.get("annotations")
         if isinstance(annotations, dict) and "readOnlyHint" in annotations:
@@ -337,10 +344,23 @@ def evaluate_rbac_and_tier(
             or f"Agent is assigned access to {addr.upstream_id}; allow actions clearly aligned with the user's conversation."
         )
 
-        # Tier 3: Optional explicit hard_confirm override (on grant or manifest) or MCP destructiveHint
+        auto_pats = list(grant.get("auto_approve") or [])
+        auto_reads = bool(grant.get("auto_approve_reads", True))
+        is_readonly_sql = auto_reads and _is_readonly_sql_call(addr.tool, tool_args)
+
+        # Tier 3: Optional explicit hard_confirm override (on grant or manifest) or MCP destructiveHint.
+        # Note: strictly read-only SQL queries (SELECT/WITH/SHOW/DESCRIBE/non-analyzing EXPLAIN) on
+        # SQL query tools (e.g. supabase/*:execute_sql) do not trigger automatic destructiveHint
+        # hard-confirm when auto_approve_reads is enabled, while explicit grant/manifest hard_confirm
+        # overrides and all SQL writes/DDL/mutations remain strictly guarded.
         hard_pats = list(grant.get("hard_confirm") or []) + list((manifest or {}).get("hard_confirm") or [])
         ann = tool_meta.get("annotations") if isinstance(tool_meta, dict) and isinstance(tool_meta.get("annotations"), dict) else {}
-        is_destructive = bool(confirm_destructive and ann.get("destructiveHint") is True and ann.get("readOnlyHint") is not True)
+        is_destructive = bool(
+            confirm_destructive
+            and ann.get("destructiveHint") is True
+            and ann.get("readOnlyHint") is not True
+            and not is_readonly_sql
+        )
         if (hard_pats and _matches_any(addr.tool, hard_pats)) or is_destructive:
             return PolicyDecision(
                 allowed_by_rbac=True,
@@ -355,8 +375,6 @@ def evaluate_rbac_and_tier(
             )
 
         # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint or strictly read-only SQL)
-        auto_pats = list(grant.get("auto_approve") or [])
-        auto_reads = bool(grant.get("auto_approve_reads", True))
         if (auto_pats and _matches_any(addr.tool, auto_pats)) or (
             auto_reads and _is_read_only_tool(addr.tool, tool_meta, tool_args=tool_args)
         ):
