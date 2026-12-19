@@ -1890,6 +1890,16 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     reason,
                     ttl_seconds=lease_ttl,
                 )
+                if capture_sha256:
+                    ctx.leases.record_rejection(
+                        agent["id"],
+                        f"browser:{tool_name}",
+                        {"tool_args": tool_args, "capture_sha256": ""},
+                        decision,
+                        stage,
+                        reason,
+                        ttl_seconds=lease_ttl,
+                    )
             latency = int((time.monotonic() - t0) * 1000)
             ctx.store.record_audit(agent["id"], "browser_evaluate", f"browser:{tool_name}", decision, reason, stage, latency, tool_args)
             resp_payload: dict[str, Any] = {

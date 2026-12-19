@@ -147,6 +147,15 @@ _UNSUPPORTED_ANALYTICS_METRICS: dict[str, str] = {
         "'shortsViews' is not a valid YouTube Analytics API v2 metric. "
         "Use `metrics='views,engagedViews'` with `filters='creatorContentType==shorts'` instead."
     ),
+    "shortsfeedviews": (
+        "'shortsFeedViews' is not a valid YouTube Analytics API v2 metric. "
+        "Use `metrics='views,engagedViews'` with `filters='creatorContentType==shorts'` "
+        "(or `dimensions='insightTrafficSourceType'` for Shorts feed traffic) instead."
+    ),
+    "viewedpercentage": (
+        "'viewedPercentage' is not a valid YouTube Analytics API v2 metric name; "
+        "use 'averageViewPercentage' instead."
+    ),
     "swipedaway": (
         "'swipedAway' is not exposed by YouTube Analytics API v2 (YouTube Studio-only). "
         "Use `views,engagedViews,averageViewDuration,averageViewPercentage` with `filters='creatorContentType==shorts'`."

@@ -65,6 +65,7 @@ class TestFreeAgentMcp(unittest.TestCase):
             "get_bill": {"id": "18"},
             "get_expense": {"id": "19"},
             "get_attachment": {"id": "20"},
+            "list_notes": {"contact": "https://api.freeagent.com/v2/contacts/23791237"},
             "get_note": {"id": "21"},
             "get_price_list_item": {"id": "22"},
             "get_stock_item": {"id": "23"},
@@ -143,6 +144,54 @@ class TestFreeAgentMcp(unittest.TestCase):
         self.assertIn(("GET", "/corporation_tax_returns/2027-05-31", None), paths_by_method)
         self.assertIn(("POST", "/bank_transaction_explanations/787911007/attachments", "2026-09-01"), paths_by_method)
         self.assertIn(("PUT", "/invoices/1/transitions/mark_as_sent", None), paths_by_method)
+
+    def test_list_notes_requires_contact_or_project_preflight(self) -> None:
+        calls: list[tuple] = []
+
+        def fake_req(method, path, query=None, body=None, api_version=None):
+            calls.append((method, path, query))
+            return {"notes": []}
+
+        with mock.patch.object(fa, "_fa_request", side_effect=fake_req):
+            for bad_args in ({}, {"contact": "", "project": "   "}, {"contact": None, "project": None}):
+                res = fa._handle_call("list_notes", bad_args)
+                self.assertTrue(res.get("isError"), f"Expected pre-flight error for list_notes({bad_args})")
+                text = res["content"][0]["text"]
+                self.assertIn("contact", text)
+                self.assertIn("project", text)
+            self.assertEqual(calls, [], "Pre-flight validation must not issue upstream HTTP calls")
+
+            ok_contact = fa._handle_call("list_notes", {"contact": "https://api.freeagent.com/v2/contacts/123"})
+            self.assertFalse(ok_contact.get("isError"), ok_contact)
+            ok_project = fa._handle_call("list_notes", {"project": "https://api.freeagent.com/v2/projects/456"})
+            self.assertFalse(ok_project.get("isError"), ok_project)
+
+        self.assertEqual(
+            calls,
+            [
+                ("GET", "/notes", {"contact": "https://api.freeagent.com/v2/contacts/123", "project": None}),
+                ("GET", "/notes", {"contact": None, "project": "https://api.freeagent.com/v2/projects/456"}),
+            ],
+        )
+
+    def test_schema_guidance_for_list_notes_and_get_attachment(self) -> None:
+        tools_by_name = {t["name"]: t for t in fa.TOOLS}
+
+        notes_tool = tools_by_name["list_notes"]
+        self.assertIn("contact", notes_tool["description"])
+        self.assertIn("project", notes_tool["description"])
+        self.assertIn("Requires either", notes_tool["description"])
+        props = notes_tool["inputSchema"]["properties"]
+        self.assertIn("Required unless", props["contact"]["description"])
+        self.assertIn("Required unless", props["project"]["description"])
+
+        att_tool = tools_by_name["get_attachment"]
+        self.assertIn("list_attachments", att_tool["description"])
+        self.assertIn("list_bills", att_tool["description"])
+        self.assertIn("get_bill", att_tool["description"])
+        self.assertIn("list_expenses", att_tool["description"])
+        self.assertIn("get_expense", att_tool["description"])
+        self.assertIn("bank transaction explanations", att_tool["description"])
 
 
 if __name__ == "__main__":
