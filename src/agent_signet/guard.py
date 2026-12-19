@@ -53,6 +53,7 @@ from .browser import (
     parse_a11y_snapshot,
     parse_cua_observation,
     parse_pages_list,
+    user_turn_fingerprint,
 )
 from .leases import ImageBlobCache
 from .token_store import resolve_agent_token
@@ -163,14 +164,24 @@ class PriorDenial:
     tool_name: str
     args_summary: str
     reason: str
+    decision: str = ""
+    stage: str = ""
+    user_turn_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "seconds_ago": max(0, int(time.time() - self.timestamp)),
             "tool_name": self.tool_name,
             "args_summary": self.args_summary,
             "reason": self.reason,
         }
+        if self.decision:
+            out["decision"] = self.decision
+        if self.stage:
+            out["stage"] = self.stage
+        if self.user_turn_hash:
+            out["user_turn_hash"] = self.user_turn_hash
+        return out
 
 
 def format_prior_denials_for_prompt(prior_denials: list[dict[str, Any]]) -> str:
@@ -222,6 +233,9 @@ class PriorDenialMemory:
                             tool_name=str(item.get("tool_name") or ""),
                             args_summary=str(item.get("args_summary") or ""),
                             reason=str(item.get("reason") or ""),
+                            decision=str(item.get("decision") or ""),
+                            stage=str(item.get("stage") or ""),
+                            user_turn_hash=str(item.get("user_turn_hash") or ""),
                         )
                     )
             if buf:
@@ -241,6 +255,9 @@ class PriorDenialMemory:
                         "tool_name": d.tool_name,
                         "args_summary": d.args_summary,
                         "reason": d.reason,
+                        **({"decision": d.decision} if d.decision else {}),
+                        **({"stage": d.stage} if d.stage else {}),
+                        **({"user_turn_hash": d.user_turn_hash} if d.user_turn_hash else {}),
                     }
                     for d in fresh
                 ]
@@ -254,11 +271,29 @@ class PriorDenialMemory:
         except OSError:
             pass
 
-    def record(self, conv_id: str, tool_name: str, tool_args: dict[str, Any], reason: str) -> None:
+    def record(
+        self,
+        conv_id: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        reason: str,
+        *,
+        decision: str = "",
+        stage: str = "",
+        user_turn_hash: str = "",
+    ) -> None:
         if not conv_id:
             return
         summary = json.dumps(tool_args, ensure_ascii=True, sort_keys=True)[:320]
-        item = PriorDenial(timestamp=time.time(), tool_name=tool_name, args_summary=summary, reason=reason[:240])
+        item = PriorDenial(
+            timestamp=time.time(),
+            tool_name=tool_name,
+            args_summary=summary,
+            reason=reason[:240],
+            decision=str(decision or "").strip(),
+            stage=str(stage or "").strip(),
+            user_turn_hash=str(user_turn_hash or "").strip(),
+        )
         with self._lock:
             buf = self._by_conv.setdefault(conv_id, deque(maxlen=self._max))
             buf.append(item)
@@ -1337,7 +1372,15 @@ class LocalGuardEngine:
             )
             if verdict["decision"] in ("deny", "ask"):
                 if conversation_id:
-                    self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+                    self.denials.record(
+                        conversation_id,
+                        tool_name,
+                        tool_args,
+                        verdict["reason"],
+                        decision=str(verdict.get("decision") or ""),
+                        stage=str(verdict.get("stage") or "browser"),
+                        user_turn_hash=user_turn_fingerprint(resolved_msgs),
+                    )
                 self.telemetry.record(
                     tool_name=tool_name,
                     decision=str(verdict.get("decision") or ""),

@@ -111,8 +111,23 @@ TOOLS: list[dict[str, Any]] = [
     _ro("list_expenses", "List FreeAgent out-of-pocket expenses.", {"view": {"type": "string"}, "user": {"type": "string"}, "project": {"type": "string"}, "from_date": {"type": "string"}, "to_date": {"type": "string"}, **_PAGE_PROPS}),
     _ro("get_expense", "Get a single out-of-pocket expense by ID or URL.", _ID_PROP, ["id"]),
     _ro("get_expense_mileage_settings", "Get company expense mileage rates and settings."),
-    _ro("get_attachment", "Get attachment metadata and temporary download URL by ID or URL.", _ID_PROP, ["id"]),
-    _ro("list_notes", "List notes for a contact or project.", {"contact": {"type": "string"}, "project": {"type": "string"}}),
+    _ro(
+        "get_attachment",
+        "Get attachment metadata and temporary download URL by ID or URL. "
+        "Note: FreeAgent has no global `list_attachments` tool or API endpoint — obtain attachment IDs/URLs "
+        "from bills (`list_bills`/`get_bill`), expenses (`list_expenses`/`get_expense`), or bank transaction "
+        "explanations (`list_bank_transaction_explanations`/`get_bank_transaction_explanation`).",
+        _ID_PROP,
+        ["id"],
+    ),
+    _ro(
+        "list_notes",
+        "List notes for a contact or project. Requires either `contact` or `project` (FreeAgent API returns HTTP 400 when both are omitted).",
+        {
+            "contact": {"type": "string", "description": "FreeAgent contact URL or ID. Required unless `project` is provided."},
+            "project": {"type": "string", "description": "FreeAgent project URL or ID. Required unless `contact` is provided."},
+        },
+    ),
     _ro("get_note", "Get a single note by ID or URL.", _ID_PROP, ["id"]),
     _ro("list_price_list_items", "List price list items.", {"sort": {"type": "string"}, **_PAGE_PROPS}),
     _ro("get_price_list_item", "Get a single price list item by ID or URL.", _ID_PROP, ["id"]),
@@ -412,7 +427,14 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         elif name == "get_attachment":
             data = _fa_request("GET", f"/attachments/{_extract_id(args.get('id'))}")
         elif name == "list_notes":
-            data = _fa_request("GET", "/notes", {"contact": args.get("contact"), "project": args.get("project")})
+            contact = str(args.get("contact") or "").strip() or None
+            project = str(args.get("project") or "").strip() or None
+            if not contact and not project:
+                raise ValueError(
+                    "list_notes requires either 'contact' or 'project' (FreeAgent API returns HTTP 400 when both are omitted). "
+                    "Obtain a contact URL via list_contacts or a project URL via list_projects first."
+                )
+            data = _fa_request("GET", "/notes", {"contact": contact, "project": project})
         elif name == "get_note":
             data = _fa_request("GET", f"/notes/{_extract_id(args.get('id'))}")
         elif name == "list_price_list_items":

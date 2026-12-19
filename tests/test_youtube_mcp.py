@@ -362,6 +362,21 @@ class TestYouTubeMCP(unittest.TestCase):
                 ),
                 (
                     "get_channel_analytics",
+                    {"metrics": "views,shortsFeedViews"},
+                    "creatorContentType==shorts",
+                ),
+                (
+                    "get_video_analytics",
+                    {"video_id": "WrQuXnIM28Y", "metrics": "views,shortsFeedViews"},
+                    "views,engagedViews",
+                ),
+                (
+                    "get_channel_analytics",
+                    {"metrics": "views,viewedPercentage"},
+                    "averageViewPercentage",
+                ),
+                (
+                    "get_channel_analytics",
                     {"metrics": "views,averagePercentageViewed"},
                     "averageViewPercentage",
                 ),
