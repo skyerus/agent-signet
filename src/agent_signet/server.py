@@ -56,7 +56,7 @@ from .oauth_onboarding import (
     resolve_oauth_client_credentials,
     save_oauth_client_credentials,
 )
-from .policy import _grant_matches_address, evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address
+from .policy import _grant_matches_address, evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address, validate_grants
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .ssh_cert import (
@@ -3774,7 +3774,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         seen_gkeys.add(gk)
                         normalized_grants.append(g)
 
-                override_fields = ("hard_confirm", "deny", "allow", "plain_english")
+                try:
+                    validate_grants(normalized_grants)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+
+                override_fields = (
+                    "hard_confirm",
+                    "deny",
+                    "allow",
+                    "plain_english",
+                    "judged_storage_delete_prefixes",
+                )
                 existing_agents: list[dict[str, Any]] = []
                 for aid in agent_ids:
                     existing = ctx.store.get_agent(aid)
@@ -3904,6 +3916,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 new_grants = list(body.get("grants") or [])
                 new_enforce = bool(body.get("enforce_lease", True))
                 try:
+                    validate_grants(new_grants)
                     new_tier = ctx.store.normalize_assurance_tier(str(body.get("assurance_tier") or "isolated"))
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -4218,8 +4231,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if len(parts) == 5 and parts[2] == "agents" and parts[4] == "grants":
                 agent_id = urllib.parse.unquote(parts[3])
                 raw_grants = body.get("grants")
-                if not isinstance(raw_grants, list) or not all(isinstance(g, dict) for g in raw_grants):
-                    self._send_json(400, {"error": "'grants' must be a list of grant objects"})
+                try:
+                    validate_grants(raw_grants)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
                     return
                 existing = ctx.store.get_agent(agent_id)
                 if existing is None:
