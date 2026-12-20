@@ -1171,6 +1171,14 @@ function grantKey(g) {
   return String(g.upstream || '*');
 }
 
+function formatStorageDeletePrefixes(prefixes) {
+  if (!Array.isArray(prefixes) || !prefixes.length) return '';
+  return prefixes
+    .map(p => (typeof p === 'string' ? p : (p && p.bucket ? `${p.bucket}/${p.prefix || ''}` : '')))
+    .filter(Boolean)
+    .join(', ');
+}
+
 function findGrantIndex(list, integration, instance) {
   const exact = `${integration}/${instance}`;
   return list.findIndex(g =>
@@ -1598,6 +1606,7 @@ function addCustomGrant() {
   const instEl = document.getElementById('gc-inst');
   const hardEl = document.getElementById('gc-hard');
   const policyEl = document.getElementById('gc-policy');
+  const delPrefixesEl = document.getElementById('gc-storage-del-prefixes');
   const msg = document.getElementById('grant-msg');
   const integ = (integEl?.value || '').trim();
   const inst = (instEl?.value || '').trim() || '*';
@@ -1610,6 +1619,8 @@ function addCustomGrant() {
   if (hardList.length) grant.hard_confirm = hardList;
   const policyText = (policyEl?.value || '').trim();
   if (policyText) grant.plain_english = policyText;
+  const delPrefixes = (delPrefixesEl?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (delPrefixes.length) grant.judged_storage_delete_prefixes = delPrefixes;
 
   const key = grantKey(grant);
   const existingIdx = editingDraft.findIndex(g => grantKey(g) === key);
@@ -1620,6 +1631,7 @@ function addCustomGrant() {
   if (instEl) instEl.value = '*';
   if (hardEl) hardEl.value = '';
   if (policyEl) policyEl.value = '';
+  if (delPrefixesEl) delPrefixesEl.value = '';
   if (msg) msg.textContent = `Added mcp:${key} to draft.`;
   renderGrantEditorGrid();
 }
@@ -1676,6 +1688,7 @@ function renderGrantEditorGrid() {
     const g = checked ? editingDraft[idx] : null;
     const extraTags = [];
     if (g?.hard_confirm?.length) extraTags.push(`<span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>`);
+    if (g?.judged_storage_delete_prefixes?.length) extraTags.push(`<span class="tag cap">judged_storage_delete: ${escHtml(formatStorageDeletePrefixes(g.judged_storage_delete_prefixes))}</span>`);
     if (g?.plain_english) extraTags.push(`<span class="tag cap">custom policy</span>`);
     items.push(`
       <label class="grant-item${checked ? ' checked' : ''}">
@@ -1695,6 +1708,7 @@ function renderGrantEditorGrid() {
     if (!matchesGrantFilter(key, g.plain_english || 'custom wildcard')) continue;
     const extraTags = ['<span class="tag cap">custom / wildcard</span>'];
     if (g.hard_confirm?.length) extraTags.push(`<span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>`);
+    if (g.judged_storage_delete_prefixes?.length) extraTags.push(`<span class="tag cap">judged_storage_delete: ${escHtml(formatStorageDeletePrefixes(g.judged_storage_delete_prefixes))}</span>`);
     items.push(`
       <label class="grant-item checked">
         <input type="checkbox" data-grant-key="${escHtml(key)}" checked onchange="onCustomGrantToggle(this)" />
@@ -1727,7 +1741,7 @@ function renderAgents() {
       (lastSavedAgent && lastSavedAgent.id === a.id && (Date.now() - lastSavedAgent.at) < 12000)
         ? lastSavedAgent.count
         : (lastBulkSavedIds[a.id] ? lastBulkSavedIds[a.id].count : grants.length);
-    const customNotes = grants.filter(g => g.plain_english || g.hard_confirm?.length || g.deny?.length || g.allow?.length);
+    const customNotes = grants.filter(g => g.plain_english || g.hard_confirm?.length || g.deny?.length || g.allow?.length || g.judged_storage_delete_prefixes?.length);
     const agentMandates = cronMandatesCache.filter(m => m.agent_id === a.id);
     const cronDraft = isEditingCron ? (editingCronDraft || {}) : {};
 
@@ -1760,6 +1774,7 @@ function renderAgents() {
             if (g.hard_confirm?.length) parts.push(`<span class="tag escalate">hard_confirm: ${escHtml(g.hard_confirm.join(', '))}</span>`);
             if (g.deny?.length) parts.push(`<span class="tag deny">deny: ${escHtml(g.deny.join(', '))}</span>`);
             if (g.allow?.length) parts.push(`<span class="tag cap">allow: ${escHtml(g.allow.join(', '))}</span>`);
+            if (g.judged_storage_delete_prefixes?.length) parts.push(`<span class="tag cap">judged_storage_delete: ${escHtml(formatStorageDeletePrefixes(g.judged_storage_delete_prefixes))}</span>`);
             if (g.plain_english) parts.push(escHtml(g.plain_english));
             return `<div class="grant-note"><code>mcp:${escHtml(target)}</code> ${parts.join(' ')}</div>`;
           }).join('')}
@@ -1838,6 +1853,7 @@ function renderAgents() {
                   <div class="field"><label for="gc-integ">Integration ID</label><input id="gc-integ" placeholder="sentry / github / *" /></div>
                   <div class="field"><label for="gc-inst">Instance slug</label><input id="gc-inst" placeholder="rack / personal / *" value="*" /></div>
                   <div class="field"><label for="gc-hard">Hard-confirm tools (optional)</label><input id="gc-hard" placeholder="delete_*, resolve_issue" /></div>
+                  <div class="field"><label for="gc-storage-del-prefixes">Judged storage delete prefixes (optional, Supabase)</label><input id="gc-storage-del-prefixes" placeholder="bucket-name/staging/" /></div>
                   <div class="field"><label for="gc-policy">Policy note (optional)</label><input id="gc-policy" placeholder="Custom guidance for Alignment Judge" /></div>
                 </div>
                 <button type="button" class="subtle" onclick="addCustomGrant()">Add to draft</button>

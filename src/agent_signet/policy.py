@@ -33,6 +33,9 @@ from .registry import IntegrationRegistry
 
 READ_HINTS = ("read", "get", "list", "search", "fetch", "find", "view", "status", "check", "query", "describe")
 
+_STORAGE_BUCKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_STORAGE_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
+
 SQL_QUERY_TOOLS = frozenset({"execute_sql", "run_sql", "sql_query", "query_sql"})
 _SQL_READONLY_STARTERS = frozenset({"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"})
 _SQL_FORBIDDEN_KEYWORDS = frozenset(
@@ -282,6 +285,176 @@ def _is_readonly_sql_call(tool_name: str, tool_args: dict[str, Any] | None = Non
     return isinstance(sql, str) and is_strictly_readonly_sql(sql)
 
 
+def parse_judged_storage_delete_prefix(entry: Any) -> tuple[str, str] | None:
+    """
+    Parse and validate a single `judged_storage_delete_prefixes` grant entry into
+    `(bucket, normalized_prefix_with_trailing_slash)`.
+
+    Accepts:
+      - `"<bucket>/<prefix>"` or `"<bucket>/<prefix>/"`
+      - `{"bucket": "<bucket>", "prefix": "<prefix>"}`
+
+    Fail-closed hygiene rules:
+      - Bucket must match `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` (no wildcards or slashes).
+      - Prefix must be non-empty, without leading `/`, empty segments (`//`), backslashes,
+        wildcards (`*`), query/fragment (`?`/`#`), `..` or `.` segments, control chars, or
+        percent-encoded traversal/separators (`%2e`, `%2f`, `%5c`, `%00`).
+      - Normalized to end with `/` so prefix matching always enforces a segment boundary.
+    """
+    if isinstance(entry, str):
+        if not entry or entry != entry.strip() or "/" not in entry:
+            return None
+        bucket, prefix = entry.split("/", 1)
+    elif isinstance(entry, dict):
+        if set(entry.keys()) != {"bucket", "prefix"}:
+            return None
+        raw_bucket = entry.get("bucket")
+        raw_prefix = entry.get("prefix")
+        if not isinstance(raw_bucket, str) or not isinstance(raw_prefix, str):
+            return None
+        bucket, prefix = raw_bucket, raw_prefix
+        if bucket != bucket.strip() or prefix != prefix.strip():
+            return None
+    else:
+        return None
+
+    if not bucket or not _STORAGE_BUCKET_RE.fullmatch(bucket):
+        return None
+    if not prefix or prefix != prefix.strip():
+        return None
+    if prefix.startswith("/"):
+        return None
+    if "//" in prefix or "\\" in prefix or "*" in prefix or ".." in prefix or "?" in prefix or "#" in prefix:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in prefix):
+        return None
+    if _STORAGE_ENCODED_TRAVERSAL_RE.search(prefix):
+        return None
+
+    normalized = prefix if prefix.endswith("/") else f"{prefix}/"
+    segments = normalized[:-1].split("/")
+    if not segments or any(seg in ("", ".", "..") for seg in segments):
+        return None
+    return bucket, normalized
+
+
+def validate_grants(grants: Any) -> None:
+    """Validate optional grant-level policy fields before persisting or sealing."""
+    if not isinstance(grants, list) or not all(isinstance(g, dict) for g in grants):
+        raise ValueError("'grants' must be a list of grant objects")
+    for idx, grant in enumerate(grants):
+        if "judged_storage_delete_prefixes" not in grant or grant["judged_storage_delete_prefixes"] is None:
+            continue
+        raw = grant["judged_storage_delete_prefixes"]
+        if not isinstance(raw, list):
+            raise ValueError(
+                f"grants[{idx}].judged_storage_delete_prefixes must be a list of '<bucket>/<prefix>/' "
+                "strings or {bucket, prefix} objects"
+            )
+        for p_idx, item in enumerate(raw):
+            if parse_judged_storage_delete_prefix(item) is None:
+                raise ValueError(
+                    f"grants[{idx}].judged_storage_delete_prefixes[{p_idx}] is invalid: expected a "
+                    "non-wildcard '<bucket>/<prefix>/' string or {bucket, prefix} object without traversal segments"
+                )
+
+
+def _is_safe_storage_object_path(path: Any) -> bool:
+    if not isinstance(path, str) or not path or path != path.strip():
+        return False
+    if path.startswith("/") or path.endswith("/"):
+        return False
+    if "//" in path or "\\" in path or ".." in path or "?" in path or "#" in path:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in path):
+        return False
+    if _STORAGE_ENCODED_TRAVERSAL_RE.search(path):
+        return False
+    segments = path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return False
+    return True
+
+
+def _extract_storage_delete_targets(tool_args: dict[str, Any] | None) -> tuple[str, list[str]] | None:
+    if not isinstance(tool_args, dict):
+        return None
+    raw_bucket = tool_args.get("bucket")
+    if not isinstance(raw_bucket, str) or not raw_bucket or raw_bucket != raw_bucket.strip():
+        return None
+    if not _STORAGE_BUCKET_RE.fullmatch(raw_bucket):
+        return None
+
+    has_paths = "paths" in tool_args and tool_args["paths"] is not None
+    has_path = "path" in tool_args and tool_args["path"] is not None
+    if not has_paths and not has_path:
+        return None
+
+    targets: list[str] = []
+    if has_paths:
+        raw_paths = tool_args["paths"]
+        if isinstance(raw_paths, str):
+            targets.append(raw_paths)
+        elif isinstance(raw_paths, list) and raw_paths:
+            for item in raw_paths:
+                if not isinstance(item, str):
+                    return None
+                targets.append(item)
+        else:
+            return None
+
+    if has_path:
+        raw_path = tool_args["path"]
+        if not isinstance(raw_path, str):
+            return None
+        targets.append(raw_path)
+
+    if not targets:
+        return None
+    return raw_bucket, targets
+
+
+def _matches_judged_storage_delete_prefixes(
+    grant: dict[str, Any],
+    addr: ToolAddress,
+    tool_args: dict[str, Any] | None,
+) -> tuple[bool, str]:
+    """
+    Return `(True, bucket)` iff `addr` is `supabase/*:storage_delete_object`, the grant
+    defines valid `judged_storage_delete_prefixes`, `tool_args` specifies a valid bucket
+    and non-empty target path(s), and EVERY target path passes strict hygiene and falls
+    under an allowlisted `(bucket, prefix)` segment boundary.
+    """
+    if addr.integration != "supabase" or addr.tool != "storage_delete_object":
+        return False, ""
+    raw_prefixes = grant.get("judged_storage_delete_prefixes")
+    if not isinstance(raw_prefixes, (list, tuple)) or not raw_prefixes:
+        return False, ""
+
+    allowed_pairs: list[tuple[str, str]] = []
+    for entry in raw_prefixes:
+        parsed = parse_judged_storage_delete_prefix(entry)
+        if parsed is not None:
+            allowed_pairs.append(parsed)
+    if not allowed_pairs:
+        return False, ""
+
+    extracted = _extract_storage_delete_targets(tool_args)
+    if extracted is None:
+        return False, ""
+    bucket, targets = extracted
+
+    for path in targets:
+        if not _is_safe_storage_object_path(path):
+            return False, ""
+        if not any(
+            bucket == allowed_bucket and path.startswith(allowed_prefix) and len(path) > len(allowed_prefix)
+            for allowed_bucket, allowed_prefix in allowed_pairs
+        ):
+            return False, ""
+    return True, bucket
+
+
 def _is_read_only_tool(
     tool_name: str,
     tool_meta: dict[str, Any] | None,
@@ -353,15 +526,26 @@ def evaluate_rbac_and_tier(
         # SQL query tools (e.g. supabase/*:execute_sql) do not trigger automatic destructiveHint
         # hard-confirm when auto_approve_reads is enabled, while explicit grant/manifest hard_confirm
         # overrides and all SQL writes/DDL/mutations remain strictly guarded.
+        # Likewise, `supabase/*:storage_delete_object` calls whose target bucket & paths ALL fall
+        # under a grant's `judged_storage_delete_prefixes` downgrade from `hard_confirm` to
+        # `alignment_judged` (never `silent_allow`) unless explicitly listed in `hard_pats`.
         hard_pats = list(grant.get("hard_confirm") or []) + list((manifest or {}).get("hard_confirm") or [])
         ann = tool_meta.get("annotations") if isinstance(tool_meta, dict) and isinstance(tool_meta.get("annotations"), dict) else {}
+        is_explicit_hard = bool(hard_pats and _matches_any(addr.tool, hard_pats))
+        judged_storage_delete = False
+        judged_storage_bucket = ""
+        if not is_explicit_hard:
+            judged_storage_delete, judged_storage_bucket = _matches_judged_storage_delete_prefixes(
+                grant, addr, tool_args
+            )
         is_destructive = bool(
             confirm_destructive
             and ann.get("destructiveHint") is True
             and ann.get("readOnlyHint") is not True
             and not is_readonly_sql
+            and not judged_storage_delete
         )
-        if (hard_pats and _matches_any(addr.tool, hard_pats)) or is_destructive:
+        if is_explicit_hard or is_destructive:
             return PolicyDecision(
                 allowed_by_rbac=True,
                 tier="hard_confirm",
@@ -371,6 +555,24 @@ def evaluate_rbac_and_tier(
                     f"Destructive tool '{addr.canonical_uri}' requires explicit out-of-band confirmation."
                     if is_destructive
                     else f"Tool '{addr.canonical_uri}' requires explicit human confirmation by policy."
+                ),
+            )
+
+        if judged_storage_delete:
+            scoped_policy = (
+                f"{plain_policy} "
+                f"[Scoped staging deletion: all target paths in bucket '{judged_storage_bucket}' match "
+                f"this grant's configured judged_storage_delete_prefixes allowlist; allow if clearly aligned "
+                f"with verified user/task intent, otherwise escalate or deny.]"
+            )
+            return PolicyDecision(
+                allowed_by_rbac=True,
+                tier="alignment_judged",
+                address=addr,
+                plain_english_policy=scoped_policy,
+                reason=(
+                    f"Scoped Supabase Storage deletion '{addr.canonical_uri}' matched configured "
+                    f"judged_storage_delete_prefixes; downgraded to alignment check."
                 ),
             )
 

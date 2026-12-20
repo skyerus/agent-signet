@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .crypto import SecretBox, generate_agent_token, hash_token
-from .policy import make_upstream_id, split_upstream_id
+from .policy import make_upstream_id, split_upstream_id, validate_grants
 
 PEER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 VALID_PEER_TRANSPORTS = frozenset({"none", "http", "peer_rpc", "stdio"})
@@ -635,6 +635,7 @@ class SignetStore:
         assurance_tier: str = "isolated",
     ) -> tuple[dict[str, Any], str]:
         tier = self.normalize_assurance_tier(assurance_tier, default="isolated")
+        validate_grants(grants)
         now = time.time()
         token = explicit_token or generate_agent_token()
         t_hash = hash_token(token)
@@ -1017,6 +1018,7 @@ class SignetStore:
         return self.host_key_for_agent(agent_id)
 
     def update_agent_grants(self, agent_id: str, grants: list[dict[str, Any]]) -> dict[str, Any] | None:
+        validate_grants(grants)
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE agents SET grants_json = ?, updated_at = ? WHERE id = ?",
@@ -1040,6 +1042,8 @@ class SignetStore:
         """Atomically update grants (and optional owner batch seal) across multiple agents."""
         if not updates:
             return []
+        for _, grants in updates:
+            validate_grants(grants)
         now = time.time()
         seal = bool(policy_sig_hex.strip() and policy_sig_nonce.strip() and policy_sig_key_id.strip())
         sig_clean = policy_sig_hex.strip().lower()
