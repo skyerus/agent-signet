@@ -37,6 +37,17 @@ _STORAGE_BUCKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _STORAGE_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
 
 SQL_QUERY_TOOLS = frozenset({"execute_sql", "run_sql", "sql_query", "query_sql"})
+PORKBUN_DRY_RUN_TOOLS = frozenset(
+    {
+        "create_dns_record",
+        "update_dns_record",
+        "delete_dns_record",
+        "update_nameservers",
+        "register_domain",
+        "renew_domain",
+        "transfer_domain",
+    }
+)
 _SQL_READONLY_STARTERS = frozenset({"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"})
 _SQL_FORBIDDEN_KEYWORDS = frozenset(
     {
@@ -285,6 +296,44 @@ def _is_readonly_sql_call(tool_name: str, tool_args: dict[str, Any] | None = Non
     return isinstance(sql, str) and is_strictly_readonly_sql(sql)
 
 
+def _schema_declares_boolean_dry_run(tool_meta: dict[str, Any] | None) -> bool:
+    """Return True if downstream MCP `inputSchema` declares a boolean `dry_run` property."""
+    if not isinstance(tool_meta, dict):
+        return False
+    schema = tool_meta.get("inputSchema")
+    if not isinstance(schema, dict):
+        return False
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return False
+    dry_run_prop = props.get("dry_run")
+    if not isinstance(dry_run_prop, dict):
+        return False
+    prop_type = dry_run_prop.get("type")
+    if prop_type == "boolean":
+        return True
+    if isinstance(prop_type, list) and "boolean" in prop_type and set(prop_type) <= {"boolean", "null"}:
+        return True
+    return False
+
+
+def _is_porkbun_dry_run_call(
+    addr: ToolAddress,
+    tool_meta: dict[str, Any] | None = None,
+    tool_args: dict[str, Any] | None = None,
+) -> bool:
+    """
+    Return True if `addr` is a Porkbun MCP tool that supports `dry_run` validation
+    (either a known Porkbun dry-run tool or declaring a boolean `dry_run` schema field)
+    and `tool_args["dry_run"]` is strictly Python `True` (rejecting `"true"`, `1`, `False`, or omitted).
+    """
+    if addr.integration != "porkbun" or not isinstance(tool_args, dict):
+        return False
+    if tool_args.get("dry_run") is not True:
+        return False
+    return addr.tool.lower() in PORKBUN_DRY_RUN_TOOLS or _schema_declares_boolean_dry_run(tool_meta)
+
+
 def parse_judged_storage_delete_prefix(entry: Any) -> tuple[str, str] | None:
     """
     Parse and validate a single `judged_storage_delete_prefixes` grant entry into
@@ -520,12 +569,13 @@ def evaluate_rbac_and_tier(
         auto_pats = list(grant.get("auto_approve") or [])
         auto_reads = bool(grant.get("auto_approve_reads", True))
         is_readonly_sql = auto_reads and _is_readonly_sql_call(addr.tool, tool_args)
+        is_porkbun_dry_run = auto_reads and _is_porkbun_dry_run_call(addr, tool_meta=tool_meta, tool_args=tool_args)
 
         # Tier 3: Optional explicit hard_confirm override (on grant or manifest) or MCP destructiveHint.
         # Note: strictly read-only SQL queries (SELECT/WITH/SHOW/DESCRIBE/non-analyzing EXPLAIN) on
-        # SQL query tools (e.g. supabase/*:execute_sql) do not trigger automatic destructiveHint
-        # hard-confirm when auto_approve_reads is enabled, while explicit grant/manifest hard_confirm
-        # overrides and all SQL writes/DDL/mutations remain strictly guarded.
+        # SQL query tools (e.g. supabase/*:execute_sql) and Porkbun `dry_run: true` validation calls
+        # do not trigger automatic destructiveHint hard-confirm when auto_approve_reads is enabled,
+        # while explicit grant/manifest hard_confirm overrides and all real mutations remain strictly guarded.
         # Likewise, `supabase/*:storage_delete_object` calls whose target bucket & paths ALL fall
         # under a grant's `judged_storage_delete_prefixes` downgrade from `hard_confirm` to
         # `alignment_judged` (never `silent_allow`) unless explicitly listed in `hard_pats`.
@@ -543,6 +593,7 @@ def evaluate_rbac_and_tier(
             and ann.get("destructiveHint") is True
             and ann.get("readOnlyHint") is not True
             and not is_readonly_sql
+            and not is_porkbun_dry_run
             and not judged_storage_delete
         )
         if is_explicit_hard or is_destructive:
@@ -576,16 +627,21 @@ def evaluate_rbac_and_tier(
                 ),
             )
 
-        # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint or strictly read-only SQL)
+        # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint,
+        # strictly read-only SQL, or Porkbun dry_run=true validation calls)
         if (auto_pats and _matches_any(addr.tool, auto_pats)) or (
-            auto_reads and _is_read_only_tool(addr.tool, tool_meta, tool_args=tool_args)
+            auto_reads and (_is_read_only_tool(addr.tool, tool_meta, tool_args=tool_args) or is_porkbun_dry_run)
         ):
             return PolicyDecision(
                 allowed_by_rbac=True,
                 tier="silent_allow",
                 address=addr,
                 plain_english_policy=plain_policy,
-                reason=f"Read-only tool '{addr.canonical_uri}' fast-passed.",
+                reason=(
+                    f"Read-only dry-run validation '{addr.canonical_uri}' fast-passed."
+                    if is_porkbun_dry_run
+                    else f"Read-only tool '{addr.canonical_uri}' fast-passed."
+                ),
             )
 
         # Tier 2: Alignment-judged (all state-changing / external side-effect tools)
