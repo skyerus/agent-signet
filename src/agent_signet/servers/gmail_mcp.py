@@ -10,23 +10,48 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
+import math
 import os
+import random
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from email.message import EmailMessage
-from typing import Any
-
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
+from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
-_FETCH_POOL = ThreadPoolExecutor(max_workers=8)
+_FETCH_POOL = ThreadPoolExecutor(max_workers=4)
 
 BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+_LIST_MESSAGE_FIELDS = (
+    "id,threadId,snippet,labelIds,"
+    "payload(headers,filename,parts(filename,parts(filename,parts(filename))))"
+)
+_MAX_QUOTA_RETRIES = 4
+_BACKOFF_BASE_SECONDS = 0.5
+_BACKOFF_MAX_DELAY_SECONDS = 8.0
+_BACKOFF_MAX_TOTAL_WAIT_SECONDS = 15.0
+_QUOTA_403_TOKENS = (
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "quota exceeded",
+    "total query cost",
+)
+_NON_RETRYABLE_403_TOKENS = (
+    "access_token_scope_insufficient",
+    "insufficientpermissions",
+    "insufficient permission",
+    "dailylimitexceeded",
+)
 
 TOOLS: list[dict[str, Any]] = [
     {"name": "get_profile", "description": "Get verified Gmail mailbox address and message counts.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
@@ -54,6 +79,55 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _is_retryable_quota_error(status: int, detail: str) -> bool:
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+    lowered = detail.lower()
+    if any(tok in lowered for tok in _NON_RETRYABLE_403_TOKENS):
+        return False
+    return any(tok in lowered for tok in _QUOTA_403_TOKENS)
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if not headers:
+        return None
+    val = None
+    if hasattr(headers, "get"):
+        val = headers.get("Retry-After")
+        if val is None and hasattr(headers, "items"):
+            for k, v in headers.items():
+                if str(k).lower() == "retry-after":
+                    val = v
+                    break
+    if val is None:
+        return None
+    raw = str(val).strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        return secs if (math.isfinite(secs) and secs >= 0.0) else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except Exception:
+        return None
+
+
+def _compute_retry_delay(attempt: int, retry_after: float | None) -> float:
+    if retry_after is not None and retry_after > 0:
+        return min(retry_after, _BACKOFF_MAX_DELAY_SECONDS)
+    base = min(_BACKOFF_BASE_SECONDS * (2 ** attempt), _BACKOFF_MAX_DELAY_SECONDS)
+    return base + random.uniform(0.0, base * 0.25)
+
+
 def _gm_request(method: str, path: str, query: dict[str, Any] | None = None, body: dict[str, Any] | None = None) -> Any:
     token = os.environ.get("access_token", "").strip()
     if not token:
@@ -68,9 +142,32 @@ def _gm_request(method: str, path: str, query: dict[str, Any] | None = None, bod
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=25)
-    raw = resp.body.decode("utf-8")
-    return json.loads(raw) if raw.strip() else {"status": resp.status}
+
+    total_wait = 0.0
+    for attempt in range(_MAX_QUOTA_RETRIES + 1):
+        try:
+            resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=25)
+            raw = resp.body.decode("utf-8")
+            return json.loads(raw) if raw.strip() else {"status": resp.status}
+        except urllib.error.HTTPError as exc:
+            try:
+                err_bytes = exc.read() if exc.fp is not None else b""
+            except Exception:
+                err_bytes = b""
+            detail = err_bytes.decode("utf-8", errors="replace")
+            if attempt >= _MAX_QUOTA_RETRIES or not _is_retryable_quota_error(exc.code, detail):
+                raise urllib.error.HTTPError(
+                    exc.url, exc.code, exc.msg, exc.headers, io.BytesIO(err_bytes)
+                ) from None
+            remaining = _BACKOFF_MAX_TOTAL_WAIT_SECONDS - total_wait
+            if remaining <= 0:
+                raise urllib.error.HTTPError(
+                    exc.url, exc.code, exc.msg, exc.headers, io.BytesIO(err_bytes)
+                ) from None
+            delay = min(_compute_retry_delay(attempt, _parse_retry_after(exc.headers)), remaining)
+            time.sleep(delay)
+            total_wait += delay
+    raise RuntimeError("Gmail request exhausted retry loop unexpectedly.")
 
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -206,7 +303,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             msg_stubs = (listing.get("messages") or [])[:max_r]
 
             def _fetch_msg(stub: dict[str, Any]) -> dict[str, Any]:
-                full = _gm_request("GET", f"/messages/{stub['id']}", {"format": "full"})
+                msg_id = urllib.parse.quote(str(stub["id"]), safe="")
+                full = _gm_request(
+                    "GET",
+                    f"/messages/{msg_id}",
+                    {"format": "full", "fields": _LIST_MESSAGE_FIELDS},
+                )
                 payload = full.get("payload") or {}
                 hdrs = {h["name"].lower(): h["value"] for h in (payload.get("headers") or [])}
                 return {
