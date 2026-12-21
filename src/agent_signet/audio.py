@@ -94,6 +94,19 @@ def compute_audio_sha256(b64_data: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def normalize_audio_positions(raw: Any) -> dict[str, int]:
+    """Normalize an optional `{sha256: message_index}` mapping for chronological voice placement."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in list(raw.items())[:32]:
+        key = str(k or "").strip().lower()
+        if not key or isinstance(v, bool) or not isinstance(v, int):
+            continue
+        out[key] = v
+    return out
+
+
 def format_verified_audio_transcript(transcript: str) -> str:
     """Format a verified verbatim voice transcript for inclusion in `verified_user_messages`."""
     cleaned = re.sub(r"\s+", " ", str(transcript or "").strip())
@@ -563,18 +576,23 @@ class AudioTranscriptCache:
         transcriber: Callable[[dict[str, str]], str | None],
         *,
         pre_resolved_refs: list[str] | None = None,
+        audio_positions: dict[str, int] | None = None,
         timeout_seconds: float = 25.0,
     ) -> tuple[list[str], list[dict[str, str]]]:
         """
         Transcribe any trusted `user_audio` (and resolve any already-cached `pre_resolved_refs`),
-        appending formatted `[Verified voice note transcript]: ...` entries to `user_messages`.
+        inserting formatted `[Verified voice note transcript]: ...` entries at their chronological
+        turn position when `audio_positions` (`{sha256: msg_idx}`) is supplied (falling back to
+        appending at the end for legacy callers without position metadata).
 
         Returns `(augmented_messages, untranscribed_audio_items)`.
         """
-        out_msgs = [str(m) for m in (user_messages or []) if str(m).strip()]
-        seen_formatted = {m.strip() for m in out_msgs}
+        base_msgs = [str(m) for m in (user_messages or []) if str(m).strip()]
+        seen_formatted = {m.strip() for m in base_msgs}
+        norm_positions = normalize_audio_positions(audio_positions)
         untranscribed: list[dict[str, str]] = []
         seen_hashes: set[str] = set()
+        resolved_entries: list[tuple[str, str]] = []
 
         for ref in pre_resolved_refs or []:
             h = str(ref or "").strip().lower()
@@ -585,7 +603,7 @@ class AudioTranscriptCache:
                 seen_hashes.add(h)
                 formatted = format_verified_audio_transcript(txt)
                 if formatted and formatted not in seen_formatted:
-                    out_msgs.append(formatted)
+                    resolved_entries.append((h, formatted))
                     seen_formatted.add(formatted)
 
         for item in user_audio or []:
@@ -603,11 +621,31 @@ class AudioTranscriptCache:
             if txt:
                 formatted = format_verified_audio_transcript(txt)
                 if formatted and formatted not in seen_formatted:
-                    out_msgs.append(formatted)
+                    resolved_entries.append((digest, formatted))
                     seen_formatted.add(formatted)
             else:
                 untranscribed.append({"mime_type": mime, "data": b64})
 
+        if not resolved_entries:
+            return base_msgs, untranscribed
+
+        default_pos = len(base_msgs) - 1
+        by_pos: dict[int, list[str]] = {}
+        for digest, formatted in resolved_entries:
+            raw_pos = norm_positions.get(digest)
+            if raw_pos is None:
+                pos = default_pos
+            else:
+                pos = max(-1, min(raw_pos, default_pos))
+            by_pos.setdefault(pos, []).append(formatted)
+
+        out_msgs: list[str] = []
+        if -1 in by_pos:
+            out_msgs.extend(by_pos[-1])
+        for idx, msg in enumerate(base_msgs):
+            out_msgs.append(msg)
+            if idx in by_pos:
+                out_msgs.extend(by_pos[idx])
         return out_msgs, untranscribed
 
     def stats(self) -> dict[str, int]:

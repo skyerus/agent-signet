@@ -381,24 +381,34 @@ def _split_cacheable_payload(
 def _compute_message_delta(prev_msgs: list[str], new_msgs: list[str]) -> list[str] | None:
     """
     Return the incremental new user messages when `new_msgs` extends `prev_msgs`,
-    supporting both exact append-only prefixes AND sliding-window truncation
-    (where opening anchors match and a contiguous suffix of `prev_msgs` overlaps `new_msgs`).
-    Returns None if history was rewritten/shortened so the caller starts a fresh session (fail-closed).
+    supporting both exact append-only prefixes AND true anchor-preserving sliding-window
+    truncation (where opening anchors match verbatim, middle messages right after the
+    anchors were dropped, and the remaining suffix of `prev_msgs` sits immediately after
+    those anchors with ZERO unseen messages inserted before it).
+
+    Returns None if history was rewritten, reordered, shortened, or had messages inserted
+    before the previous tail so the caller starts a fresh session (fail-closed).
     """
     if not prev_msgs:
         return list(new_msgs)
     # 1. Exact append-only prefix match (common case)
     if len(new_msgs) >= len(prev_msgs) and new_msgs[: len(prev_msgs)] == prev_msgs:
         return list(new_msgs[len(prev_msgs) :])
-    # 2. Sliding-window overlap (e.g. hook capped at max_messages=40 while keeping opening anchors + recent tail)
-    if len(prev_msgs) >= 4 and len(new_msgs) >= 4 and new_msgs[0] == prev_msgs[0]:
-        # Find the longest contiguous suffix of prev_msgs (length >= 2) appearing inside new_msgs
-        max_overlap = min(len(prev_msgs) - 1, len(new_msgs) - 1)
-        for overlap in range(max_overlap, 1, -1):
-            tail = prev_msgs[-overlap:]
-            for idx in range(1, len(new_msgs) - overlap + 1):
-                if new_msgs[idx : idx + overlap] == tail:
-                    return list(new_msgs[idx + overlap :])
+    # 2. Strict anchor-preserving sliding window:
+    #    prev_msgs = anchors[:a] + dropped_mid(len >= 1) + tail(len >= 2)
+    #    new_msgs  = anchors[:a] + tail(len >= 2) + delta
+    #    Every element before `tail` MUST equal `prev_msgs[:a]` so mid-list insertions
+    #    (e.g. out-of-order appended transcripts) can NEVER match the tail and drop turns.
+    if len(prev_msgs) >= 4 and len(new_msgs) >= 3 and new_msgs[0] == prev_msgs[0]:
+        common_prefix = 0
+        limit = min(len(prev_msgs), len(new_msgs))
+        while common_prefix < limit and prev_msgs[common_prefix] == new_msgs[common_prefix]:
+            common_prefix += 1
+        for anchor_len in range(common_prefix, 0, -1):
+            max_overlap = min(len(prev_msgs) - anchor_len - 1, len(new_msgs) - anchor_len)
+            for overlap in range(max_overlap, 1, -1):
+                if new_msgs[anchor_len : anchor_len + overlap] == prev_msgs[-overlap:]:
+                    return list(new_msgs[anchor_len + overlap :])
     return None
 
 
@@ -884,7 +894,7 @@ class _WarmAgyAcpWorker:
         images/audio + new tool call). Each user-uploaded media blob and unchanged
         `trusted_user_rules` set is sent ONCE per session so KV caching stays hot.
         """
-        norm_msgs = [window_user_message(m, max_chars=2400) for m in user_messages if str(m).strip()]
+        norm_msgs = select_human_history(user_messages)
         norm_rules = normalize_trusted_rules(trusted_user_rules)
         rules_hash = hash_trusted_rules(norm_rules)
         hashed_imgs: list[tuple[str, str, str]] = []
@@ -1026,7 +1036,7 @@ class _WarmAgyAcpWorker:
             `session/close` to prevent KV bloat.
           - Caller evicts & closes the session immediately after any `deny` or `escalate` verdict.
         """
-        norm_msgs = [window_user_message(m, max_chars=2400) for m in user_messages if str(m).strip()]
+        norm_msgs = select_human_history(user_messages)
         norm_rules = normalize_trusted_rules(trusted_user_rules)
         rules_hash = hash_trusted_rules(norm_rules)
         hashed_user_imgs: list[tuple[str, str, str]] = []

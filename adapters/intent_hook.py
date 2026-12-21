@@ -222,9 +222,11 @@ def process_event(
     if root_dir not in sys.path:
         sys.path.insert(0, root_dir)
     from adapters.pretool_hook import (
+        _extract_audio_positions,
         _extract_t3_audio_attachments,
         _extract_user_envelope,
         _is_audio_mime,
+        _is_synthetic_delegated_wakeup,
         _load_hook_cache,
         _prepare_audio_payload,
         _record_server_cached_media,
@@ -253,10 +255,12 @@ def process_event(
         raw_last = str(payload.get("lastUserInput") or "").strip()
         if raw_last:
             cleaned_last = _extract_user_envelope(raw_last)
-            if cleaned_last and (not msgs or msgs[-1] != cleaned_last):
-                msgs.append(cleaned_last)
-            if cleaned_last and not any(_is_audio_mime(m.get("mime_type") or m.get("mimeType") or "") for m in media_items):
-                media_items.extend(_extract_t3_audio_attachments(cleaned_last))
+            if cleaned_last and not _is_synthetic_delegated_wakeup(cleaned_last):
+                if not msgs or msgs[-1] != cleaned_last:
+                    msgs.append(cleaned_last)
+                if not any(_is_audio_mime(m.get("mime_type") or m.get("mimeType") or "") for m in media_items):
+                    last_idx = len(msgs) - 1
+                    media_items.extend({**ta, "message_index": last_idx} for ta in _extract_t3_audio_attachments(cleaned_last))
 
         audio_items = [m for m in media_items if isinstance(m, dict) and _is_audio_mime(m.get("mime_type") or m.get("mimeType") or "")]
         prewarm_res: dict[str, Any] = {}
@@ -272,8 +276,10 @@ def process_event(
         hub_cache_dirty = False
         inline_aud: list[dict[str, str]] = []
         aud_refs: list[str] = []
+        aud_positions: dict[str, int] = {}
         if audio_items:
             inline_aud, aud_refs, hub_cache_dirty = _prepare_audio_payload(audio_items, hub_url.rstrip("/"), hub_cache)
+            aud_positions = _extract_audio_positions(audio_items, hub_cache)
 
         # Append monotonically; Hub deduplicates identical trailing entries on repeated invocations.
         inv_num = payload.get("invocationNum")
@@ -290,6 +296,8 @@ def process_event(
             req_body["user_audio"] = inline_aud
         if aud_refs:
             req_body["user_audio_refs"] = aud_refs
+        if aud_positions and (inline_aud or aud_refs):
+            req_body["user_audio_positions"] = aud_positions
         res = _post_signed(hub_url, "/v1/intent/append", token, req_body)
         if audio_items and _record_server_cached_media(hub_url.rstrip("/"), res, hub_cache):
             hub_cache_dirty = True

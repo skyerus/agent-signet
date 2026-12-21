@@ -214,17 +214,41 @@ class ExecutionContextStore:
         conversation_id: str = "",
         user_images: list[dict[str, str]] | None = None,
         user_audio: list[dict[str, str]] | None = None,
+        user_audio_positions: dict[str, int] | None = None,
+        pre_resolved_audio_refs: list[str] | None = None,
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
         ttl_seconds: float | None = None,
     ) -> bool:
         now = time.monotonic()
-        clean = [str(m).strip() for m in user_messages if str(m).strip()][-20:]
+        raw_clean = [str(m).strip() for m in user_messages if str(m).strip()]
+        max_msgs = 60
+        anchor_first = 4
+        if len(raw_clean) > max_msgs:
+            drop = len(raw_clean) - max_msgs
+            clean = raw_clean[:anchor_first] + raw_clean[anchor_first + drop :]
+        else:
+            drop = 0
+            clean = raw_clean
+        norm_positions: dict[str, int] = {}
+        if isinstance(user_audio_positions, dict):
+            for k, v in list(user_audio_positions.items())[:32]:
+                key = str(k or "").strip().lower()
+                if not key or isinstance(v, bool) or not isinstance(v, int):
+                    continue
+                if drop > 0:
+                    if v >= anchor_first + drop:
+                        v = v - drop
+                    elif v >= anchor_first:
+                        v = anchor_first - 1
+                norm_positions[key] = v
         payload: dict[str, Any] = {
             "user_messages": clean,
             "conversation_id": str(conversation_id or "").strip(),
             "user_images": list(user_images) if user_images else [],
             "user_audio": list(user_audio) if user_audio else [],
+            "user_audio_positions": norm_positions,
+            "pre_resolved_audio_refs": [str(r).strip().lower() for r in (pre_resolved_audio_refs or []) if str(r or "").strip()],
             "preceding_assistant_proposal": str(preceding_assistant_proposal or "").strip()[:1600],
             "trusted_user_rules": [str(r).strip() for r in (trusted_user_rules or []) if str(r).strip()],
         }
@@ -268,6 +292,8 @@ class ExecutionContextStore:
                     "conversation_id": "",
                     "user_images": [],
                     "user_audio": [],
+                    "user_audio_positions": {},
+                    "pre_resolved_audio_refs": [],
                     "preceding_assistant_proposal": "",
                     "trusted_user_rules": [],
                 }
@@ -281,6 +307,8 @@ class ExecutionContextStore:
                 "conversation_id": str(ctx.get("conversation_id") or ""),
                 "user_images": list(ctx.get("user_images") or []),
                 "user_audio": list(ctx.get("user_audio") or []),
+                "user_audio_positions": dict(ctx.get("user_audio_positions") or {}),
+                "pre_resolved_audio_refs": list(ctx.get("pre_resolved_audio_refs") or []),
                 "preceding_assistant_proposal": str(ctx.get("preceding_assistant_proposal") or ""),
                 "trusted_user_rules": list(ctx.get("trusted_user_rules") or []),
             }
