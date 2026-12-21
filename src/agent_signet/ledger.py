@@ -111,6 +111,84 @@ class LedgerEntry:
         }
 
 
+def compute_snapshot_alignment(
+    existing: tuple[str, ...] | list[str],
+    incoming: list[str],
+) -> tuple[dict[int, int], list[tuple[int, str]]]:
+    """
+    Align an incoming prompt snapshot against the ledger's existing prompt sequence.
+
+    Returns `(matched_indices, new_items)`:
+      - `matched_indices`: maps `incoming_idx -> existing_idx` for entries already present.
+      - `new_items`: list of `(incoming_idx, text)` strictly extending the existing history.
+
+    Supports:
+      1. Exact prefix / append-only extension (including omitted-suffix detection -> `new_items=[]`).
+      2. Pure tail sliding windows (e.g. Hermes `collected[-12:]`).
+      3. Anchor-preserving sliding windows (e.g. Antigravity `anchor_first=4` + recent tail),
+         plus stale/delayed out-of-order snapshot detection (`new_items=[]`).
+    """
+    if not incoming:
+        return {}, []
+    if not existing:
+        return {}, list(enumerate(incoming))
+
+    e_len = len(existing)
+    n_len = len(incoming)
+
+    # 1. Exact prefix match (identical replay, omitted prefix, or append-only extension)
+    if n_len <= e_len and all(existing[i] == incoming[i] for i in range(n_len)):
+        return {i: i for i in range(n_len)}, []
+    if n_len > e_len and all(existing[i] == incoming[i] for i in range(e_len)):
+        return {i: i for i in range(e_len)}, [(i, incoming[i]) for i in range(e_len, n_len)]
+
+    # 2. Pure tail sliding window (suffix of existing matches prefix of incoming)
+    max_tail_overlap = min(e_len, n_len)
+    for overlap in range(max_tail_overlap, 0, -1):
+        if all(existing[e_len - overlap + i] == incoming[i] for i in range(overlap)):
+            matched = {i: (e_len - overlap + i) for i in range(overlap)}
+            new_items = [(i, incoming[i]) for i in range(overlap, n_len)]
+            return matched, new_items
+
+    # 3. Anchor-preserving sliding window (matching opening anchors + trailing suffix overlap)
+    common_prefix = 0
+    limit = min(e_len, n_len)
+    while common_prefix < limit and existing[common_prefix] == incoming[common_prefix]:
+        common_prefix += 1
+
+    if common_prefix >= 1:
+        for anchor_len in range(common_prefix, 0, -1):
+            max_overlap = min(e_len - anchor_len, n_len - anchor_len)
+            for overlap in range(max_overlap, 1, -1):
+                if all(existing[e_len - overlap + j] == incoming[anchor_len + j] for j in range(overlap)):
+                    matched = {i: i for i in range(anchor_len)}
+                    for j in range(overlap):
+                        matched[anchor_len + j] = e_len - overlap + j
+                    new_items = [(i, incoming[i]) for i in range(anchor_len + overlap, n_len)]
+                    return matched, new_items
+
+        # Detect out-of-order delayed anchored snapshot whose tail is a contiguous sublist of existing
+        for anchor_len in range(common_prefix, 0, -1):
+            rem_len = n_len - anchor_len
+            if rem_len < 2 or rem_len > (e_len - anchor_len):
+                continue
+            for pos in range(e_len - rem_len, anchor_len - 1, -1):
+                if all(existing[pos + j] == incoming[anchor_len + j] for j in range(rem_len)):
+                    matched = {i: i for i in range(anchor_len)}
+                    for j in range(rem_len):
+                        matched[anchor_len + j] = pos + j
+                    return matched, []
+
+    # 4. Detect out-of-order delayed pure tail snapshot contained inside existing
+    if n_len >= 2 and n_len <= e_len:
+        for pos in range(e_len - n_len, -1, -1):
+            if all(existing[pos + j] == incoming[j] for j in range(n_len)):
+                return {j: pos + j for j in range(n_len)}, []
+
+    # 5. Disjoint / unaligned
+    return {}, list(enumerate(incoming))
+
+
 @dataclass
 class LedgerSession:
     agent_id: str
@@ -123,8 +201,10 @@ class LedgerSession:
     updated_at: float = field(default_factory=time.monotonic)
     max_client_seq: int = -1
     client_seq_index: dict[int, LedgerEntry] = field(default_factory=dict)
+    entry_media_refs: dict[int, tuple[str, ...]] = field(default_factory=dict)
     cached_texts: tuple[str, ...] = ()
     cached_media_refs: tuple[str, ...] = ()
+    cached_media_ref_positions: dict[str, int] = field(default_factory=dict)
 
     @property
     def chain_head(self) -> str:
@@ -133,13 +213,20 @@ class LedgerSession:
     def rebuild_projections(self) -> None:
         self.cached_texts = tuple(e.text for e in self.entries)
         media: list[str] = []
+        positions: dict[str, int] = {}
         seen: set[str] = set()
-        for e in self.entries:
-            for ref in e.media_refs:
+        active_seqs = {e.seq for e in self.entries}
+        if self.entry_media_refs:
+            self.entry_media_refs = {s: refs for s, refs in self.entry_media_refs.items() if s in active_seqs}
+        for idx, e in enumerate(self.entries):
+            extra = self.entry_media_refs.get(e.seq, ())
+            for ref in (*e.media_refs, *extra):
                 if ref not in seen:
                     seen.add(ref)
                     media.append(ref)
+                positions[ref] = idx
         self.cached_media_refs = tuple(media)
+        self.cached_media_ref_positions = positions
         self.client_seq_index = {e.client_seq: e for e in self.entries if e.client_seq is not None}
 
 
@@ -251,7 +338,9 @@ class ConversationLedger:
         source: str = "user_explicit",
         harness: str = "",
         media_refs: list[str] | tuple[str, ...] | None = None,
+        media_ref_positions: dict[str, int] | None = None,
         client_seq: int | None = None,
+        snapshot: bool = False,
     ) -> tuple[LedgerEntry, int]:
         """Append a batch of verified human prompts under a single lock acquisition."""
         sid = session_id.strip()
@@ -263,18 +352,67 @@ class ConversationLedger:
         norm_source = norm_source or "user_explicit"
         norm_turn = str(turn_id or "").strip()
         norm_media = tuple(str(r).strip().lower() for r in (media_refs or ()) if str(r or "").strip())
+        cleaned_texts: list[str] = []
+        for txt in texts:
+            cleaned = str(txt or "").strip()
+            if not cleaned:
+                raise ValueError("Prompt text must be non-empty.")
+            cleaned_texts.append(cleaned)
+
+        last_idx = len(cleaned_texts) - 1
+        media_by_idx: dict[int, list[str]] = {}
+        norm_pos: dict[str, int] = {}
+        if isinstance(media_ref_positions, dict):
+            for k, v in media_ref_positions.items():
+                key = str(k or "").strip().lower()
+                if key and not isinstance(v, bool) and isinstance(v, int):
+                    norm_pos[key] = v
+        for ref in norm_media:
+            pos = norm_pos.get(ref, last_idx)
+            pos = max(0, min(pos, last_idx))
+            media_by_idx.setdefault(pos, []).append(ref)
+
         now = time.monotonic()
         wall_now = time.time()
         appended = 0
         last_entry: LedgerEntry | None = None
-        last_idx = len(texts) - 1
         with self._lock:
             self._prune_locked(now)
-            for idx, txt in enumerate(texts):
-                cleaned = str(txt or "").strip()
-                if not cleaned:
-                    raise ValueError("Prompt text must be non-empty.")
-                seq_arg = (client_seq + idx) if client_seq is not None else None
+            if snapshot and client_seq is None:
+                key = (agent_id, sid)
+                sess = self._sessions.get(key)
+                if sess is not None and sess.root_session_id:
+                    raise PermissionError("Subagent sessions cannot append new human prompts; only root sessions can.")
+                matched_map, items_to_append = compute_snapshot_alignment(
+                    sess.cached_texts if sess is not None else (),
+                    cleaned_texts,
+                )
+                if sess is not None and matched_map and media_by_idx:
+                    media_dirty = False
+                    for p_idx, refs in media_by_idx.items():
+                        e_idx = matched_map.get(p_idx)
+                        if e_idx is None or not (0 <= e_idx < len(sess.entries)):
+                            continue
+                        target_entry = sess.entries[e_idx]
+                        existing_for_entry = set(target_entry.media_refs) | set(sess.entry_media_refs.get(target_entry.seq, ()))
+                        added_refs = tuple(r for r in refs if r not in existing_for_entry)
+                        if added_refs:
+                            sess.entry_media_refs[target_entry.seq] = sess.entry_media_refs.get(target_entry.seq, ()) + added_refs
+                            media_dirty = True
+                    if media_dirty:
+                        sess.rebuild_projections()
+                if not items_to_append and sess is not None and sess.entries:
+                    sess.updated_at = now
+                    if norm_turn:
+                        sess.active_turn_id = norm_turn
+                    sess.turn_open = True
+                    self._sessions.move_to_end(key)
+                    return sess.entries[-1], 0
+            else:
+                items_to_append = list(enumerate(cleaned_texts))
+
+            for step_i, (orig_idx, cleaned) in enumerate(items_to_append):
+                seq_arg = (client_seq + step_i) if client_seq is not None else None
                 entry, is_new = self._append_locked(
                     agent_id,
                     sid,
@@ -282,7 +420,7 @@ class ConversationLedger:
                     norm_turn=norm_turn,
                     norm_source=norm_source,
                     harness=harness,
-                    norm_media=norm_media if idx == last_idx else (),
+                    norm_media=tuple(media_by_idx.get(orig_idx, ())),
                     client_seq=seq_arg,
                     now=now,
                     wall_now=wall_now,
@@ -366,10 +504,13 @@ class ConversationLedger:
         else:
             sess.cached_texts = sess.cached_texts + (cleaned,)
             if norm_media:
+                entry_idx = len(sess.entries) - 1
                 existing_refs = set(sess.cached_media_refs)
                 added = tuple(r for r in norm_media if r not in existing_refs)
                 if added:
                     sess.cached_media_refs = sess.cached_media_refs + added
+                for r in norm_media:
+                    sess.cached_media_ref_positions[r] = entry_idx
             if client_seq is not None:
                 sess.client_seq_index[client_seq] = entry
         if client_seq is not None:
@@ -444,6 +585,7 @@ class ConversationLedger:
                 "entry_count": len(resolved.entries),
                 "user_messages": list(resolved.cached_texts),
                 "media_refs": list(resolved.cached_media_refs),
+                "media_ref_positions": dict(resolved.cached_media_ref_positions),
             }
 
     def verify_chain(self, agent_id: str, session_id: str) -> bool:

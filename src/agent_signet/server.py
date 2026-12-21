@@ -28,7 +28,13 @@ from .browser import (
     _extract_cua_json_text,
     parse_a11y_snapshot, parse_cua_observation, parse_pages_list,
 )
-from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber
+from .audio import (
+    AUDIO_TRANSCRIPT_PREFIX,
+    AudioTranscriptCache,
+    build_audio_transcriber,
+    compute_audio_sha256,
+    normalize_audio_positions,
+)
 from .crypto import SecretBox, hash_token, load_or_create_master_key
 from .drive_downloads import (
     DRIVE_DOWNLOAD_PATH_PREFIX,
@@ -44,7 +50,7 @@ from .feedback import AgentRateLimiter, build_patterns_digest, summarize_telemet
 from .guard import PriorDenialMemory, format_prior_denials_for_prompt
 from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof
 from .leases import CronRunCounter, ExecutionContextStore, ImageBlobCache, LeaseStore
-from .ledger import ConversationLedger
+from .ledger import ConversationLedger, compute_snapshot_alignment
 from .oauth_onboarding import (
     OAUTH_PROVIDER_PRESETS,
     build_mobile_overview,
@@ -385,6 +391,7 @@ class SignetContext:
         user_audio: list[dict[str, str]] | None,
         *,
         pre_resolved_audio_refs: list[str] | None = None,
+        audio_positions: dict[str, int] | None = None,
     ) -> tuple[list[str], list[dict[str, str]]]:
         if not user_audio and not pre_resolved_audio_refs:
             return user_messages, []
@@ -393,6 +400,7 @@ class SignetContext:
             user_audio,
             build_audio_transcriber(self.judge),
             pre_resolved_refs=pre_resolved_audio_refs,
+            audio_positions=audio_positions,
             timeout_seconds=max(float(self.judge.config.timeout_seconds or 25.0), 15.0),
         )
 
@@ -1838,10 +1846,12 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     return
                 user_audio = resolved_uaud or None
 
+            user_audio_positions = normalize_audio_positions(body.get("user_audio_positions")) if proof_nonce else {}
             user_messages, untranscribed_audio = ctx.resolve_audio_context(
                 user_messages,
                 user_audio,
                 pre_resolved_audio_refs=pre_resolved_audio_refs or None,
+                audio_positions=user_audio_positions or None,
             )
             if not user_messages and not untranscribed_audio and not is_observation(normalize_browser_action(tool_name, tool_args)):
                 self._reject_intent(agent["id"], "browser:" + tool_name, "An authenticated user request is required.")
@@ -2133,8 +2143,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         raw_media.append(h)
 
             raw_prompts = body.get("prompts")
+            is_snapshot = isinstance(raw_prompts, list)
             texts: list[str] = []
-            if isinstance(raw_prompts, list):
+            if is_snapshot:
                 texts = [str(p).strip() for p in raw_prompts if str(p or "").strip()]
             else:
                 single = str(body.get("text") or body.get("prompt") or "").strip()
@@ -2148,6 +2159,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 self._send_json(400, {"error": "session_id and non-empty text/prompts are required."})
                 return
 
+            media_ref_positions = normalize_audio_positions(body.get("user_audio_positions"))
             try:
                 last_entry, appended = ctx.ledger.append_batch(
                     agent["id"],
@@ -2157,7 +2169,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     source=source,
                     harness=harness,
                     media_refs=raw_media,
+                    media_ref_positions=media_ref_positions or None,
                     client_seq=client_seq,
+                    snapshot=is_snapshot,
                 )
             except PermissionError as exc:
                 ctx.store.record_audit(agent["id"], "intent_append", session_id, "deny", str(exc), "nonhuman_source", 0)
@@ -2407,6 +2421,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             execution_id = str(body.get("execution_id") or "").strip()
             preceding_assistant_proposal = str(body.get("preceding_assistant_proposal") or "").strip()
             trusted_user_rules = normalize_trusted_rules(body.get("trusted_user_rules"))
+            user_audio_positions = normalize_audio_positions(body.get("user_audio_positions"))
             esc_mode = str(body.get("escalation_mode") or agent["escalation_mode"] or "conversational_deny")
             timeout_s = float(body.get("timeout_seconds") or ctx.escalation_timeout)
 
@@ -2438,15 +2453,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 exec_id = execution_id or hashlib.sha256(code_str.encode("utf-8")).hexdigest()[:32]
                 if user_audio:
                     ctx.prewarm_audio(user_audio)
-                if pre_resolved_audio_refs:
-                    user_messages, _ = ctx.resolve_audio_context(
-                        user_messages, None, pre_resolved_audio_refs=pre_resolved_audio_refs
-                    )
                 if not user_messages and conversation_id:
                     ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
                     if ledger_ctx and ledger_ctx["user_messages"]:
                         user_messages = list(ledger_ctx["user_messages"])
                         conversation_id = ledger_ctx["session_id"]
+                        if not user_audio_positions:
+                            user_audio_positions = dict(ledger_ctx.get("media_ref_positions") or {})
                 raw_ttl = body.get("ttl_seconds")
                 ctx_ttl: float | None = None
                 if isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
@@ -2458,6 +2471,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     conversation_id=conversation_id,
                     user_images=user_images,
                     user_audio=user_audio,
+                    user_audio_positions=user_audio_positions or None,
+                    pre_resolved_audio_refs=pre_resolved_audio_refs or None,
                     preceding_assistant_proposal=preceding_assistant_proposal,
                     trusted_user_rules=trusted_user_rules,
                     ttl_seconds=ctx_ttl,
@@ -2494,6 +2509,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     user_messages = list(ledger_open["user_messages"])
                     conversation_id = ledger_open["session_id"]
                     ledger_media_refs = list(ledger_open.get("media_refs") or [])
+                    user_audio_positions = dict(ledger_open.get("media_ref_positions") or {})
                 else:
                     # Distinguish closed turn from unknown session for clear diagnostics
                     if ctx.ledger.get_session_context(agent["id"], box_session_id, require_open_turn=False):
@@ -2507,7 +2523,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     run_id=run_id, conversation_id=conversation_id,
                 )
                 # A Codex/Antigravity ticket must never fall back to a different turn's context.
-                if not exec_ctx["user_messages"] and not exec_ctx.get("user_audio") and conversation_id and execution_id and not execution_id.startswith("call:"):
+                if (
+                    not exec_ctx["user_messages"]
+                    and not exec_ctx.get("user_audio")
+                    and not exec_ctx.get("pre_resolved_audio_refs")
+                    and conversation_id
+                    and execution_id
+                    and not execution_id.startswith("call:")
+                ):
                     exec_ctx = ctx.exec_contexts.get_context(
                         agent["id"], f"turn:{conversation_id}", run_id=run_id, conversation_id=conversation_id,
                     )
@@ -2515,25 +2538,66 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 conversation_id = exec_ctx["conversation_id"] or conversation_id
                 user_images = exec_ctx["user_images"] or None
                 user_audio = exec_ctx.get("user_audio") or None
+                user_audio_positions = dict(exec_ctx.get("user_audio_positions") or {})
+                for ref in exec_ctx.get("pre_resolved_audio_refs") or ():
+                    if ref not in pre_resolved_audio_refs:
+                        pre_resolved_audio_refs.append(ref)
                 preceding_assistant_proposal = exec_ctx["preceding_assistant_proposal"]
                 trusted_user_rules = normalize_trusted_rules(exec_ctx["trusted_user_rules"])
 
             # Append-only Hub ledger override: whenever a session has recorded human prompts
-            # in the Hub ledger, always evaluate against the ledger's complete history so no
-            # caller can omit an earlier prompt or mid-turn correction.
+            # in the Hub ledger, always preserve the ledger's complete history so no caller
+            # can omit an earlier prompt or mid-turn correction — while allowing a host-signed
+            # non-subagent /v1/evaluate that strictly extends the ledger (e.g. if PreInvocation
+            # missed or raced ahead of a newly flushed turn) to append its newer verified turns.
             if proof_nonce and conversation_id and not execution_id.startswith("box:"):
                 ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
                 if ledger_ctx and ledger_ctx["user_messages"]:
-                    user_messages = list(ledger_ctx["user_messages"])
+                    ledger_msgs = list(ledger_ctx["user_messages"])
                     conversation_id = ledger_ctx["session_id"]
                     ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
+                    ledger_positions = dict(ledger_ctx.get("media_ref_positions") or {})
+                    if ledger_ctx.get("is_subagent"):
+                        user_messages = ledger_msgs
+                        user_audio_positions = ledger_positions
+                    else:
+                        matched_map, ext_items = compute_snapshot_alignment(ledger_msgs, user_messages)
+                        if matched_map and ext_items:
+                            merged_msgs = ledger_msgs + [txt for _, txt in ext_items]
+                            idx_map = dict(matched_map)
+                            base_off = len(ledger_msgs)
+                            for ext_offset, (orig_i, _) in enumerate(ext_items):
+                                idx_map[orig_i] = base_off + ext_offset
+                            merged_pos = dict(ledger_positions)
+                            for h, pos in user_audio_positions.items():
+                                if pos in idx_map:
+                                    merged_pos[h] = idx_map[pos]
+                                elif h not in merged_pos:
+                                    merged_pos[h] = max(-1, min(pos, len(merged_msgs) - 1))
+                            user_messages = merged_msgs
+                            user_audio_positions = merged_pos
+                        else:
+                            merged_pos = dict(ledger_positions)
+                            for h, pos in user_audio_positions.items():
+                                if h not in merged_pos and pos in matched_map:
+                                    merged_pos[h] = matched_map[pos]
+                            user_messages = ledger_msgs
+                            user_audio_positions = merged_pos
 
             if ledger_media_refs:
                 merged_audio = list(user_audio or [])
+                existing_audio_hashes = {
+                    compute_audio_sha256(str(a.get("data") or ""))
+                    for a in merged_audio
+                    if isinstance(a, dict) and a.get("data")
+                }
                 for ref in ledger_media_refs:
+                    if ref in existing_audio_hashes:
+                        continue
                     blob = ctx.audio_cache.get_blob(ref)
                     if blob is not None:
                         merged_audio.append(blob)
+                        existing_audio_hashes.add(ref)
                     elif ctx.audio_transcripts.has_or_inflight(ref) and ref not in pre_resolved_audio_refs:
                         pre_resolved_audio_refs.append(ref)
                 user_audio = merged_audio or None
@@ -2703,6 +2767,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     user_messages,
                     user_audio,
                     pre_resolved_audio_refs=pre_resolved_audio_refs or None,
+                    audio_positions=user_audio_positions or None,
                 )
 
             if not proof_nonce or (not user_messages and not untranscribed_audio):

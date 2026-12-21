@@ -43,7 +43,7 @@ class _FastGuardHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
-from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber
+from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber, normalize_audio_positions
 from .browser import (
     BrowserJudgeEngine,
     BrowserObservationStore,
@@ -935,6 +935,7 @@ class LocalGuardEngine:
         user_audio: list[dict[str, str]] | None,
         *,
         pre_resolved_audio_refs: list[str] | None = None,
+        audio_positions: dict[str, int] | None = None,
     ) -> tuple[list[str], list[dict[str, str]]]:
         if not user_audio and not pre_resolved_audio_refs:
             return user_messages, []
@@ -943,6 +944,7 @@ class LocalGuardEngine:
             user_audio,
             build_audio_transcriber(self.judge),
             pre_resolved_refs=pre_resolved_audio_refs,
+            audio_positions=audio_positions,
             timeout_seconds=max(float(self.judge.config.timeout_seconds or 25.0), 15.0),
         )
 
@@ -1328,6 +1330,7 @@ class LocalGuardEngine:
         user_images: list[dict[str, str]] | None = None,
         user_audio: list[dict[str, str]] | None = None,
         pre_resolved_audio_refs: list[str] | None = None,
+        user_audio_positions: dict[str, int] | None = None,
         artifact_dir: str = "",
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
@@ -1357,6 +1360,7 @@ class LocalGuardEngine:
                 user_messages,
                 user_audio,
                 pre_resolved_audio_refs=pre_resolved_audio_refs,
+                audio_positions=user_audio_positions,
             )
             prior = self.denials.recent(conversation_id)
             verdict = self.browser.evaluate(
@@ -1430,6 +1434,7 @@ class LocalGuardEngine:
                     user_messages,
                     user_audio,
                     pre_resolved_audio_refs=pre_resolved_audio_refs,
+                    audio_positions=user_audio_positions,
                 )
                 verdict = self._stage_b_judge(
                     tool_name,
@@ -1472,6 +1477,7 @@ class LocalGuardEngine:
             user_messages,
             user_audio,
             pre_resolved_audio_refs=pre_resolved_audio_refs,
+            audio_positions=user_audio_positions,
         )
         prior = self.denials.recent(conversation_id)
         verdict = self._stage_b_judge(
@@ -1815,6 +1821,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     user_images=user_images,
                     user_audio=user_audio,
                     pre_resolved_audio_refs=pre_resolved_audio_refs or None,
+                    user_audio_positions=normalize_audio_positions(body.get("user_audio_positions")) or None,
                     artifact_dir=art_dir,
                     preceding_assistant_proposal=str(body.get("preceding_assistant_proposal") or ""),
                     trusted_user_rules=body.get("trusted_user_rules") if isinstance(body.get("trusted_user_rules"), list) else None,

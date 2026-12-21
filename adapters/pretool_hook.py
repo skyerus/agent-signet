@@ -1235,6 +1235,28 @@ def _prepare_audio_payload(
     return inline, refs, dirty
 
 
+def _extract_audio_positions(
+    media_items: list[dict[str, Any]],
+    cache: dict[str, Any],
+) -> dict[str, int]:
+    """Return `{sha256: message_index}` for audio items carrying chronological turn indices."""
+    if not media_items:
+        return {}
+    positions: dict[str, int] = {}
+    for item in media_items:
+        if not isinstance(item, dict):
+            continue
+        msg_idx = item.get("message_index")
+        if isinstance(msg_idx, bool) or not isinstance(msg_idx, int):
+            continue
+        info = _hash_audio_item(item, cache)
+        if not info:
+            continue
+        digest = info[0]
+        positions[digest] = msg_idx
+    return positions
+
+
 def _record_server_cached_media(target_url: str, verdict: dict[str, Any], cache: dict[str, Any]) -> bool:
     srv_id = str(verdict.get("server_instance_id") or "").strip()
     cached_imgs = verdict.get("cached_image_hashes")
@@ -1284,9 +1306,44 @@ _T3_AUDIO_CONTEXT_RE = re.compile(
     flags=re.DOTALL | re.IGNORECASE,
 )
 _T3_ATTACHED_FILE_RE = re.compile(r'\[Attached file "[^"]+" is saved at:\s*([^\]]+)\]')
+_DELEGATED_TASK_WAKEUP_RE = re.compile(
+    r'^Delegated task "[^"\n]+" \[[A-Za-z0-9_ -]+\] in child thread \S+',
+)
 _TRANSCRIPT_MEM_CACHE: dict[tuple[str, int, str], dict[str, Any]] = {}
 _TRANSCRIPT_DISK_THRESHOLD = 32 * 1024
-_TRANSCRIPT_CACHE_VERSION = 2
+_TRANSCRIPT_CACHE_VERSION = 3
+
+
+def _is_synthetic_delegated_wakeup(text: str) -> bool:
+    """Return True for synthetic T3 Code child-agent completion notifications injected as USER_INPUT."""
+    return bool(text and _DELEGATED_TASK_WAKEUP_RE.match(text.strip()))
+
+
+def _remap_audio_indices(
+    items: list[dict[str, Any]],
+    *,
+    anchor_first: int,
+    drop: int,
+) -> list[dict[str, Any]]:
+    """Remap `message_index` on audio items after dropping `drop` middle messages at `anchor_first`."""
+    if drop <= 0 or not items:
+        return list(items)
+    remapped: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("message_index")
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            remapped.append(item)
+            continue
+        if idx >= anchor_first + drop:
+            new_idx = idx - drop
+        elif idx >= anchor_first:
+            new_idx = anchor_first - 1
+        else:
+            new_idx = idx
+        remapped.append({**item, "message_index": new_idx})
+    return remapped
 
 
 def _extract_t3_audio_attachments(text: str) -> list[dict[str, str]]:
@@ -1459,15 +1516,47 @@ def _load_media_item(item: dict[str, Any], max_bytes: int = 4 * 1024 * 1024) -> 
 
 
 def _line_maybe_relevant(raw_line: bytes, codex_session: str) -> bool:
-    """Fast O(1) prefix filter skipping giant TOOL_RESULT / function_call_output lines without JSON parsing."""
-    head = raw_line[:320]
+    """Fast O(1) prefix/suffix filter skipping giant TOOL_RESULT / GENERIC lines without dropping USER_INPUT."""
+    head = raw_line[:512]
+    # Check positive record type/role markers FIRST so human prompts mentioning "TOOL_RESULT" are never dropped.
     if (
-        b'"TOOL_RESULT"' in head
-        or b'"MCP_TOOL_RESULT"' in head
-        or b'"TOOL_CALL"' in head
-        or b'"MCP_TOOL_CALL"' in head
-        or b'"function_call_output"' in head
-        or b'"custom_tool_call_output"' in head
+        b'"type":"USER_INPUT"' in head
+        or b'"type": "USER_INPUT"' in head
+        or b'"type":"PLANNER_RESPONSE"' in head
+        or b'"type": "PLANNER_RESPONSE"' in head
+        or b'"role":"user"' in head
+        or b'"role": "user"' in head
+        or b'"role":"assistant"' in head
+        or b'"role": "assistant"' in head
+        or b'"role":"human"' in head
+        or b'"role": "human"' in head
+    ):
+        return True
+    if codex_session and (
+        b'"turn_context"' in head
+        or b'"task_started"' in head
+        or b'"task_complete"' in head
+        or b'"turn_aborted"' in head
+        or b'"response_item"' in head
+    ):
+        if b'"function_call_output"' in head or b'"custom_tool_call_output"' in head:
+            return False
+        return True
+    if (
+        b'"type":"TOOL_RESULT"' in head
+        or b'"type": "TOOL_RESULT"' in head
+        or b'"type":"MCP_TOOL_RESULT"' in head
+        or b'"type": "MCP_TOOL_RESULT"' in head
+        or b'"type":"TOOL_CALL"' in head
+        or b'"type": "TOOL_CALL"' in head
+        or b'"type":"MCP_TOOL_CALL"' in head
+        or b'"type": "MCP_TOOL_CALL"' in head
+        or b'"type":"GENERIC"' in head
+        or b'"type": "GENERIC"' in head
+        or b'"type":"function_call_output"' in head
+        or b'"type": "function_call_output"' in head
+        or b'"type":"custom_tool_call_output"' in head
+        or b'"type": "custom_tool_call_output"' in head
     ):
         return False
     if (
@@ -1479,25 +1568,17 @@ def _line_maybe_relevant(raw_line: bytes, codex_session: str) -> bool:
         or b'"user_message"' in head
     ):
         return True
-    if codex_session and (
-        b'"turn_context"' in head
-        or b'"task_started"' in head
-        or b'"task_complete"' in head
-        or b'"turn_aborted"' in head
-        or b'"response_item"' in head
+    # Fallback for lines whose type/role field appears after a long content value (still O(1))
+    tail = raw_line if len(raw_line) <= 1024 else raw_line[-512:]
+    if (
+        b'"USER_INPUT"' in tail
+        or b'"PLANNER_RESPONSE"' in tail
+        or b'"user"' in tail
+        or b'"assistant"' in tail
+        or b'"human"' in tail
+        or b'"user_message"' in tail
     ):
         return True
-    # Fallback for short lines whose role/type field appears later in the JSON object
-    if len(raw_line) <= 1024:
-        if (
-            b'"USER_INPUT"' in raw_line
-            or b'"PLANNER_RESPONSE"' in raw_line
-            or b'"user"' in raw_line
-            or b'"assistant"' in raw_line
-            or b'"human"' in raw_line
-            or b'"user_message"' in raw_line
-        ):
-            return True
     return False
 
 
@@ -1560,7 +1641,10 @@ def extract_trusted_context_bundle(
         last_asst = str(cached.get("last_asst") or "")
         if len(user_texts) > max_messages:
             tail_count = max(1, max_messages - anchor_first)
-            user_texts = user_texts[:anchor_first] + user_texts[-tail_count:]
+            eff_anchor = max(0, max_messages - tail_count)
+            drop = len(user_texts) - (eff_anchor + tail_count)
+            user_texts = user_texts[:eff_anchor] + user_texts[-tail_count:]
+            audio_items = _remap_audio_indices(audio_items, anchor_first=eff_anchor, drop=drop)
         cleaned_proposal = last_asst.strip()
         if len(cleaned_proposal) > max_proposal_chars:
             cleaned_proposal = cleaned_proposal[:max_proposal_chars] + "\n...[truncated]"
@@ -1579,6 +1663,17 @@ def extract_trusted_context_bundle(
                 and cached.get("head_sha") == head_sha
                 and (not codex_session or bool(cached.get("codex_valid")))
             )
+            if can_resume:
+                assert cached is not None
+                # Verify bytes immediately preceding cached offset so an in-place rewrite
+                # that shifts line boundaries (while preserving line 1) never seeks mid-line.
+                anchor_off = cached["offset"]
+                anchor_start = max(0, anchor_off - 128)
+                fh.seek(anchor_start)
+                anchor_bytes = fh.read(anchor_off - anchor_start)
+                cur_anchor_sha = hashlib.sha256(anchor_bytes).hexdigest()[:24]
+                if not cached.get("anchor_sha") or cached.get("anchor_sha") != cur_anchor_sha or not anchor_bytes.endswith(b"\n"):
+                    can_resume = False
             if can_resume:
                 assert cached is not None
                 user_texts = list(cached.get("user_texts") or ())
@@ -1644,8 +1739,10 @@ def extract_trusted_context_bundle(
                     if item.get("role") == "user":
                         txt = _extract_user_envelope(_extract_human_text(item.get("content")))
                         c_imgs_probe, c_auds_probe = _extract_structured_content_media(item.get("content"))
-                        if (not txt and not c_imgs_probe and not c_auds_probe) or txt.startswith(
-                            ("# AGENTS.md instructions", "<environment_context>")
+                        if (
+                            (not txt and not c_imgs_probe and not c_auds_probe)
+                            or txt.startswith(("# AGENTS.md instructions", "<environment_context>"))
+                            or _is_synthetic_delegated_wakeup(txt)
                         ):
                             continue
                         user_turn = active_turn
@@ -1657,11 +1754,14 @@ def extract_trusted_context_bundle(
                 if rec_type == "USER_INPUT":
                     if rec_source and rec_source != "USER_EXPLICIT":
                         continue
+                    extracted = _extract_user_envelope(_extract_human_text(rec.get("content") or rec.get("text")))
+                    if _is_synthetic_delegated_wakeup(extracted):
+                        continue
                     if current_assistant:
                         last_assistant_before_latest_user = current_assistant
-                    extracted = _extract_user_envelope(_extract_human_text(rec.get("content") or rec.get("text")))
                     if extracted:
                         user_texts.append(extracted)
+                    turn_msg_idx = len(user_texts) - 1
                     turn_audio_added = False
                     if isinstance(rec.get("media"), list):
                         for m in rec["media"]:
@@ -1669,13 +1769,13 @@ def extract_trusted_context_bundle(
                                 continue
                             mm = str(m.get("mime_type") or m.get("mimeType") or "").split(";", 1)[0].strip().lower()
                             if mm.startswith("audio/"):
-                                audio_items.append(m)
+                                audio_items.append({**m, "message_index": turn_msg_idx})
                                 turn_audio_added = True
                             elif mm.startswith("image/"):
                                 image_items.append(m)
                     if not turn_audio_added and extracted:
                         for ta in _extract_t3_audio_attachments(extracted):
-                            audio_items.append(ta)
+                            audio_items.append({**ta, "message_index": turn_msg_idx})
                     continue
 
                 if rec_type == "PLANNER_RESPONSE":
@@ -1696,35 +1796,50 @@ def extract_trusted_context_bundle(
                     content = rec.get("content") or rec.get("text") or rec.get("user_request")
 
                 if role in ("user", "human", "user_message"):
+                    extracted = _extract_user_envelope(_extract_human_text(content))
+                    if _is_synthetic_delegated_wakeup(extracted):
+                        continue
                     if current_assistant:
                         last_assistant_before_latest_user = current_assistant
-                    extracted = _extract_user_envelope(_extract_human_text(content))
                     if extracted:
                         user_texts.append(extracted)
+                    turn_msg_idx = len(user_texts) - 1
                     c_imgs, c_auds = _extract_structured_content_media(content)
                     if c_imgs:
                         image_items.extend(c_imgs)
                     if c_auds:
-                        audio_items.extend(c_auds)
+                        audio_items.extend({**a, "message_index": turn_msg_idx} for a in c_auds)
                     elif extracted:
                         for ta in _extract_t3_audio_attachments(extracted):
-                            audio_items.append(ta)
+                            audio_items.append({**ta, "message_index": turn_msg_idx})
                 elif role == "assistant":
                     txt = _extract_human_text(content)
                     if txt:
                         current_assistant = txt[: max(max_proposal_chars, 2000)]
+
+            anchor_sha = ""
+            if last_complete_offset > 0:
+                anchor_start = max(0, last_complete_offset - 128)
+                fh.seek(anchor_start)
+                anchor_sha = hashlib.sha256(fh.read(last_complete_offset - anchor_start)).hexdigest()[:24]
     except OSError:
         return [], [], ""
 
     # Compact cached history so cache stays small even in 500-turn sessions
-    cached_texts = user_texts if len(user_texts) <= 160 else (user_texts[:16] + user_texts[-144:])
+    if len(user_texts) > 160:
+        cache_drop = len(user_texts) - 160
+        cached_texts = user_texts[:16] + user_texts[-144:]
+        cached_audio = _remap_audio_indices(audio_items, anchor_first=16, drop=cache_drop)[-16:]
+    else:
+        cached_texts = user_texts
+        cached_audio = audio_items[-16:]
     cached_media = image_items[-16:]
-    cached_audio = audio_items[-16:]
     cache_entry = {
         "cache_ver": _TRANSCRIPT_CACHE_VERSION,
         "offset": last_complete_offset,
         "mtime_ns": mtime_ns,
         "head_sha": head_sha,
+        "anchor_sha": anchor_sha,
         "codex_valid": codex_valid,
         "active_turn": active_turn,
         "user_turn": user_turn,
@@ -1745,7 +1860,10 @@ def extract_trusted_context_bundle(
 
     if len(user_texts) > max_messages:
         tail_count = max(1, max_messages - anchor_first)
-        user_texts = user_texts[:anchor_first] + user_texts[-tail_count:]
+        eff_anchor = max(0, max_messages - tail_count)
+        drop = len(user_texts) - (eff_anchor + tail_count)
+        user_texts = user_texts[:eff_anchor] + user_texts[-tail_count:]
+        audio_items = _remap_audio_indices(audio_items, anchor_first=eff_anchor, drop=drop)
 
     cleaned_proposal = last_assistant_before_latest_user.strip()
     if len(cleaned_proposal) > max_proposal_chars:
@@ -1990,9 +2108,11 @@ def _eval_local_guard(
     img_refs: list[str] = []
     inline_aud: list[dict[str, str]] = []
     aud_refs: list[str] = []
+    aud_positions: dict[str, int] = {}
     if media_items:
         inline_imgs, img_refs, img_dirty = _prepare_image_payload(media_items, target, cache)
         inline_aud, aud_refs, aud_dirty = _prepare_audio_payload(media_items, target, cache)
+        aud_positions = _extract_audio_positions(media_items, cache)
         cache_dirty = img_dirty or aud_dirty
 
     def _send(
@@ -2019,6 +2139,8 @@ def _eval_local_guard(
             req_body["user_audio"] = auds
         if arefs:
             req_body["user_audio_refs"] = arefs
+        if aud_positions and (auds or arefs):
+            req_body["user_audio_positions"] = aud_positions
         if preceding_assistant_proposal:
             req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
         if trusted_user_rules:
@@ -2131,9 +2253,11 @@ def _eval_hub_browser(
     img_refs: list[str] = []
     inline_aud: list[dict[str, str]] = []
     aud_refs: list[str] = []
+    aud_positions: dict[str, int] = {}
     if media_items:
         inline_imgs, img_refs, img_dirty = _prepare_image_payload(media_items, hub_url, cache)
         inline_aud, aud_refs, aud_dirty = _prepare_audio_payload(media_items, hub_url, cache)
+        aud_positions = _extract_audio_positions(media_items, cache)
         cache_dirty = img_dirty or aud_dirty
 
     def _send(
@@ -2156,6 +2280,8 @@ def _eval_hub_browser(
             req_body["user_audio"] = auds
         if arefs:
             req_body["user_audio_refs"] = arefs
+        if aud_positions and (auds or arefs):
+            req_body["user_audio_positions"] = aud_positions
         if trusted_user_rules:
             req_body["trusted_user_rules"] = trusted_user_rules
         if preceding_assistant_proposal:
@@ -2308,11 +2434,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         if codex_session and not user_messages and not media_items:
             return emit_decision(harness, "deny", "No active Codex user turn matched the hook session.")
-        if harness != "codex" and last_user_input and (not user_messages or user_messages[-1] != last_user_input):
+        if harness != "codex" and last_user_input and not _is_synthetic_delegated_wakeup(last_user_input) and (not user_messages or user_messages[-1] != last_user_input):
             user_messages.append(last_user_input)
             if not any(_is_audio_mime(m.get("mime_type") or m.get("mimeType") or "") for m in media_items):
+                last_idx = len(user_messages) - 1
                 for ta in _extract_t3_audio_attachments(last_user_input):
-                    media_items.append(ta)
+                    media_items.append({**ta, "message_index": last_idx})
         trusted_user_rules = _load_trusted_user_rules(harness, transcript_path)
 
     # Zero-overhead fast-pass for pure read-only browser / CUA observation tools
@@ -2408,9 +2535,11 @@ def main(argv: list[str] | None = None) -> int:
     img_refs: list[str] = []
     inline_aud: list[dict[str, str]] = []
     aud_refs: list[str] = []
+    aud_positions: dict[str, int] = {}
     if media_items:
         inline_imgs, img_refs, img_dirty = _prepare_image_payload(media_items, hub_url, cache)
         inline_aud, aud_refs, aud_dirty = _prepare_audio_payload(media_items, hub_url, cache)
+        aud_positions = _extract_audio_positions(media_items, cache)
         cache_dirty = img_dirty or aud_dirty
 
     esc_mode = _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE")
@@ -2452,6 +2581,8 @@ def main(argv: list[str] | None = None) -> int:
             req_body["user_audio"] = auds
         if arefs:
             req_body["user_audio_refs"] = arefs
+        if aud_positions and (auds or arefs):
+            req_body["user_audio_positions"] = aud_positions
         if preceding_assistant_proposal:
             req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
         if trusted_user_rules:
