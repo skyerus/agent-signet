@@ -65,22 +65,27 @@ class TestRepoInvariants(unittest.TestCase):
     def test_no_forbidden_runtime_or_secret_files_tracked(self) -> None:
         self.assertEqual(checker.check_forbidden_runtime_files(ROOT), [])
 
+    def test_root_guidance_budget_and_claude_symlink(self) -> None:
+        self.assertEqual(checker.check_root_guidance(ROOT), [])
+
     def test_skill_single_source_and_cli_doc_refs(self) -> None:
         self.assertEqual(checker.check_skill_single_source(ROOT), [])
-        self.assertEqual(checker.check_doc_hygiene_and_cli_refs(ROOT, strict_docs=False), [])
+        self.assertEqual(checker.check_doc_hygiene_and_cli_refs(ROOT, strict_docs=True), [])
 
-    def test_checker_cli_passes_with_skip_budget_flag(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(CHECKER_PATH), "--skip-budget", "--json"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
-        payload = json.loads(proc.stdout)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["total_errors"], 0)
+    def test_checker_cli_passes_in_strict_mode(self) -> None:
+        for cli_args in (["--json"], ["--strict-docs", "--json"]):
+            proc = subprocess.run(
+                [sys.executable, str(CHECKER_PATH), *cli_args],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"args={cli_args} stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertEqual(proc.stderr, "", f"Unexpected stderr warnings: {proc.stderr}")
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["total_errors"], 0)
 
 
 class TestCheckerNegativeViolations(unittest.TestCase):
@@ -170,6 +175,8 @@ class TestCheckerNegativeViolations(unittest.TestCase):
             (pkg / "__init__.py").write_text("", encoding="utf-8")
             (pkg / "alignment.py").write_text(
                 """
+import socket
+
 SUPPORTED_PROVIDERS = [
     {"id": "heuristic", "label": "Heuristic", "kind": "offline", "suggested_models": [""]},
     {"id": "unwired", "label": "Unwired", "kind": "local", "suggested_models": ["m1"]},
@@ -177,6 +184,8 @@ SUPPORTED_PROVIDERS = [
 
 def detect_available_providers(*, force=False):
     out = []
+    if False:
+        socket.create_connection(("127.0.0.1", 1234), timeout=0.1)
     for p in SUPPORTED_PROVIDERS:
         if p["id"] == "heuristic":
             out.append({**p, "available": True})
@@ -201,6 +210,7 @@ class AlignmentJudge:
             errs = checker.check_judge_provider_consistency(root)
             joined = "\n".join(errs)
             self.assertIn("detect_available_providers()", joined)
+            self.assertIn("must stay offline", joined)
             self.assertIn("AlignmentJudge.evaluate()", joined)
             self.assertIn("AlignmentJudge.complete_json()", joined)
             self.assertIn("_call_unwired() missing 'grounding'", joined)
@@ -252,6 +262,12 @@ class AlignmentJudge:
     def test_catches_root_guidance_budget_and_duplicate_claude_md(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            # Missing both AGENTS.md and CLAUDE.md fails under strict defaults
+            missing_errs = checker.check_root_guidance(root, max_agents_bytes=2400)
+            missing_joined = "\n".join(missing_errs)
+            self.assertIn("Missing canonical root AGENTS.md", missing_joined)
+            self.assertIn("Missing CLAUDE.md symlink", missing_joined)
+
             (root / "AGENTS.md").write_text("x" * 3000, encoding="utf-8")
             (root / "CLAUDE.md").write_text("duplicated instructions", encoding="utf-8")
             errs = checker.check_root_guidance(root, max_agents_bytes=2400)
@@ -296,7 +312,7 @@ def main():
                 encoding="utf-8",
             )
             (root / "CONTRIBUTING.md").write_text(
-                "Use `hard_confirm_tools` and run `agent-signet fake-cmd`.\n",
+                "Use `hard_confirm_tools`, read `/Users/jdoe/secrets`, and run `agent-signet fake-cmd`.\n",
                 encoding="utf-8",
             )
             deploy = root / "deploy"
@@ -309,6 +325,7 @@ def main():
             errs = checker.check_doc_hygiene_and_cli_refs(root, strict_docs=True)
             joined = "\n".join(errs)
             self.assertIn("hard_confirm_tools", joined)
+            self.assertIn("hardcoded personal home path '/Users/jdoe/'", joined)
             self.assertIn("unknown CLI subcommand 'agent-signet fake-cmd'", joined)
             self.assertIn("deploy/unlisted.sh", joined)
 

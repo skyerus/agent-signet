@@ -89,6 +89,11 @@ _HTML_ASSET_RE = re.compile(r"""(?:src|srcset|href)\s*=\s*["']([^"']+)["']""", r
 _CLI_INVOCATION_RE = re.compile(
     r"""(?<![A-Za-z0-9_./-])(?:agent-signet|python3?\s+-m\s+agent_signet)(?:\s+--data-dir\s+\S+)?\s+([a-z][a-z0-9-]*)(?:\s+([a-z][a-z0-9-]*))?"""
 )
+_PERSONAL_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:/Users/|/home/|C:\\Users\\)([A-Za-z0-9._-]+)(?:/|\\)"""
+)
+_GENERIC_HOME_USERS = frozenset({"user", "your-user", "username", "example", "alice", "bob", "runner", "ubuntu"})
+_FORBIDDEN_DETECT_NETWORK_ROOTS = frozenset({"socket", "urllib", "http"})
 
 
 def _list_repo_files(repo_root: Path) -> list[Path]:
@@ -230,7 +235,8 @@ def check_root_guidance(
     *,
     max_agents_bytes: int = DEFAULT_MAX_AGENTS_BYTES,
     skip_budget: bool = False,
-    require_agents_md: bool = False,
+    require_agents_md: bool = True,
+    require_claude_symlink: bool = True,
 ) -> list[str]:
     """Verify root AGENTS.md byte budget and CLAUDE.md single-source symlink hygiene."""
     errors: list[str] = []
@@ -265,12 +271,15 @@ def check_root_guidance(
         if not claude_md.is_symlink():
             errors.append("CLAUDE.md must be a symlink to AGENTS.md (no duplicated root instructions).")
         else:
+            target = os.readlink(claude_md)
             if not claude_md.exists():
-                errors.append(f"CLAUDE.md is a broken symlink -> {os.readlink(claude_md)}")
-            elif not agents_md.exists() or claude_md.resolve() != agents_md.resolve():
+                errors.append(f"CLAUDE.md is a broken symlink -> {target}")
+            elif target != "AGENTS.md" or not agents_md.exists() or claude_md.resolve() != agents_md.resolve():
                 errors.append(
-                    f"CLAUDE.md symlink must resolve to AGENTS.md (got -> {os.readlink(claude_md)})."
+                    f"CLAUDE.md symlink must point directly to AGENTS.md (got -> {target})."
                 )
+    elif require_claude_symlink:
+        errors.append("Missing CLAUDE.md symlink pointing to AGENTS.md.")
     return errors
 
 
@@ -521,7 +530,7 @@ def _extract_code_segments(text: str) -> list[str]:
     return segments
 
 
-def check_doc_hygiene_and_cli_refs(repo_root: Path, *, strict_docs: bool = False) -> list[str]:
+def check_doc_hygiene_and_cli_refs(repo_root: Path, *, strict_docs: bool = True) -> list[str]:
     """Validate documented CLI subcommands, deploy/ table completeness, and strict-doc bans."""
     errors: list[str] = []
     cli_path = repo_root / "src" / "agent_signet" / "cli.py"
@@ -538,6 +547,14 @@ def check_doc_hygiene_and_cli_refs(repo_root: Path, *, strict_docs: bool = False
             errors.append(
                 f"{rel_md}: mentions forbidden stale key 'hard_confirm_tools' (must be 'hard_confirm')."
             )
+
+        if strict_docs:
+            for m in _PERSONAL_PATH_RE.finditer(text):
+                uname = m.group(1).lower()
+                if uname not in _GENERIC_HOME_USERS:
+                    errors.append(
+                        f"{rel_md}: contains hardcoded personal home path '{m.group(0)}' (use ~ or a generic placeholder)."
+                    )
 
         if top_cmds:
             for seg in _extract_code_segments(text):
@@ -1014,6 +1031,32 @@ def check_judge_provider_consistency(repo_root: Path) -> list[str]:
             errors.append(
                 f"{rel}: detect_available_providers() missing explicit availability handling for: {missing_detect}."
             )
+        # Keep detect_available_providers() strictly offline / zero-network-I/O
+        for node in ast.walk(detect_ast):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".", 1)[0] in _FORBIDDEN_DETECT_NETWORK_ROOTS:
+                        errors.append(
+                            f"{rel}: detect_available_providers() must stay offline (forbidden network import '{alias.name}')."
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".", 1)[0] in _FORBIDDEN_DETECT_NETWORK_ROOTS:
+                    errors.append(
+                        f"{rel}: detect_available_providers() must stay offline (forbidden network import 'from {node.module}')."
+                    )
+            elif isinstance(node, ast.Call):
+                func = node.func
+                root_name = ""
+                if isinstance(func, ast.Attribute):
+                    cur: ast.AST = func.value
+                    while isinstance(cur, ast.Attribute):
+                        cur = cur.value
+                    if isinstance(cur, ast.Name):
+                        root_name = cur.id
+                if root_name in _FORBIDDEN_DETECT_NETWORK_ROOTS:
+                    errors.append(
+                        f"{rel}: detect_available_providers() must stay offline (forbidden network call via '{root_name}')."
+                    )
 
     if judge_cls_ast is None:
         errors.append(f"{rel}: missing AlignmentJudge class.")
@@ -1134,11 +1177,13 @@ def run_all_checks(
     *,
     max_agents_bytes: int = DEFAULT_MAX_AGENTS_BYTES,
     skip_budget: bool = False,
-    strict_docs: bool = False,
-    require_agents_md: bool = False,
+    strict_docs: bool = True,
+    require_agents_md: bool = True,
+    require_claude_symlink: bool = True,
 ) -> dict[str, list[str]]:
     """Run all automated guidance and domain-invariant checks and return {check_name: errors}."""
     effective_require_agents = require_agents_md or strict_docs
+    effective_require_claude = require_claude_symlink or strict_docs
     return {
         "check_broken_symlinks": check_broken_symlinks(repo_root),
         "check_forbidden_runtime_files": check_forbidden_runtime_files(repo_root),
@@ -1147,6 +1192,7 @@ def run_all_checks(
             max_agents_bytes=max_agents_bytes,
             skip_budget=skip_budget,
             require_agents_md=effective_require_agents,
+            require_claude_symlink=effective_require_claude,
         ),
         "check_skill_single_source": check_skill_single_source(repo_root),
         "check_markdown_links": check_markdown_links(repo_root),
@@ -1184,13 +1230,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--require-agents-md",
-        action="store_true",
-        help="Fail if root AGENTS.md does not exist.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Require canonical root AGENTS.md (default: enabled).",
+    )
+    parser.add_argument(
+        "--require-claude-symlink",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Require CLAUDE.md symlink pointing directly to AGENTS.md (default: enabled).",
     )
     parser.add_argument(
         "--strict-docs",
-        action="store_true",
-        help="Also require root AGENTS.md, ban stale tokens like hard_confirm_tools in markdown, and enforce deploy/ docs.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enforce strict guidance rules (AGENTS.md budget, CLAUDE.md symlink, no hard_confirm_tools or personal home paths in markdown, deploy/ docs; default: enabled).",
     )
     parser.add_argument(
         "--json",
@@ -1206,6 +1260,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_budget=args.skip_budget,
         strict_docs=args.strict_docs,
         require_agents_md=args.require_agents_md,
+        require_claude_symlink=args.require_claude_symlink,
     )
     total_errors = sum(len(errs) for errs in results.values())
 

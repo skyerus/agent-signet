@@ -50,7 +50,7 @@ Running multiple coding and autonomous agents across laptops, containers, and re
 - **Authenticated user intent.** The Hub requires a [trusted host](#verifying-user-intent) to sign the conversation evidence before a write can go to the alignment judge. An agent token alone cannot vouch for a user request.
 - **Single-use 30-second leases.** Approvals mint a lease bound to the exact agent, tool URI, and arguments. Replays or modified arguments fail.
 - **`conversational_deny` by default.** Instead of a blind approval modal, the Hub blocks ambiguous writes and returns a structured reason instructing the agent to confirm the account, tool, and parameters in chat. When you reply *"yes"*, the judge matches that confirmation to its prior denial and lets the retry pass. `harness_ask` and `hub_hold` (Web Control Plane queue) remain configurable per agent.
-- **Subscription-native and hot-swappable.** Supports `agy-cli` (persistent warm `agy acp` worker with isolated `session/new` per judgment), `codex-cli`, `claude-cli`, `ollama`, and `openai` / `anthropic` / `gemini` API keys. Switch live without restarting.
+- **Subscription-native and hot-swappable.** Supports `agy-cli` (persistent warm `agy acp` worker with stateful per-conversation and surface-isolated browser session pools), `codex-cli`, `claude-cli`, `ollama`, and `openai` / `anthropic` / `gemini` API keys. Switch live without restarting.
 
 ### 03 · Multimodal browser and computer-use judge
 
@@ -92,7 +92,7 @@ mcp:freeagent/company:list_invoices
 mcp:supabase/staging:list_tables
 ```
 
-Eighteen built-in manifests live in `integrations/`: `google-workspace`, `google-gmail`, `google-calendar`, `google-drive`, `google-colab`, `google-search-console`, `google-analytics`, `google-veo`, `elevenlabs`, `github`, `freeagent`, `supabase`, `netlify`, `porkbun`, `sentry`, `slack`, `linear`, and `demo-mail`. Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Zero-dependency stdio MCP servers ship for **Google Workspace** (`agent_signet.servers.google_workspace_mcp`: Drive with resumable uploads & sharing, Docs, Sheets, Calendar, Tasks, and generic `googleapis.com` APIs), **FreeAgent API v2** (`agent_signet.servers.freeagent_mcp`), **Gmail API v1** (`agent_signet.servers.gmail_mcp`), **Google Veo 3.1** (`agent_signet.servers.veo_mcp`), and **ElevenLabs TTS** (`agent_signet.servers.elevenlabs_mcp`).
+Built-in capability manifests live in `integrations/` (covering Google Workspace/Gmail/Calendar/Drive/Colab/Analytics/Search Console/Play/Veo, YouTube, Instagram, ElevenLabs, GitHub, FreeAgent, Supabase, Netlify, Porkbun, Sentry, Slack, Linear, Xcode, Peer, and `demo-mail`). Add private manifests in `~/.agent-signet/integrations/<id>.json` or via `agent-signet integrations add ./my-app.json`. Built-in zero-dependency stdio MCP servers live in `src/agent_signet/servers/` (**Google Workspace**, **Gmail**, **Google Play**, **YouTube**, **Instagram**, **FreeAgent**, **Google Veo 3.1**, **ElevenLabs TTS**, and Seatbelt-wrapped **Xcode**).
 
 ---
 
@@ -258,9 +258,10 @@ SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
 
 ## Running tests
 
-Over 150 unit and end-to-end tests cover the Hub, Vault, RBAC, Conversation Ledger, protection tiers, host-key pairing, Touch ID / WebAuthn Passkey policy sealing and DB tamper detection, `agent-signet box`, Seatbelt Xcode MCP, leases, Code Mode, Local Guard, browser judge, OS Keychain/DPAPI and `systemd-creds`, Google Workspace/Veo/ElevenLabs MCP servers, and Web Control Plane:
+The zero-dependency unit and end-to-end test suite covers the Hub, Vault, RBAC, Conversation Ledger, protection tiers, host-key pairing, Touch ID / WebAuthn Passkey policy sealing, `agent-signet box`, Seatbelt Xcode MCP, leases, Code Mode, Local Guard, browser judge, OS Keychain/DPAPI and `systemd-creds`, built-in stdio MCP servers, repo invariants, and Web Control Plane. See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor invariants:
 
 ```bash
+python3 scripts/check-agent-guidance.py
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 

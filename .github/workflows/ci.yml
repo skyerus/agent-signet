@@ -20,6 +20,10 @@ jobs:
       ci_ref: d004955e9e3df2d0acb2d6412da806f2f84b7a85
       secret_allowlist_paths: "tests/"
       pr_media_labels: "flagship,launch"
+      require_agents_md: true
+      max_agents_bytes: 2400
+      require_claude_symlink: true
+      check_all_md_links: true
 
   python-tests:
     uses: skyerus/ci/.github/workflows/python-tests.yml@d004955e9e3df2d0acb2d6412da806f2f84b7a85
@@ -35,6 +39,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Check agent guidance and repository invariants
-        # Tighten to --strict-docs after Step 3/4 guidance pruning.
-        run: python3 scripts/check-agent-guidance.py
+      - name: Check agent guidance and repository invariants (strict)
+        run: python3 scripts/check-agent-guidance.py --strict-docs

@@ -2,10 +2,12 @@
 """
 Agent Signet — Zero-dependency Code Mode MCP Bridge (Cloudflare Code Mode pattern).
 
-Instead of loading dozens of raw MCP tool schemas into every LLM turn, exposes just 2 tools:
+Instead of loading dozens of raw MCP tool schemas into every LLM turn, exposes 3 tools:
   1. `signet_search(query, integration)` — dynamic table-of-contents + on-demand tool discovery
   2. `signet_execute(code)` — runs a short Python snippet in a restricted, secretless child
      process with a pre-injected `signet.call("<integration>/<instance>:<tool>", **kwargs)` client.
+  3. `signet_feedback(...)` — records local-only MCP friction/feedback for the Patterns digest
+     (strictly isolated from the Alignment Judge).
 
 Security properties:
   - The Hub itself executes ZERO untrusted code.
