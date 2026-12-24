@@ -74,6 +74,25 @@ class TestCodeModeSandboxBuiltinsAndStdlib(unittest.TestCase):
         self.assertFalse(out.get("isError"), out)
         self.assertIn("ok 1970-01-01", out["content"][0]["text"])
 
+    def test_time_is_preimported_and_sandboxed_without_import(self) -> None:
+        code = (
+            "t0 = time.monotonic()\n"
+            "now = time.time()\n"
+            "time.sleep(0.01)\n"
+            "assert now > 1_000_000_000\n"
+            "assert time.monotonic() >= t0\n"
+            "print('preimported-ok')\n"
+        )
+        out = self._run_code(code)
+        self.assertFalse(out.get("isError"), out)
+        self.assertIn("preimported-ok", out["content"][0]["text"])
+
+        # Pre-imported `time` enforces the same safe-module & sleep caps
+        out_bad_sleep = self._run_code("time.sleep(60)")
+        self.assertTrue(out_bad_sleep.get("isError"), out_bad_sleep)
+        out_bad_attr = self._run_code("time.tzset()")
+        self.assertTrue(out_bad_attr.get("isError"), out_bad_attr)
+
     def test_safe_io_in_memory_buffers_work(self) -> None:
         code = (
             "import io\n"
@@ -170,6 +189,7 @@ class TestCodeModeSandboxBuiltinsAndStdlib(unittest.TestCase):
         code_desc = tools["signet_execute"]["inputSchema"]["properties"]["code"]["description"]
         self.assertIn("io", desc)
         self.assertIn("time", desc)
+        self.assertIn("`time` pre-imported", desc)
         self.assertIn("next", desc)
         self.assertIn("StringIO", desc)
         self.assertIn("plain Python 3 source", desc)

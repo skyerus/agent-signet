@@ -626,6 +626,79 @@ class TestCodeModeSearchDiversity(unittest.TestCase):
 
         self.assertEqual([ev for ev in telemetry_events if ev.get("event_type") == "search_miss"], [])
 
+    def test_netlify_site_aliases_resolve_project_services_reader(self) -> None:
+        netlify_tools = [
+            {
+                "name": "netlify__sable-house__netlify-coding-rules",
+                "description": "[netlify/sable-house] ALWAYS call when writing serverless or Netlify code.",
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "netlify__sable-house__netlify-project-services-reader",
+                "description": "[netlify/sable-house] Select and run one of the following Netlify read operations (read-only) get-project, get-projects, get-forms-for-project",
+                "inputSchema": {"type": "object", "properties": {"selectSchema": {"type": "object"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "netlify__sable-house__netlify-deploy-services-reader",
+                "description": "[netlify/sable-house] Select and run one of the following Netlify read operations (read-only) get-deploy, get-deploy-for-site",
+                "inputSchema": {"type": "object", "properties": {"selectSchema": {"type": "object"}}},
+                "annotations": {"readOnlyHint": True},
+            },
+            {
+                "name": "netlify__sable-house__netlify-deploy-services-updater",
+                "description": "[netlify/sable-house] Select and run one of the following Netlify write operations deploy-site",
+                "inputSchema": {"type": "object", "properties": {"selectSchema": {"type": "object"}}},
+                "annotations": {"readOnlyHint": False},
+            },
+        ]
+        bridge = self._bridge()
+        telemetry_events: list[dict] = []
+        with (
+            mock.patch.object(bridge, "fetch_peers", return_value=[]),
+            mock.patch.object(bridge, "fetch_downstream_tools", return_value=netlify_tools),
+            mock.patch.object(bridge, "_emit_telemetry", side_effect=telemetry_events.append),
+        ):
+            for q in ("list_sites", "list sites", "get_sites", "get_site", "sites"):
+                res = bridge.handle_search({"query": q, "integration": "netlify/sable-house"})
+                txt = res["content"][0]["text"]
+                self.assertIn("netlify/sable-house:netlify-project-services-reader", txt, f"Missed for q={q!r}: {txt}")
+                if q in ("list_sites", "list sites", "get_sites"):
+                    self.assertIn("netlify-project-services-reader", txt.splitlines()[0])
+
+        self.assertEqual([ev for ev in telemetry_events if ev.get("event_type") == "search_miss"], [])
+
+    def test_unknown_integration_filter_returns_did_you_mean_suggestions(self) -> None:
+        bridge = self._bridge()
+        toc_payload = {
+            "accounts": [
+                {"scope": "porkbun/sable-house", "description": "Porkbun DNS & domains"},
+                {"scope": "netlify/sable-house", "description": "Netlify hosting"},
+                {"scope": "youtube/sable-house", "description": "YouTube channel"},
+            ],
+            "peers": [
+                {"scope": "peer/skye-laptop", "name": "Skye MacBook", "status": "online"},
+            ],
+        }
+        with (
+            mock.patch.object(bridge, "_get", return_value=toc_payload),
+            mock.patch.object(bridge, "fetch_peers", return_value=toc_payload["peers"]),
+            mock.patch.object(bridge, "fetch_downstream_tools", return_value=[]),
+            mock.patch.object(bridge, "_emit_telemetry"),
+        ):
+            # Missing hyphen in instance name -> suggests exact connected scope
+            res = bridge.handle_search({"query": "list_domains", "integration": "porkbun/sablehouse"})
+            txt = res["content"][0]["text"]
+            self.assertIn("not a connected account", txt)
+            self.assertIn("Did you mean: porkbun/sable-house", txt)
+
+            # Completely unrelated account -> lists connected accounts
+            res_other = bridge.handle_search({"query": "foo", "integration": "stripe/billing"})
+            txt_other = res_other["content"][0]["text"]
+            self.assertIn("not a connected account", txt_other)
+            self.assertIn("porkbun/sable-house", txt_other)
+
 
 if __name__ == "__main__":
     unittest.main()
