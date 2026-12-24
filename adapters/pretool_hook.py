@@ -2313,11 +2313,13 @@ def _eval_hub_browser(
         if cache_dirty:
             _save_hook_cache(cache)
         detail = exc.read().decode("utf-8", errors="replace")[:240]
-        return emit_decision(harness, "ask", f"Agent Signet browser check rejected ({exc.code}): {detail}")
+        return emit_decision(harness, "deny", f"Agent Signet browser check rejected ({exc.code}): {detail}")
     except Exception as exc:
         if cache_dirty:
             _save_hook_cache(cache)
-        return emit_decision(harness, "ask", f"Agent Signet browser judge unreachable ({type(exc).__name__}); requesting manual approval.")
+        # No Hub browser lease was minted when /v1/browser/evaluate failed or timed out;
+        # deny directly so headless harnesses report the real error instead of hitting lease_mismatch.
+        return emit_decision(harness, "deny", f"Agent Signet browser judge unreachable ({type(exc).__name__}); no browser lease was issued.")
 
     if media_items and _record_server_cached_media(hub_url, verdict, cache):
         cache_dirty = True
