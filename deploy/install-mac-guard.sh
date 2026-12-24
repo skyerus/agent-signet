@@ -83,6 +83,11 @@ ${EXTRA_ENV}
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>4096</integer>
+  </dict>
   <key>StandardOutPath</key>
   <string>${LOG_DIR}/guard.out.log</string>
   <key>StandardErrorPath</key>
