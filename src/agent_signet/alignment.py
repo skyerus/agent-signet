@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import errno
 import hashlib
 import json
 import os
@@ -500,6 +501,29 @@ class _AcpReviewSession:
     last_used_at: float = 0.0
 
 
+class _AgyWorkerBusyError(TimeoutError):
+    """Raised when a caller times out waiting for the warm ACP worker lock or cold-CLI slot."""
+
+
+def _format_judge_exception(exc: Exception) -> str:
+    """Return a concise, secret-free diagnostic label for judge failures (preserving OSError errno/strerror)."""
+    name = type(exc).__name__
+    if isinstance(exc, _AgyWorkerBusyError):
+        return "TimeoutError: busy"
+    if isinstance(exc, TimeoutError):
+        return "TimeoutError"
+    if isinstance(exc, OSError):
+        err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
+        err_msg = str(exc.strerror or "").strip()
+        if err_code and err_msg:
+            return f"{name}[{err_code}]: {err_msg}"
+        if err_code:
+            return f"{name}[{err_code}]"
+        if err_msg:
+            return f"{name}: {err_msg}"
+    return name
+
+
 class _WarmAgyAcpWorker:
     """
     Persistent warm `agy acp` worker with Codex-Guardian-style stateful per-conversation
@@ -554,25 +578,46 @@ class _WarmAgyAcpWorker:
         }
         atexit.register(self.close)
 
+    @staticmethod
+    def _close_proc_locked(proc: subprocess.Popen[str] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        for s in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if s is not None:
+                    s.close()
+            except Exception:
+                pass
+
+    def _acquire_lock_budget(self, timeout_seconds: float) -> float:
+        """Acquire the warm worker lock within `timeout_seconds` and return the overall deadline."""
+        budget = max(1.0, float(timeout_seconds))
+        deadline = time.monotonic() + budget
+        if not self._lock.acquire(timeout=budget):
+            raise _AgyWorkerBusyError("Warm agy acp queue timed out waiting for worker lock.")
+        return deadline
+
+    @staticmethod
+    def _remaining_budget(deadline: float, cap_seconds: float) -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0.2:
+            raise _AgyWorkerBusyError("Warm agy acp deadline exceeded.")
+        return min(max(1.0, float(cap_seconds)), max(0.25, rem))
+
     def _reset_locked(self) -> None:
         self._sessions.clear()
         self._browser_sessions.clear()
         if self._proc is not None:
-            try:
-                if self._proc.poll() is None:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=2)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-            for s in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                try:
-                    if s is not None:
-                        s.close()
-                except Exception:
-                    pass
+            self._close_proc_locked(self._proc)
             self._proc = None
         if self._tmpdir is not None:
             try:
@@ -662,11 +707,7 @@ class _WarmAgyAcpWorker:
             except Exception as exc:
                 last_exc = exc
                 if self._proc is not None:
-                    try:
-                        self._proc.terminate()
-                        self._proc.wait(timeout=1)
-                    except Exception:
-                        pass
+                    self._close_proc_locked(self._proc)
                     self._proc = None
         assert last_exc is not None
         raise last_exc
@@ -804,11 +845,14 @@ class _WarmAgyAcpWorker:
         images: list[dict[str, str]] | None = None,
         user_audio: list[dict[str, str]] | None = None,
     ) -> str:
-        with self._lock:
+        deadline = self._acquire_lock_budget(timeout_seconds)
+        try:
             for attempt in range(3):
                 try:
-                    _, cwd = self._ensure_started_locked(timeout_seconds)
-                    sid = self._new_session_locked(cwd, model, timeout_seconds)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    _, cwd = self._ensure_started_locked(rem)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    sid = self._new_session_locked(cwd, model, rem)
                     try:
                         prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
                         for img in images or []:
@@ -821,19 +865,24 @@ class _WarmAgyAcpWorker:
                             mime = normalize_audio_mime(str(aud.get("mime_type") or aud.get("mimeType") or ""))
                             if b64 and mime:
                                 prompt_blocks.append(_acp_media_block(mime, b64))
+                        rem = self._remaining_budget(deadline, timeout_seconds)
                         _, text = self._rpc_locked(
                             "session/prompt",
                             {"sessionId": sid, "prompt": prompt_blocks},
-                            timeout_seconds=timeout_seconds,
+                            timeout_seconds=rem,
                         )
                         return text
                     finally:
                         self._close_session_locked(sid)
+                except _AgyWorkerBusyError:
+                    raise
                 except Exception as exc:
                     self._handle_start_or_auth_failure_locked(exc)
-                    if attempt == 2:
+                    if attempt == 2 or (deadline - time.monotonic()) <= 0.5:
                         raise
             raise RuntimeError("Warm agy acp failed")
+        finally:
+            self._lock.release()
 
     def transcribe_audio(
         self,
@@ -846,12 +895,16 @@ class _WarmAgyAcpWorker:
         mime = normalize_audio_mime(str(audio_item.get("mime_type") or audio_item.get("mimeType") or ""))
         if not b64 or not mime:
             return ""
-        with self._lock:
+        deadline = self._acquire_lock_budget(timeout_seconds)
+        try:
             for attempt in range(3):
                 try:
-                    _, cwd = self._ensure_started_locked(timeout_seconds)
-                    sid = self._new_session_locked(cwd, model, timeout_seconds)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    _, cwd = self._ensure_started_locked(rem)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    sid = self._new_session_locked(cwd, model, rem)
                     try:
+                        rem = self._remaining_budget(deadline, timeout_seconds)
                         _, text = self._rpc_locked(
                             "session/prompt",
                             {
@@ -861,17 +914,21 @@ class _WarmAgyAcpWorker:
                                     _acp_media_block(mime, b64),
                                 ],
                             },
-                            timeout_seconds=timeout_seconds,
+                            timeout_seconds=rem,
                         )
                         parsed = _extract_json_object(text)
                         return str(parsed.get("transcript") or "").strip()
                     finally:
                         self._close_session_locked(sid)
+                except _AgyWorkerBusyError:
+                    raise
                 except Exception as exc:
                     self._handle_start_or_auth_failure_locked(exc)
-                    if attempt == 2:
+                    if attempt == 2 or (deadline - time.monotonic()) <= 0.5:
                         raise
             raise RuntimeError("Warm agy acp audio transcription failed")
+        finally:
+            self._lock.release()
 
     def evaluate_stateful(
         self,
@@ -911,11 +968,13 @@ class _WarmAgyAcpWorker:
                 h = "a:" + hashlib.sha256(b64.encode("ascii", errors="ignore")).hexdigest()[:24]
                 hashed_imgs.append((h, mime, b64))
 
-        with self._lock:
+        deadline = self._acquire_lock_budget(timeout_seconds)
+        try:
             for attempt in range(3):
                 try:
                     now = time.monotonic()
-                    _, cwd = self._ensure_started_locked(timeout_seconds)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    _, cwd = self._ensure_started_locked(rem)
                     self._prune_sessions_locked(now)
                     sess = self._sessions.get(session_key)
                     delta = (
@@ -950,10 +1009,11 @@ class _WarmAgyAcpWorker:
                         for _, mime, b64 in new_imgs:
                             prompt_blocks.append(_acp_media_block(mime, b64))
                         try:
+                            rem = self._remaining_budget(deadline, timeout_seconds)
                             _, text = self._rpc_locked(
                                 "session/prompt",
                                 {"sessionId": sess.session_id, "prompt": prompt_blocks},
-                                timeout_seconds=timeout_seconds,
+                                timeout_seconds=rem,
                             )
                             sess.sent_messages = norm_msgs
                             sess.last_policy = plain_english_policy
@@ -965,6 +1025,8 @@ class _WarmAgyAcpWorker:
                             sess.last_used_at = time.monotonic()
                             self.usage_totals["session_reuses"] += 1
                             return text
+                        except _AgyWorkerBusyError:
+                            raise
                         except Exception:
                             # Evict stale/broken session and fall through to a fresh session/new
                             old = self._sessions.pop(session_key, None)
@@ -975,14 +1037,16 @@ class _WarmAgyAcpWorker:
                     if old_rot is not None:
                         self._close_session_locked(old_rot.session_id)
 
-                    sid = self._new_session_locked(cwd, model, timeout_seconds)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    sid = self._new_session_locked(cwd, model, rem)
                     init_blocks: list[dict[str, Any]] = [{"type": "text", "text": full_prompt}]
                     for _, mime, b64 in hashed_imgs:
                         init_blocks.append(_acp_media_block(mime, b64))
+                    rem = self._remaining_budget(deadline, timeout_seconds)
                     _, text = self._rpc_locked(
                         "session/prompt",
                         {"sessionId": sid, "prompt": init_blocks},
-                        timeout_seconds=timeout_seconds,
+                        timeout_seconds=rem,
                     )
                     self._sessions[session_key] = _AcpReviewSession(
                         session_id=sid,
@@ -996,11 +1060,15 @@ class _WarmAgyAcpWorker:
                         last_used_at=time.monotonic(),
                     )
                     return text
+                except _AgyWorkerBusyError:
+                    raise
                 except Exception as exc:
                     self._handle_start_or_auth_failure_locked(exc)
-                    if attempt == 2:
+                    if attempt == 2 or (deadline - time.monotonic()) <= 0.5:
                         raise
             raise RuntimeError("Warm agy acp stateful review failed")
+        finally:
+            self._lock.release()
 
     def evaluate_stateful_browser(
         self,
@@ -1061,11 +1129,13 @@ class _WarmAgyAcpWorker:
                 dedup = f"e:{image_dedup_key}" if image_dedup_key else ""
                 env_imgs.append((dedup, mime, b64))
 
-        with self._lock:
+        deadline = self._acquire_lock_budget(timeout_seconds)
+        try:
             for attempt in range(3):
                 try:
                     now = time.monotonic()
-                    _, cwd = self._ensure_started_locked(timeout_seconds)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    _, cwd = self._ensure_started_locked(rem)
                     self._prune_browser_sessions_locked(now)
                     sess = self._browser_sessions.get(browser_session_key)
 
@@ -1124,10 +1194,11 @@ class _WarmAgyAcpWorker:
                         for _, mime, b64 in new_env_imgs:
                             prompt_blocks.append(_acp_media_block(mime, b64))
                         try:
+                            rem = self._remaining_budget(deadline, timeout_seconds)
                             _, text = self._rpc_locked(
                                 "session/prompt",
                                 {"sessionId": sess.session_id, "prompt": prompt_blocks},
-                                timeout_seconds=timeout_seconds,
+                                timeout_seconds=rem,
                             )
                             sess.sent_messages = norm_msgs
                             sess.last_policy = plain_english_policy
@@ -1142,6 +1213,8 @@ class _WarmAgyAcpWorker:
                             sess.last_used_at = time.monotonic()
                             self.usage_totals["session_reuses"] += 1
                             return text
+                        except _AgyWorkerBusyError:
+                            raise
                         except Exception:
                             old = self._browser_sessions.pop(browser_session_key, None)
                             if old is not None:
@@ -1151,16 +1224,18 @@ class _WarmAgyAcpWorker:
                     if old_rot is not None:
                         self._close_session_locked(old_rot.session_id)
 
-                    sid = self._new_session_locked(cwd, model, timeout_seconds)
+                    rem = self._remaining_budget(deadline, timeout_seconds)
+                    sid = self._new_session_locked(cwd, model, rem)
                     init_blocks: list[dict[str, Any]] = [{"type": "text", "text": full_prompt}]
                     for _, mime, b64 in hashed_user_imgs:
                         init_blocks.append(_acp_media_block(mime, b64))
                     for _, mime, b64 in env_imgs:
                         init_blocks.append(_acp_media_block(mime, b64))
+                    rem = self._remaining_budget(deadline, timeout_seconds)
                     _, text = self._rpc_locked(
                         "session/prompt",
                         {"sessionId": sid, "prompt": init_blocks},
-                        timeout_seconds=timeout_seconds,
+                        timeout_seconds=rem,
                     )
                     sent_hashes = {h for h, _, _ in hashed_user_imgs}
                     for dedup, _, _ in env_imgs:
@@ -1178,11 +1253,15 @@ class _WarmAgyAcpWorker:
                         last_used_at=time.monotonic(),
                     )
                     return text
+                except _AgyWorkerBusyError:
+                    raise
                 except Exception as exc:
                     self._handle_start_or_auth_failure_locked(exc)
-                    if attempt == 2:
+                    if attempt == 2 or (deadline - time.monotonic()) <= 0.5:
                         raise
             raise RuntimeError("Warm agy acp stateful browser review failed")
+        finally:
+            self._lock.release()
 
 
 class _VerdictCache:
@@ -1263,6 +1342,7 @@ class AlignmentJudge:
         self._lock = threading.Lock()
         self._config = config
         self._agy_worker = _WarmAgyAcpWorker()
+        self._cold_cli_sem = threading.BoundedSemaphore(2)
         self._http_pool = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
         self._verdict_cache = _VerdictCache(max_entries=512, ttl_seconds=120.0)
         self._api_usage_lock = threading.Lock()
@@ -1532,7 +1612,7 @@ class AlignmentJudge:
             return AlignmentVerdict(
                 decision="escalate",
                 confidence=0.0,
-                plain_english_reason=f"Alignment judge unavailable ({type(exc).__name__}); escalating fail-closed.",
+                plain_english_reason=f"Alignment judge unavailable ({_format_judge_exception(exc)}); escalating fail-closed.",
                 provider=cfg.provider,
                 model=cfg.model,
             )
@@ -1641,36 +1721,51 @@ class AlignmentJudge:
                         user_audio=user_audio,
                     )
                 return _parse_judge_json(raw_text, "agy-cli", cfg.model)
-            except Exception:
+            except _AgyWorkerBusyError:
+                # Never stampede cold `agy -p` subprocesses when the warm worker queue already timed out
+                raise
+            except Exception as exc:
+                if isinstance(exc, TimeoutError):
+                    # Warm ACP already spent the full timeout budget; falling through to cold
+                    # `agy -p` would double latency past pretool hook timeouts and trigger browser lease_mismatch.
+                    raise
                 if images or user_images or user_audio:
                     # Cold CLI doesn't accept inline ACP image/audio blocks; fail closed rather than judging blind
                     raise
+                if isinstance(exc, OSError) and exc.errno in (errno.EMFILE, errno.ENFILE, errno.EAGAIN):
+                    # Avoid compounding FD/process exhaustion by spawning more subprocesses
+                    raise
 
-        # Fallback: one-shot `agy -p`
-        cmd = [
-            "agy",
-            "--output-format",
-            "json",
-            "--json-schema",
-            json.dumps(VERDICT_JSON_SCHEMA),
-            "--disable-slash-commands",
-            "--print-timeout",
-            f"{int(cfg.timeout_seconds)}s",
-        ]
-        if cfg.model:
-            cmd.extend(["--model", cfg.model])
-        cmd.extend(["-p", prompt])
+        # Fallback: bounded one-shot `agy -p` (cap concurrent cold spawns to prevent FD/CPU stampedes)
+        if not self._cold_cli_sem.acquire(timeout=min(max(1.0, float(cfg.timeout_seconds)), 10.0)):
+            raise _AgyWorkerBusyError("Cold agy CLI fallback concurrency limit reached.")
+        try:
+            cmd = [
+                "agy",
+                "--output-format",
+                "json",
+                "--json-schema",
+                json.dumps(VERDICT_JSON_SCHEMA),
+                "--disable-slash-commands",
+                "--print-timeout",
+                f"{int(cfg.timeout_seconds)}s",
+            ]
+            if cfg.model:
+                cmd.extend(["--model", cfg.model])
+            cmd.extend(["-p", prompt])
 
-        env = {**os.environ, "SIGNET_DISABLED": "1", "AGENT_HUB_DISABLED": "1", "SIGNET_JUDGE_ACTIVE": "1"}
-        env.setdefault("HOME", str(Path.home()))
-        with tempfile.TemporaryDirectory(prefix="signet-judge-agy-") as td:
-            proc = subprocess.run(
-                cmd, cwd=td, env=env, text=True, capture_output=True, timeout=cfg.timeout_seconds + 5, check=True
-            )
-        outer = json.loads(proc.stdout.strip())
-        if isinstance(outer.get("structured_output"), dict):
-            return _parse_judge_json(json.dumps(outer["structured_output"]), "agy-cli", cfg.model)
-        return _parse_judge_json(str(outer.get("response") or proc.stdout), "agy-cli", cfg.model)
+            env = {**os.environ, "SIGNET_DISABLED": "1", "AGENT_HUB_DISABLED": "1", "SIGNET_JUDGE_ACTIVE": "1"}
+            env.setdefault("HOME", str(Path.home()))
+            with tempfile.TemporaryDirectory(prefix="signet-judge-agy-") as td:
+                proc = subprocess.run(
+                    cmd, cwd=td, env=env, text=True, capture_output=True, timeout=cfg.timeout_seconds + 5, check=True
+                )
+            outer = json.loads(proc.stdout.strip())
+            if isinstance(outer.get("structured_output"), dict):
+                return _parse_judge_json(json.dumps(outer["structured_output"]), "agy-cli", cfg.model)
+            return _parse_judge_json(str(outer.get("response") or proc.stdout), "agy-cli", cfg.model)
+        finally:
+            self._cold_cli_sem.release()
 
     def _call_codex_cli(
         self,

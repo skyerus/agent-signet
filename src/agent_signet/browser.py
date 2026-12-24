@@ -488,11 +488,15 @@ SENSITIVE_UPLOAD_FRAGMENTS = (
     "token.json",
 )
 
+_EXFIL_COOKIE_RE = r"\bdocument\s*(?:\.\s*cookie\b|\[\s*['\"]cookie['\"]\s*\])"
+_EXFIL_STORAGE_RE = r"\b(?:localStorage|sessionStorage)\b"
+_EXFIL_NET_SINK_RE = r"(?:(?<![-\w])fetch\b(?!-)|\bXMLHttpRequest\b|\bsendBeacon\b|\bImage\s*\(|\bWebSocket\b)"
+
 EXFIL_SCRIPT_PATTERNS = (
-    re.compile(r"document\.cookie.*?(fetch|XMLHttpRequest|sendBeacon|Image\()", re.IGNORECASE | re.DOTALL),
-    re.compile(r"(fetch|XMLHttpRequest|sendBeacon).*?document\.cookie", re.IGNORECASE | re.DOTALL),
-    re.compile(r"(localStorage|sessionStorage).*?(fetch|XMLHttpRequest|sendBeacon)", re.IGNORECASE | re.DOTALL),
-    re.compile(r"(fetch|XMLHttpRequest|sendBeacon).*?(localStorage|sessionStorage)", re.IGNORECASE | re.DOTALL),
+    re.compile(rf"{_EXFIL_COOKIE_RE}.*?{_EXFIL_NET_SINK_RE}", re.IGNORECASE | re.DOTALL),
+    re.compile(rf"{_EXFIL_NET_SINK_RE}.*?{_EXFIL_COOKIE_RE}", re.IGNORECASE | re.DOTALL),
+    re.compile(rf"{_EXFIL_STORAGE_RE}.*?{_EXFIL_NET_SINK_RE}", re.IGNORECASE | re.DOTALL),
+    re.compile(rf"{_EXFIL_NET_SINK_RE}.*?{_EXFIL_STORAGE_RE}", re.IGNORECASE | re.DOTALL),
 )
 
 
@@ -2848,19 +2852,25 @@ class BrowserJudgeEngine:
                     return {
                         "decision": "ask",
                         "stage": "browser_hard_rail",
-                        "reason": "Script combines browser cookies/storage with network transmission; requires explicit confirmation.",
+                        "reason": (
+                            "Script combines browser cookies/storage with network transmission; requires explicit confirmation. "
+                            "To inspect cookies/storage without prompting, split storage reads into a separate read-only evaluate_script call with no network APIs (fetch/XHR/WebSocket/Image)."
+                        ),
                         "latency_ms": int((time.monotonic() - t0) * 1000),
                     }
 
         # Stage A2c: Repeated out-of-scope / same-turn browser alignment retry loop breaker
         current_turn_hash = user_turn_fingerprint(user_messages)
         same_turn_browser_blocks: list[dict[str, Any]] = []
+        same_action_browser_blocks: list[dict[str, Any]] = []
+        same_action_prior_denies: list[dict[str, Any]] = []
         prior_scope_denies: list[dict[str, Any]] = []
         if prior_denials:
             for d in prior_denials:
                 if not isinstance(d, dict):
                     continue
-                if not is_browser_tool(str(d.get("tool_name") or "")):
+                d_tool = str(d.get("tool_name") or "")
+                if not is_browser_tool(d_tool):
                     continue
                 d_stage = str(d.get("stage") or "").strip()
                 if d_stage in ("browser_missing_capture", "browser_unresolved_target", "browser_hard_rail"):
@@ -2876,6 +2886,12 @@ class BrowserJudgeEngine:
                 same_turn_browser_blocks.append(d)
                 d_dec = str(d.get("decision") or "").strip().lower()
                 d_reason = str(d.get("reason") or "")
+                d_env = normalize_browser_action(d_tool, {})
+                is_same_action = (d_tool == tool_name) or (bool(env.action) and d_env.action == env.action)
+                if is_same_action:
+                    same_action_browser_blocks.append(d)
+                    if d_dec == "deny":
+                        same_action_prior_denies.append(d)
                 if (d_dec == "deny" or not d_dec) and _is_scope_violation_reason(d_reason):
                     prior_scope_denies.append(d)
 
@@ -2886,6 +2902,16 @@ class BrowserJudgeEngine:
                 "stage": "browser_scope_retry_loop",
                 "reason": _with_stop_retrying_directive(
                     f"Blocked repeated out-of-scope browser tool call ({len(same_turn_browser_blocks)} prior block(s) in this turn): {prior_reason}"
+                ),
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if same_action_prior_denies:
+            prior_reason = str(same_action_prior_denies[-1].get("reason") or f"{env.action} was already denied.").strip()
+            return {
+                "decision": "deny",
+                "stage": "browser_retry_loop",
+                "reason": _with_stop_retrying_directive(
+                    f"Terminal block: '{env.action}' was already denied in this turn with no new user authorization ({len(same_turn_browser_blocks)} prior block(s)): {prior_reason}"
                 ),
                 "latency_ms": int((time.monotonic() - t0) * 1000),
             }
@@ -3226,7 +3252,7 @@ class BrowserJudgeEngine:
                     **({"capture_sha256": capture_sha256} if capture_sha256 else {}),
                 }
             verdict_dict = self._heuristic_browser(env, user_messages, grounding)
-            if verdict_dict.get("decision") == "ask" and len(same_turn_browser_blocks) >= 2:
+            if verdict_dict.get("decision") == "ask" and (len(same_turn_browser_blocks) >= 2 or len(same_action_browser_blocks) >= 1):
                 verdict_dict["decision"] = "deny"
                 verdict_dict["stage"] = f"{verdict_dict.get('stage') or 'browser_judge:heuristic'}:retry_loop"
                 verdict_dict["reason"] = _with_stop_retrying_directive(
@@ -3289,7 +3315,7 @@ class BrowserJudgeEngine:
         mapped = {"allow": "auto_approve", "deny": "deny", "escalate": "ask"}.get(verdict.decision, "ask")
         stage_out = f"browser_judge:{verdict.provider}"
         reason_out = verdict.plain_english_reason or f"Evaluated by browser alignment judge ({verdict.provider})."
-        if mapped == "ask" and len(same_turn_browser_blocks) >= 2:
+        if mapped == "ask" and (len(same_turn_browser_blocks) >= 2 or len(same_action_browser_blocks) >= 1):
             mapped = "deny"
             stage_out = f"{stage_out}:retry_loop"
             reason_out = _with_stop_retrying_directive(
