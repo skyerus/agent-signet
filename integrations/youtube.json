@@ -3,7 +3,7 @@
   "display_name": "YouTube Data & Analytics API",
   "protocol": "mcp",
   "category": "social",
-  "description": "Official YouTube Data API v3 and YouTube Analytics API v2 for channel profiles, video and Shorts listings, retention/views analytics, credential-free resumable video and thumbnail uploads, native scheduling (publishAt), video metadata updates, and comment management.",
+  "description": "Official YouTube Data API v3 and YouTube Analytics API v2 for channel profiles, video and Shorts listings, retention/views analytics, credential-free resumable video, thumbnail, and caption/subtitle uploads, native scheduling (publishAt), video metadata updates, and comment management.",
   "auth": {
     "type": "oauth2",
     "provider": "google",
@@ -21,5 +21,5 @@
     "command": "python3",
     "args": ["-m", "agent_signet.servers.youtube_mcp"]
   },
-  "plain_english_guidance": "Allow read-only YouTube inspection (channel profile, video/Shorts listings, video details, comments, channel analytics, and per-video retention analytics) freely. Require explicit user confirmation on the exact channel, video title, description, visibility/schedule time, or comment text before creating video/thumbnail upload sessions, updating video metadata/visibility, posting or replying to comments, or deleting comments/videos."
+  "plain_english_guidance": "Allow read-only YouTube inspection (channel profile, video/Shorts listings, video details, captions/subtitles list, comments, channel analytics, and per-video retention analytics) freely. Require explicit user confirmation on the exact channel, video title, description, visibility/schedule time, caption track, or comment text before creating video/thumbnail/caption upload sessions, updating video metadata/visibility, posting or replying to comments, or deleting captions/comments/videos."
 }
