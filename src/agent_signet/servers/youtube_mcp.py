@@ -18,15 +18,18 @@ Read-only tools (`readOnlyHint: True`):
   - list_videos
   - get_video
   - list_comments
+  - list_captions
   - get_channel_analytics
   - get_video_analytics
 
 Mutating tools (`readOnlyHint: False`):
   - create_upload_session
   - create_thumbnail_upload_session
+  - create_caption_upload_session
   - update_video
   - create_comment
   - reply_to_comment
+  - delete_caption (destructiveHint: True)
   - delete_comment (destructiveHint: True)
   - delete_video (destructiveHint: True)
 """
@@ -277,9 +280,10 @@ TOOLS: list[dict[str, Any]] = [
             "unless filtered to video==<id>; combine with filters='creatorContentType==shorts' (do NOT pass dimensions='video,creatorContentType'). "
             "(3) Traffic/device/OS: dimensions='insightTrafficSourceType'|'deviceType'|'operatingSystem' only support "
             "'views,engagedViews,estimatedMinutesWatched' (auto-selected when metrics is omitted; likes/comments/shares/subscribers/avgView* are unsupported). "
+            "dimensions='insightTrafficSourceDetail' additionally REQUIRES filters='insightTrafficSourceType==<SOURCE>' (e.g. 'insightTrafficSourceType==YT_SEARCH'). "
             "(4) Demographics: dimensions='ageGroup,gender' only supports metrics='viewerPercentage'. "
-            "Note: YouTube Analytics API v2 does NOT expose Shorts feed or thumbnail impressions/CTR metrics "
-            "(e.g. shortsFeedImpressions, impressions, impressionsClickThroughRate are Studio-only); use views and engagedViews."
+            "Note: YouTube Analytics API v2 does NOT expose Shorts feed, stayed-to-watch, or thumbnail impressions/CTR metrics "
+            "(e.g. stayedToWatch, shortsFeedImpressions, impressions, impressionsClickThroughRate are Studio-only); use views and engagedViews."
         ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
@@ -334,9 +338,11 @@ TOOLS: list[dict[str, Any]] = [
             "(auto-filtered to video==<video_id>). "
             "Omit dimensions for full video totals (views, watch minutes, avg view duration/percentage, likes, comments, shares, subscribers). "
             "Use dimensions='day' for daily trend, dimensions='insightTrafficSourceType' (or 'deviceType'/'operatingSystem') "
-            "with metrics='views,engagedViews,estimatedMinutesWatched' (auto-selected if omitted), or dimensions='elapsedVideoTimeRatio' "
-            "for the audience retention curve (metrics='audienceWatchRatio,relativeRetentionPerformance', auto-selected if omitted). "
-            "Note: YouTube Analytics API v2 does NOT expose impressions/CTR metrics (e.g. shortsFeedImpressions, impressions, impressionsClickThroughRate); use views and engagedViews."
+            "with metrics='views,engagedViews,estimatedMinutesWatched' (auto-selected if omitted; likes/comments/shares/subscribers/avgView* are unsupported), "
+            "dimensions='insightTrafficSourceDetail' WITH filters='insightTrafficSourceType==<SOURCE>' (e.g. 'insightTrafficSourceType==YT_SEARCH'), "
+            "or dimensions='elapsedVideoTimeRatio' for the audience retention curve (metrics='audienceWatchRatio,relativeRetentionPerformance', auto-selected if omitted). "
+            "Note: YouTube Analytics API v2 does NOT expose stayed-to-watch or impressions/CTR metrics "
+            "(e.g. stayedToWatch, shortsFeedImpressions, impressions, impressionsClickThroughRate); use views and engagedViews."
         ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
@@ -349,15 +355,24 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": (
                         "Optional comma-separated metric list override. Omit to auto-select dimension-compatible defaults "
-                        "(totals/day -> full engagement metrics; insightTrafficSourceType/deviceType/operatingSystem -> 'views,estimatedMinutesWatched'; "
+                        "(totals/day -> full engagement metrics; insightTrafficSourceType/insightTrafficSourceDetail/deviceType/operatingSystem -> 'views,engagedViews,estimatedMinutesWatched'; "
                         "elapsedVideoTimeRatio -> 'audienceWatchRatio,relativeRetentionPerformance')."
                     ),
                 },
                 "dimensions": {
                     "type": "string",
                     "description": (
-                        "Optional breakdown dimension: 'day', 'insightTrafficSourceType', 'deviceType', 'operatingSystem', "
+                        "Optional breakdown dimension: 'day', 'insightTrafficSourceType', 'insightTrafficSourceDetail' "
+                        "(requires filters='insightTrafficSourceType==...'), 'deviceType', 'operatingSystem', "
                         "'elapsedVideoTimeRatio' (audience retention curve), or 'ageGroup,gender'. Omit for totals."
+                    ),
+                },
+                "filters": {
+                    "type": "string",
+                    "description": (
+                        "Optional additional semicolon-separated filters appended to video==<video_id> "
+                        "(REQUIRED as 'insightTrafficSourceType==<SOURCE>', e.g. 'insightTrafficSourceType==YT_SEARCH', "
+                        "when dimensions='insightTrafficSourceDetail'; also supports e.g. 'country==US')."
                     ),
                 },
                 "sort": {"type": "string", "description": "Optional sort column (must appear in metrics or dimensions, e.g. '-views' or 'day')."},
@@ -491,6 +506,73 @@ TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string", "description": "Reply text."},
             },
             "required": ["parent_id", "text"],
+        },
+    },
+    {
+        "name": "list_captions",
+        "description": (
+            "List caption and subtitle tracks (SRT/VTT/auto-synced/manual) attached to a YouTube video via captions.list."
+        ),
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {"type": "string", "description": "YouTube video ID to inspect caption/subtitle tracks for."},
+            },
+            "required": ["video_id"],
+        },
+    },
+    {
+        "name": "create_caption_upload_session",
+        "description": (
+            "Initiate a credential-free Google Resumable Upload session to attach a caption or subtitle track "
+            "(.srt, .vtt, .sbv, .ttml, or plain transcript) to an uploaded YouTube video via captions.insert. "
+            "Returns upload_url on https://www.googleapis.com/upload/youtube/v3/... so the agent can stream the local "
+            "caption/subtitle file directly via curl PUT with zero OAuth credentials exposed."
+        ),
+        "annotations": {"readOnlyHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {"type": "string", "description": "Target YouTube video ID."},
+                "language": {
+                    "type": "string",
+                    "description": "BCP-47 language code for the caption/subtitle track (e.g. 'en', 'en-GB', 'en-US').",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional track display name (default '' for the primary track in that language; must be unique per language).",
+                },
+                "is_draft": {
+                    "type": "boolean",
+                    "description": "If true, upload the caption track as a draft not yet visible to viewers (default false).",
+                },
+                "sync": {
+                    "type": "boolean",
+                    "description": "Optional; set true to ask YouTube to automatically synchronize a plain-text transcript.",
+                },
+                "mime_type": {
+                    "type": "string",
+                    "description": "Caption/subtitle MIME type (default 'application/octet-stream'; e.g. 'text/vtt', 'application/x-subrip', 'text/plain').",
+                },
+                "content_length": {
+                    "type": "integer",
+                    "description": "Optional exact byte size of the local caption/subtitle file (sent as X-Upload-Content-Length).",
+                },
+            },
+            "required": ["video_id", "language"],
+        },
+    },
+    {
+        "name": "delete_caption",
+        "description": "Permanently delete a caption or subtitle track from a YouTube video by caption_id (irreversible).",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "caption_id": {"type": "string", "description": "YouTube caption track ID (from list_captions) to delete."},
+            },
+            "required": ["caption_id"],
         },
     },
     {
@@ -815,6 +897,18 @@ def _prepare_analytics_query(name: str, args: dict[str, Any]) -> tuple[dict[str,
         video_id = _validate_id(args.get("video_id"), "video_id")
         filter_str = f"video=={video_id}"
         filter_map = {"video": video_id}
+        if args.get("filters"):
+            extra_str, extra_map = _normalize_analytics_filters(str(args["filters"]))
+            if "video" in extra_map and extra_map["video"] != video_id:
+                raise ValueError(
+                    f"Conflicting video filter '{extra_map['video']}': `get_video_analytics` is already bound to video_id='{video_id}'."
+                )
+            extra_clauses = [c for c in extra_str.split(";") if c and not c.startswith("video==")]
+            for k, v in extra_map.items():
+                if k != "video":
+                    filter_map[k] = v
+            if extra_clauses:
+                filter_str = f"video=={video_id};" + ";".join(extra_clauses)
     elif args.get("filters"):
         filter_str, filter_map = _normalize_analytics_filters(str(args["filters"]))
 
@@ -1381,6 +1475,99 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 json_body={"snippet": {"parentId": parent_id, "textOriginal": text}},
             )
             data = created
+
+        elif name == "list_captions":
+            video_id = _validate_id(args.get("video_id"), "video_id")
+            _, _, body = _api_request(
+                "GET",
+                f"{DATA_API_BASE}/captions",
+                token=token,
+                query={"part": "snippet", "videoId": video_id},
+            )
+            items = body.get("items") if isinstance(body, dict) and isinstance(body.get("items"), list) else []
+            tracks = []
+            for item in items:
+                snip = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+                tracks.append(
+                    {
+                        "id": str(item.get("id") or ""),
+                        "video_id": str(snip.get("videoId") or video_id),
+                        "language": snip.get("language"),
+                        "name": snip.get("name") or "",
+                        "track_kind": snip.get("trackKind"),
+                        "status": snip.get("status"),
+                        "is_draft": snip.get("isDraft"),
+                        "is_auto_synced": snip.get("isAutoSynced"),
+                        "is_cc": snip.get("isCC"),
+                        "last_updated": snip.get("lastUpdated"),
+                    }
+                )
+            data = {"video_id": video_id, "count": len(tracks), "captions": tracks}
+
+        elif name == "create_caption_upload_session":
+            video_id = _validate_id(args.get("video_id"), "video_id")
+            language = str(args.get("language") or "").strip()
+            if not language or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language):
+                raise ValueError("Invalid language: expected BCP-47 language code like 'en' or 'en-GB'.")
+            track_name = str(args.get("name") or "").strip()
+            if len(track_name) > 150:
+                raise ValueError("name must be 150 characters or fewer.")
+            is_draft = bool(args.get("is_draft", False))
+            mime_type = str(args.get("mime_type") or "application/octet-stream").strip()
+            if not mime_type or "/" not in mime_type or any(c in mime_type for c in ("\r", "\n", " ")):
+                raise ValueError("Invalid mime_type.")
+
+            q: dict[str, Any] = {"uploadType": "resumable", "part": "snippet"}
+            sync_val = args.get("sync")
+            if sync_val is not None:
+                q["sync"] = bool(sync_val)
+
+            extra_headers = {"X-Upload-Content-Type": mime_type}
+            content_length: int | None = None
+            if args.get("content_length") is not None:
+                content_length = int(args["content_length"])
+                if content_length <= 0:
+                    raise ValueError("content_length must be a positive integer.")
+                extra_headers["X-Upload-Content-Length"] = str(content_length)
+
+            snippet_payload: dict[str, Any] = {
+                "videoId": video_id,
+                "language": language,
+                "name": track_name,
+                "isDraft": is_draft,
+            }
+            http_status, resp_headers, _ = _api_request(
+                "POST",
+                f"{UPLOAD_API_BASE}/captions",
+                token=token,
+                query=q,
+                json_body={"snippet": snippet_payload},
+                extra_headers=extra_headers,
+            )
+            upload_url = resp_headers.get("location", "").strip()
+            if not upload_url:
+                raise RuntimeError(f"YouTube caption upload init returned HTTP {http_status} without a Location URL.")
+            upload_url = _validate_youtube_upload_url(upload_url)
+            data = {
+                "video_id": video_id,
+                "language": language,
+                "name": track_name,
+                "is_draft": is_draft,
+                "sync": bool(sync_val) if sync_val is not None else None,
+                "upload_url": upload_url,
+                "mime_type": mime_type,
+                "content_length": content_length,
+                "next_step": (
+                    f"Stream the local caption/subtitle file directly with: "
+                    f"curl -sS -X PUT -H 'Content-Type: {mime_type}' --upload-file '/abs/path/to/captions.srt' '{upload_url}' "
+                    "(no OAuth header required; response JSON contains the uploaded caption track id)."
+                ),
+            }
+
+        elif name == "delete_caption":
+            caption_id = _validate_id(args.get("caption_id"), "caption_id")
+            _, _, _ = _api_request("DELETE", f"{DATA_API_BASE}/captions", token=token, query={"id": caption_id})
+            data = {"deleted": True, "caption_id": caption_id}
 
         elif name == "delete_comment":
             comment_id = _validate_id(args.get("comment_id"), "comment_id")

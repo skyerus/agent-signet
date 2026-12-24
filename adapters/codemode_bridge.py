@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import atexit
 from collections import deque
+import difflib
 import hashlib
 import http.client
 import json
@@ -247,9 +248,20 @@ SEARCH_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "repos": ("repositories", "repository", "search_repositories"),
     "repository": ("repositories", "search_repositories", "repo"),
     "repositories": ("repository", "search_repositories", "repo"),
+    "site": ("sites", "project", "projects", "get-project", "get-projects", "netlify-project-services-reader"),
+    "sites": ("site", "projects", "project", "get-projects", "get-project", "netlify-project-services-reader"),
+    "caption": ("captions", "subtitle", "subtitles", "srt", "vtt", "list_captions", "create_caption_upload_session"),
+    "captions": ("caption", "subtitle", "subtitles", "srt", "vtt", "list_captions", "create_caption_upload_session"),
+    "subtitle": ("subtitles", "caption", "captions", "srt", "vtt", "list_captions", "create_caption_upload_session"),
+    "subtitles": ("subtitle", "caption", "captions", "srt", "vtt", "list_captions", "create_caption_upload_session"),
+    "srt": ("caption", "captions", "subtitle", "subtitles", "create_caption_upload_session"),
+    "vtt": ("caption", "captions", "subtitle", "subtitles", "create_caption_upload_session"),
+    "aab": ("bundle", "bundles", "upload_bundle", "create_bundle_upload_session", "commit_bundle_edit"),
+    "bundle": ("aab", "bundles", "upload_bundle", "create_bundle_upload_session", "commit_bundle_edit"),
 }
 # Ranked replacement tool-name aliases when an upstream MCP omits a commonly guessed tool name
-# (e.g. GitHub Copilot MCP exposes `search_repositories` + `get_file_contents` instead of `get_repository`).
+# (e.g. GitHub Copilot MCP exposes `search_repositories` + `get_file_contents` instead of `get_repository`,
+#  and Netlify MCP exposes `netlify-project-services-reader` (`get-projects`) instead of `list_sites`).
 SEARCH_TOOL_ALIASES: dict[str, tuple[str, ...]] = {
     "get_repository": (
         "search_repositories",
@@ -280,7 +292,56 @@ SEARCH_TOOL_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "list_repositories": ("search_repositories",),
     "list_repos": ("search_repositories",),
+    "list_sites": ("netlify-project-services-reader", "netlify-deploy-services-reader"),
+    "get_sites": ("netlify-project-services-reader",),
+    "get_site": ("netlify-project-services-reader", "netlify-deploy-services-reader"),
+    "list_projects": ("netlify-project-services-reader",),
+    "deploy_site": ("netlify-deploy-services-updater",),
+    "get_message": ("read_message",),
+    "get_email": ("read_message",),
+    "read_email": ("read_message",),
+    "describe_table": ("list_tables",),
+    "show_tables": ("list_tables",),
+    "inspect_schema": ("list_tables",),
+    "table_schema": ("list_tables",),
+    "upload_caption": ("create_caption_upload_session", "list_captions"),
+    "upload_captions": ("create_caption_upload_session", "list_captions"),
+    "upload_subtitles": ("create_caption_upload_session", "list_captions"),
+    "add_captions": ("create_caption_upload_session", "list_captions"),
+    "add_subtitles": ("create_caption_upload_session", "list_captions"),
 }
+
+
+def _enrich_upstream_error(integration: str, tool_name: str, message: str) -> str:
+    """Append concise recovery hints for known opaque remote MCP errors without altering the raw error."""
+    integ = (integration or "").strip().lower()
+    tool = (tool_name or "").strip().lower()
+    low = (message or "").lower()
+    hint = ""
+    if integ == "google-colab":
+        if "precondition check failed" in low:
+            hint = (
+                "Hint: Google Colab rejected runtime provisioning due to an account/GPU precondition "
+                "(active runtime concurrency limit, GPU quota/tier eligibility, region capacity, or a reused requestId). "
+                "Do NOT blind-retry the same create_runtime call: call list_runtimes() to release unused runtimes, "
+                "call list_runtime_specs() to check available accelerators, or switch accelerator (e.g. L4/T4) with a fresh requestId."
+            )
+        elif "requested entity was not found" in low or "not found" in low:
+            hint = (
+                "Hint: runtime or session may have been terminated or reclaimed — call "
+                "list_runtimes to inspect active runtimes before retrying."
+            )
+        elif "invalid argument" in low:
+            hint = (
+                "Hint: verify the resource name format (expected 'runtimes/<id>' or "
+                "'runtimes/<id>/sessions/<id>', never empty or 'undefined')."
+            )
+    elif integ == "supabase" and tool == "execute_sql":
+        if "42p01" in low or "42703" in low or ("relation" in low and "does not exist" in low) or ("column" in low and "does not exist" in low):
+            hint = "Hint: call list_tables(verbose=True) first to inspect exact schema, table, and column names."
+    if hint and hint not in message:
+        return f"{message}\n[{hint}]"
+    return message
 MAX_STDOUT_CHARS = 32_000
 MAX_SANDBOX_SLEEP_SECONDS = 5.0
 MAX_SANDBOX_TOTAL_SLEEP_SECONDS = 15.0
@@ -516,6 +577,7 @@ _env = {
     "math": math,
     "re": re,
     "datetime": datetime,
+    "time": time,
 }
 
 try:
@@ -1174,7 +1236,7 @@ class CodeModeBridge:
                     f"Sandbox allowlist: pure-data stdlib imports ({', '.join(sorted(SAFE_IMPORTS))}; "
                     "`io` exposes `StringIO`/`BytesIO` only; `time.sleep` is capped at "
                     f"{MAX_SANDBOX_SLEEP_SECONDS:g}s/call and {MAX_SANDBOX_TOTAL_SLEEP_SECONDS:g}s total), "
-                    "read-only introspection (`type(obj)`, `dir(obj)`, `.__name__`), and standard data builtins (`next`, `iter`, `bytes`; `json`, `base64`, `hashlib`, `re`, `datetime`, `math` pre-imported). "
+                    "read-only introspection (`type(obj)`, `dir(obj)`, `.__name__`), and standard data builtins (`next`, `iter`, `bytes`; `json`, `base64`, `hashlib`, `re`, `datetime`, `math`, `time` pre-imported). "
                     "Blocked: `os`, `sys`, `subprocess`, `pathlib`, file I/O (`open`), network modules, `eval`/`exec`/`getattr`, and dunder escapes. "
                     "Tool results: single text blocks unwrap to parsed JSON or `str`; multi-block, `resource` (e.g. `resource['text']`/`resource['blob']`), or `structuredContent` results return the full MCP result dict (`{'content': [...]}`)."
                 ),
@@ -1478,12 +1540,16 @@ class CodeModeBridge:
             lines.extend(matches)
             text = "\n".join(lines)
         else:
-            scope_hint = f" in '{integ_filter}'" if integ_filter else ""
-            text = (
-                f"No matching tools found{scope_hint} for your query. "
-                "If this service exposes an API for the task, prefer adding/expanding the tool in Agent Signet "
-                "(or call `signet_feedback` to log the missing tool/scope for the operator) instead of falling back to slow browser computer use."
-            )
+            unknown_hint = self._unknown_integration_hint(integ_filter) if integ_filter else ""
+            if unknown_hint:
+                text = unknown_hint
+            else:
+                scope_hint = f" in '{integ_filter}'" if integ_filter else ""
+                text = (
+                    f"No matching tools found{scope_hint} for your query. "
+                    "If this service exposes an API for the task, prefer adding/expanding the tool in Agent Signet "
+                    "(or call `signet_feedback` to log the missing tool/scope for the operator) instead of falling back to slow browser computer use."
+                )
         if not matches or intent:
             self._emit_telemetry(
                 {
@@ -1497,6 +1563,68 @@ class CodeModeBridge:
                 }
             )
         return {"content": [{"type": "text", "text": text}]}
+
+    def _unknown_integration_hint(self, integ_filter: str) -> str:
+        """If `integ_filter` matches no connected account/peer, suggest close matches from available scopes."""
+        known: list[str] = []
+        seen: set[str] = set()
+        if not self._scope_metadata:
+            try:
+                self.build_meta_tools()
+            except Exception:
+                pass
+        for s in sorted(self._scope_metadata.keys()):
+            if s and s not in seen:
+                seen.add(s)
+                known.append(s)
+        for p in self.fetch_peers():
+            ps = str(p.get("scope") or "").strip().lower()
+            if ps and ps not in seen:
+                seen.add(ps)
+                known.append(ps)
+        if not known:
+            return ""
+        if any(integ_filter in s for s in known):
+            return ""
+
+        def _compact(val: str) -> str:
+            return val.replace("-", "").replace("_", "").replace(" ", "")
+
+        suggestions: list[str] = []
+        sugg_seen: set[str] = set()
+
+        def _add(cand: str) -> None:
+            if cand and cand not in sugg_seen:
+                sugg_seen.add(cand)
+                suggestions.append(cand)
+
+        compact_query = _compact(integ_filter)
+        for s in known:
+            if _compact(s) == compact_query or compact_query in _compact(s):
+                _add(s)
+        if "/" in integ_filter:
+            prefix = integ_filter.split("/", 1)[0] + "/"
+            for s in known:
+                if s.startswith(prefix):
+                    _add(s)
+        for m in difflib.get_close_matches(integ_filter, known, n=3, cutoff=0.55):
+            _add(m)
+        compact_map = {_compact(s): s for s in known}
+        for cm in difflib.get_close_matches(compact_query, list(compact_map.keys()), n=3, cutoff=0.6):
+            _add(compact_map[cm])
+
+        top = suggestions[:3]
+        if top:
+            return (
+                f"No matching tools found in '{integ_filter}': integration '{integ_filter}' is not a connected account. "
+                f"Did you mean: {', '.join(top)}? Retry signet_search with one of those exact integration names."
+            )
+        shown = ", ".join(known[:12])
+        more = f" (+{len(known) - 12} more)" if len(known) > 12 else ""
+        return (
+            f"No matching tools found in '{integ_filter}': integration '{integ_filter}' is not a connected account. "
+            f"Connected accounts: {shown}{more}."
+        )
 
     def handle_execute(self, args: dict[str, Any], *, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -1792,7 +1920,7 @@ class CodeModeBridge:
         # Call Hub /mcp (which enforces RBAC + consumes the 30s lease for writes + injects Vault creds)
         self._rpc_id += 1
         call_timeout = self._resolve_call_timeout(wire, call_args)
-        integ, inst, _ = self._parse_wire(wire)
+        integ, inst, wire_tool = self._parse_wire(wire)
         scope = f"{integ}/{inst}" if integ else ""
         try:
             res = self._post(
@@ -1830,7 +1958,7 @@ class CodeModeBridge:
             self._emit_telemetry(
                 {"event_type": "call_error", "tool_name": tool_ref, "integration": scope, "intent": intent, "error_text": msg}
             )
-            return {"ok": False, "error": msg}
+            return {"ok": False, "error": _enrich_upstream_error(integ, wire_tool, msg)}
 
         return {"ok": True, "data": self._unpack_mcp_result(result)}
 

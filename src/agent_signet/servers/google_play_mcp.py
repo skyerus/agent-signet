@@ -25,6 +25,8 @@ Read-only tools (`readOnlyHint: True`):
 
 Mutating tools (`readOnlyHint: False`):
   - upload_bundle
+  - create_bundle_upload_session
+  - commit_bundle_edit
   - assign_track_release
   - update_testers
   - upsert_subscription
@@ -43,6 +45,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -60,6 +63,7 @@ _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
 
 API_BASE = "https://androidpublisher.googleapis.com/androidpublisher/v3"
 UPLOAD_BASE = "https://androidpublisher.googleapis.com/upload/androidpublisher/v3"
+ALLOWED_UPLOAD_HOSTS = frozenset({"androidpublisher.googleapis.com"})
 PLAY_SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
 DEFAULT_REGIONS_VERSION = "2022/02"
@@ -287,15 +291,17 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "upload_bundle",
         "description": (
-            "Upload a signed local Android App Bundle (.aab) to Google Play, optionally assign it to a track "
-            "(internal, alpha, beta, production), validate, and commit the edit."
+            "Upload a signed Android App Bundle (.aab) readable on the Signet Hub host filesystem to Google Play, "
+            "optionally assign it to a track (internal, alpha, beta, production), validate, and commit the edit. "
+            "If the signed .aab lives on a remote laptop/workstation rather than the Hub host, use "
+            "create_bundle_upload_session + curl PUT + commit_bundle_edit instead."
         ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
                 "package_name": {"type": "string", "description": "Android applicationId."},
-                "aab_path": {"type": "string", "description": "Absolute local path to the signed .aab file."},
+                "aab_path": {"type": "string", "description": "Absolute path to the signed .aab file on the Signet Hub host."},
                 "track": {"type": "string", "description": "Optional track to assign immediately (e.g. internal, alpha, beta, production)."},
                 "status": {"type": "string", "description": "Release status when track is set: draft, inProgress, halted, or completed (default: completed for internal, draft otherwise)."},
                 "release_name": {"type": "string", "description": "Human-readable release name (e.g. 0.1.6 (206))."},
@@ -324,6 +330,72 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["package_name", "aab_path"],
+        },
+    },
+    {
+        "name": "create_bundle_upload_session",
+        "description": (
+            "Initiate a credential-free Google Play resumable upload session for a signed Android App Bundle (.aab) "
+            "built on a remote laptop/workstation. Opens a Play edit and returns edit_id plus a single-upload "
+            "upload_url on https://androidpublisher.googleapis.com/upload/androidpublisher/v3/... so the agent can "
+            "stream the local .aab directly via curl PUT with zero credentials, then finalize with commit_bundle_edit."
+        ),
+        "annotations": {"readOnlyHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "package_name": {"type": "string", "description": "Android applicationId."},
+                "content_length": {
+                    "type": "integer",
+                    "description": "Optional exact byte size of the signed .aab file (sent as X-Upload-Content-Length).",
+                },
+            },
+            "required": ["package_name"],
+        },
+    },
+    {
+        "name": "commit_bundle_edit",
+        "description": (
+            "Assign an uploaded bundle inside an open Google Play edit (from create_bundle_upload_session) to a track "
+            "and commit the edit."
+        ),
+        "annotations": {"readOnlyHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "package_name": {"type": "string", "description": "Android applicationId."},
+                "edit_id": {"type": "string", "description": "Edit ID returned by create_bundle_upload_session."},
+                "version_code": {
+                    "type": "integer",
+                    "description": "Single uploaded bundle versionCode returned by the resumable PUT response.",
+                },
+                "version_codes": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Optional list of uploaded bundle versionCode integers (overrides version_code).",
+                },
+                "track": {"type": "string", "description": "Optional track to assign (internal, alpha, beta, production)."},
+                "status": {"type": "string", "description": "Release status when track is set: draft, inProgress, halted, or completed (default: completed for internal, draft otherwise)."},
+                "release_name": {"type": "string", "description": "Human-readable release name (e.g. 0.1.6 (212))."},
+                "release_notes": {
+                    "type": "array",
+                    "description": "Localized release notes: [{language: 'en-GB', text: '...'}].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "language": {"type": "string"},
+                            "text": {"type": "string"},
+                        },
+                        "required": ["language", "text"],
+                    },
+                },
+                "user_fraction": {"type": "number", "description": "Rollout fraction (0 < x < 1) when status is inProgress."},
+                "changes_not_sent_for_review": {
+                    "type": "boolean",
+                    "description": "Optional; omit by default so Google Play auto-review rules apply.",
+                },
+            },
+            "required": ["package_name", "edit_id"],
         },
     },
     {
@@ -1186,6 +1258,61 @@ def _resolve_bearer_token() -> tuple[str, list[str]]:
     )
 
 
+def _validate_play_upload_url(url: str) -> str:
+    s = str(url or "").strip()
+    parsed = urllib.parse.urlparse(s)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in ALLOWED_UPLOAD_HOSTS
+        or not parsed.path.startswith("/upload/androidpublisher/v3/")
+    ):
+        raise RuntimeError(
+            f"Unexpected Google Play upload Location URL host/path: {parsed.scheme}://{parsed.netloc}{parsed.path}"
+        )
+    return s
+
+
+def _api_request_with_headers(
+    method: str,
+    path: str,
+    *,
+    query: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+    raw_body: bytes | None = None,
+    content_type: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+    base_url: str = API_BASE,
+    timeout: int = 60,
+    token: str | None = None,
+) -> tuple[int, dict[str, str], Any]:
+    if token is None:
+        token, _ = _resolve_bearer_token()
+    url = path if path.startswith("https://") else base_url + (path if path.startswith("/") else "/" + path)
+    if query:
+        filtered = {k: ("true" if v is True else "false" if v is False else str(v)) for k, v in query.items() if v is not None and v != ""}
+        if filtered:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}{urllib.parse.urlencode(filtered)}"
+
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    if extra_headers:
+        headers.update(extra_headers)
+    data: bytes | None = None
+    if raw_body is not None:
+        data = raw_body
+        headers["Content-Type"] = content_type or "application/octet-stream"
+    elif body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = content_type or "application/json"
+
+    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=timeout)
+    raw_headers = getattr(resp, "headers", None)
+    resp_headers = {str(k).lower(): str(v) for k, v in (raw_headers.items() if hasattr(raw_headers, "items") else [])}
+    text = resp.body.decode("utf-8", errors="replace").strip()
+    parsed: Any = {"ok": True, "status": resp.status} if not text else json.loads(text)
+    return resp.status, resp_headers, parsed
+
+
 def _api_request(
     method: str,
     path: str,
@@ -1198,29 +1325,18 @@ def _api_request(
     timeout: int = 60,
     token: str | None = None,
 ) -> Any:
-    if token is None:
-        token, _ = _resolve_bearer_token()
-    url = path if path.startswith("https://") else base_url + (path if path.startswith("/") else "/" + path)
-    if query:
-        filtered = {k: ("true" if v is True else "false" if v is False else str(v)) for k, v in query.items() if v is not None and v != ""}
-        if filtered:
-            sep = "&" if "?" in url else "?"
-            url = f"{url}{sep}{urllib.parse.urlencode(filtered)}"
-
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
-    data: bytes | None = None
-    if raw_body is not None:
-        data = raw_body
-        headers["Content-Type"] = content_type or "application/octet-stream"
-    elif body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = content_type or "application/json"
-
-    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=timeout)
-    text = resp.body.decode("utf-8", errors="replace").strip()
-    if not text:
-        return {"ok": True, "status": resp.status}
-    return json.loads(text)
+    _, _, parsed = _api_request_with_headers(
+        method,
+        path,
+        query=query,
+        body=body,
+        raw_body=raw_body,
+        content_type=content_type,
+        base_url=base_url,
+        timeout=timeout,
+        token=token,
+    )
+    return parsed
 
 
 def _open_edit(package_name: str, token: str) -> str:
@@ -1578,7 +1694,31 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("aab_path is required.")
             aab_path = Path(aab_path_raw).expanduser().resolve()
             if not aab_path.is_file() or aab_path.suffix.lower() != ".aab":
-                raise ValueError(f"aab_path must point to an existing .aab file: {aab_path}")
+                parent = aab_path.parent
+                if parent.is_dir():
+                    try:
+                        existing_aabs = sorted(
+                            (p for p in parent.iterdir() if p.is_file() and p.suffix.lower() == ".aab"),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )[:10]
+                    except OSError:
+                        existing_aabs = []
+                    if existing_aabs:
+                        names = ", ".join(p.name for p in existing_aabs)
+                        raise ValueError(
+                            f"aab_path must point to an existing .aab file: {aab_path}. "
+                            f"Existing .aab files in {parent}: {names}"
+                        )
+                    raise ValueError(
+                        f"aab_path must point to an existing .aab file: {aab_path} "
+                        f"(no .aab files found in {parent})."
+                    )
+                raise ValueError(
+                    f"aab_path must point to an existing .aab file on the Signet Hub host ({platform.system()}): {aab_path} "
+                    "(parent directory does not exist on this host). If the signed .aab lives on a remote laptop/workstation, "
+                    "use create_bundle_upload_session + curl PUT + commit_bundle_edit to upload it directly to Google Play without exposing credentials."
+                )
             aab_bytes = aab_path.read_bytes()
             if len(aab_bytes) < 4 or aab_bytes[:2] != b"PK":
                 raise ValueError("aab_path does not appear to be a valid ZIP/AAB archive.")
@@ -1631,6 +1771,94 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 _delete_edit_quietly(pkg, edit_id, token)
                 raise
+
+        elif name == "create_bundle_upload_session":
+            extra_headers = {"X-Upload-Content-Type": "application/octet-stream"}
+            content_length: int | None = None
+            if args.get("content_length") is not None:
+                content_length = int(args["content_length"])
+                if content_length <= 0:
+                    raise ValueError("content_length must be a positive integer.")
+                extra_headers["X-Upload-Content-Length"] = str(content_length)
+            edit_id = _open_edit(pkg, token)
+            try:
+                http_status, resp_headers, _ = _api_request_with_headers(
+                    "POST",
+                    f"/applications/{pkg_q}/edits/{urllib.parse.quote(edit_id, safe='')}/bundles",
+                    query={"uploadType": "resumable"},
+                    body={},
+                    content_type="application/json; charset=UTF-8",
+                    extra_headers=extra_headers,
+                    base_url=UPLOAD_BASE,
+                    timeout=60,
+                    token=token,
+                )
+                upload_url = resp_headers.get("location", "").strip()
+                if not upload_url:
+                    raise RuntimeError(
+                        f"Google Play resumable upload init returned HTTP {http_status} without a Location URL."
+                    )
+                upload_url = _validate_play_upload_url(upload_url)
+            except Exception:
+                _delete_edit_quietly(pkg, edit_id, token)
+                raise
+            data = {
+                "package_name": pkg,
+                "edit_id": edit_id,
+                "upload_url": upload_url,
+                "content_length": content_length,
+                "next_step": (
+                    f"1) Stream your local signed .aab directly with: "
+                    f"curl -sS -X PUT -H 'Content-Type: application/octet-stream' --upload-file '/abs/path/to/app.aab' '{upload_url}' "
+                    "(no OAuth header required; response JSON contains versionCode). "
+                    f"2) Finalize by calling commit_bundle_edit(package_name='{pkg}', edit_id='{edit_id}', version_code=<versionCode>, track='internal', ...)."
+                ),
+            }
+
+        elif name == "commit_bundle_edit":
+            edit_id = _validate_id(args.get("edit_id"), "edit_id")
+            cnr = _parse_optional_bool(args.get("changes_not_sent_for_review"), "changes_not_sent_for_review")
+            track_raw = str(args.get("track") or "").strip()
+            track = _validate_id(track_raw, "track") if track_raw else ""
+            raw_vcs = args.get("version_codes")
+            version_codes: list[int] = []
+            if isinstance(raw_vcs, list) and raw_vcs:
+                version_codes = [int(v) for v in raw_vcs]
+            elif args.get("version_code") is not None:
+                version_codes = [int(args["version_code"])]
+            release: dict[str, Any] | None = None
+            if track:
+                if not version_codes:
+                    raise ValueError("version_code or version_codes is required when track is set.")
+                default_status = "completed" if track == "internal" else "draft"
+                status = str(args.get("status") or default_status).strip()
+                release = _build_release_object(
+                    version_codes=version_codes,
+                    status=status,
+                    release_name=str(args.get("release_name") or "").strip(),
+                    release_notes=args.get("release_notes"),
+                    user_fraction=args.get("user_fraction"),
+                )
+            track_res = None
+            if track and release is not None:
+                track_res = _api_request(
+                    "PUT",
+                    f"/applications/{pkg_q}/edits/{urllib.parse.quote(edit_id, safe='')}/tracks/{urllib.parse.quote(track, safe='')}",
+                    body={"track": track, "releases": [release]},
+                    token=token,
+                )
+            commit_res = _commit_edit(
+                pkg,
+                edit_id,
+                token,
+                changes_not_sent_for_review=cnr,
+            )
+            data = {
+                "package_name": pkg,
+                "edit_id": edit_id,
+                "track": track_res,
+                "commit": commit_res,
+            }
 
         elif name == "assign_track_release":
             track = _validate_id(args.get("track"), "track")

@@ -28,7 +28,21 @@ from .token_store import (
 DEFAULT_DATA_DIR = Path(os.environ.get("SIGNET_DATA_DIR", str(Path.home() / ".agent-signet")))
 
 
+def _raise_nofile_limit(target: int = 4096) -> None:
+    """Best-effort raise of soft RLIMIT_NOFILE (macOS launchd defaults to 256 FDs)."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft < desired:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+    except Exception:
+        pass
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    _raise_nofile_limit()
     data_dir = Path(args.data_dir).expanduser()
     explicit_judge = None
     if args.judge_provider:
@@ -861,6 +875,7 @@ def _cmd_guard(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir).expanduser()
     cfg_path = data_dir / "guard.json"
     if args.guard_cmd == "serve":
+        _raise_nofile_limit()
         explicit_judge = None
         if args.judge_provider:
             explicit_judge = JudgeConfig.from_parts(provider=args.judge_provider, model=args.judge_model or "")

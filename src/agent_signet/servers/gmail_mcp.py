@@ -9,6 +9,7 @@ encrypted Vault via process env (auto-refreshed by UpstreamManager).
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import io
 import json
@@ -67,7 +68,7 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
-    {"name": "read_message", "description": "Read a specific Gmail message body, headers, and attachment metadata by ID.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "read_message", "description": "Read or get a specific Gmail message body, headers, and attachment metadata by ID (accepts 'id' or 'message_id'; alias: get_message).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string", "description": "Gmail message ID."}, "message_id": {"type": "string", "description": "Optional alias for 'id'."}}, "required": ["id"]}},
     {"name": "list_attachments", "description": "List attachments on a Gmail message with attachment_id, filename, mime_type, size, and part_id.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}}, "required": ["message_id"]}},
     {"name": "get_attachment", "description": "Download a Gmail message attachment by message_id and attachment_id (or filename/part_id). Returns metadata, sha256, standard base64 data (data_base64), and UTF-8 text for text MIME types.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}, "attachment_id": {"type": "string", "description": "Gmail attachment ID from read_message or list_attachments."}, "filename": {"type": "string", "description": "Attachment filename to match if attachment_id is omitted."}, "part_id": {"type": "string", "description": "MIME part ID to match if attachment_id is omitted."}, "max_bytes": {"type": "integer", "description": "Optional safety cap on decoded attachment bytes (default 10485760 = 10 MiB, max 26214400 = 25 MiB)."}}, "required": ["message_id"]}},
     {"name": "list_labels", "description": "List Gmail labels.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
@@ -327,8 +328,11 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             else:
                 items = list(_FETCH_POOL.map(_fetch_msg, msg_stubs))
             data = {"count": len(items), "messages": items}
-        elif name == "read_message":
-            msg_id = urllib.parse.quote(str(args["id"]), safe="")
+        elif name in ("read_message", "get_message"):
+            raw_msg_id = str(args.get("id") or args.get("message_id") or "").strip()
+            if not raw_msg_id:
+                return {"isError": True, "content": [{"type": "text", "text": f"{name} requires a non-empty 'id' (or 'message_id') argument."}]}
+            msg_id = urllib.parse.quote(raw_msg_id, safe="")
             full = _gm_request("GET", f"/messages/{msg_id}", {"format": "full"})
             payload = full.get("payload") or {}
             hdrs = {h["name"].lower(): h["value"] for h in (payload.get("headers") or [])}
@@ -415,7 +419,10 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raw = _build_raw_mime(str(args["to"]), str(args["subject"]), str(args["body"]))
             data = _gm_request("POST", "/messages/send", body={"raw": raw})
         else:
-            return {"isError": True, "content": [{"type": "text", "text": f"Unknown Gmail tool: {name}"}]}
+            known = [str(t["name"]) for t in TOOLS]
+            close = difflib.get_close_matches(name, known, n=3, cutoff=0.5)
+            hint = f" Did you mean: {', '.join(close)}?" if close else f" Available tools: {', '.join(known)}."
+            return {"isError": True, "content": [{"type": "text", "text": f"Unknown Gmail tool: {name}.{hint}"}]}
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=True)}]}
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:400]

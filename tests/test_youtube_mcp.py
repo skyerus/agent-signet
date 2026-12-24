@@ -412,6 +412,42 @@ class TestYouTubeMCP(unittest.TestCase):
             self.assertIn("metrics=views%2CengagedViews%2CcardImpressions", seen_urls[-1])
             self.assertIn("filters=creatorContentType%3D%3Dshorts", seen_urls[-1])
 
+            # get_video_analytics accepts optional `filters` (e.g. insightTrafficSourceType==YT_SEARCH with insightTrafficSourceDetail)
+            res_detail = youtube_mcp._handle_call(
+                "get_video_analytics",
+                {
+                    "video_id": "WrQuXnIM28Y",
+                    "start_date": "2026-12-01",
+                    "end_date": "2026-12-16",
+                    "dimensions": "insightTrafficSourceDetail",
+                    "filters": "insightTrafficSourceType==YT_SEARCH",
+                },
+            )
+            self.assertFalse(res_detail.get("isError", False), res_detail)
+            self.assertIn("dimensions=insightTrafficSourceDetail", seen_urls[-1])
+            self.assertIn("filters=video%3D%3DWrQuXnIM28Y%3BinsightTrafficSourceType%3D%3DYT_SEARCH", seen_urls[-1])
+
+            # Duplicate matching video filter deduplicates; conflicting video filter fails pre-flight
+            res_dup = youtube_mcp._handle_call(
+                "get_video_analytics",
+                {
+                    "video_id": "WrQuXnIM28Y",
+                    "filters": "video==WrQuXnIM28Y;country==US",
+                },
+            )
+            self.assertFalse(res_dup.get("isError", False), res_dup)
+            self.assertIn("filters=video%3D%3DWrQuXnIM28Y%3Bcountry%3D%3DUS", seen_urls[-1])
+
+            res_conflict = youtube_mcp._handle_call(
+                "get_video_analytics",
+                {
+                    "video_id": "WrQuXnIM28Y",
+                    "filters": "video==OtherVid99",
+                },
+            )
+            self.assertTrue(res_conflict.get("isError"))
+            self.assertIn("Conflicting video filter", res_conflict["content"][0]["text"])
+
             # 4. Upstream HTTP 400 fallback appends actionable YouTube Analytics v2 query hints
             res_400 = youtube_mcp._handle_call(
                 "get_channel_analytics",
@@ -430,11 +466,17 @@ class TestYouTubeMCP(unittest.TestCase):
         self.assertIn("creatorContentType==shorts", ch_desc)
         self.assertIn("dimensions='video'", ch_desc)
         self.assertIn("insightTrafficSourceType", ch_desc)
+        self.assertIn("insightTrafficSourceDetail", ch_desc)
+        self.assertIn("stayedToWatch", ch_desc)
         self.assertIn("shortsFeedImpressions", ch_desc)
-        vid_desc = tools_by_name["get_video_analytics"]["description"]
+        vid_tool = tools_by_name["get_video_analytics"]
+        vid_desc = vid_tool["description"]
         self.assertIn("elapsedVideoTimeRatio", vid_desc)
         self.assertIn("insightTrafficSourceType", vid_desc)
+        self.assertIn("insightTrafficSourceDetail", vid_desc)
+        self.assertIn("stayedToWatch", vid_desc)
         self.assertIn("shortsFeedImpressions", vid_desc)
+        self.assertIn("filters", vid_tool["inputSchema"]["properties"])
 
     def test_list_comments_handles_comments_disabled_gracefully_and_preserves_other_403s(self) -> None:
         def fake_request(url, method="GET", headers=None, body=None, timeout=45.0, raise_for_status=False):

@@ -17,6 +17,7 @@ from pathlib import Path
 
 HEADER = "X-Signet-Host"
 MAX_SKEW = 60
+MAX_BODY_READ_SECONDS = 180
 _PROOF = re.compile(r"v1:(\d{10}):([a-f0-9]{32}):([a-f0-9]{64})", re.ASCII)
 _TICKET = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _KEY_CACHE_LOCK = threading.Lock()
@@ -152,15 +153,43 @@ def host_headers(path: str, body: bytes) -> dict[str, str]:
     return {HEADER: f"v1:{stamp}:{nonce}:{_mac(key, path, body, stamp, nonce)}"}
 
 
-def verify_proof(key: bytes, path: str, body: bytes, proof: str) -> tuple[str, int] | None:
-    """Return the nonce and expiry for atomic consumption only after authentication."""
+def verify_proof_detailed(
+    key: bytes,
+    path: str,
+    body: bytes,
+    proof: str,
+    *,
+    now: int | None = None,
+    received_at: int | None = None,
+) -> tuple[tuple[str, int] | None, str]:
+    """Verify host proof and return `((nonce, expires_at), '')` or `(None, reason_code)`.
+
+    When `received_at` (captured when request headers arrived, before reading a
+    potentially large body) is supplied, timestamp skew is checked against
+    `received_at` while bounding total body read duration by `MAX_BODY_READ_SECONDS`,
+    and the nonce expiry extends `MAX_SKEW` beyond completion so slow uploads
+    cannot false-fail skew or weaken replay protection.
+    """
     fields = _PROOF.fullmatch(proof)
     if not fields:
-        return None
+        return None, "malformed_proof"
     timestamp, nonce, signature = fields.groups()
     stamp = int(timestamp)
-    if abs(int(time.time()) - stamp) > MAX_SKEW:
-        return None
+    finish_ts = int(time.time()) if now is None else int(now)
+    check_ts = int(received_at) if received_at is not None else finish_ts
+    skew = check_ts - stamp
+    if abs(skew) > MAX_SKEW:
+        return None, f"expired_or_skew (delta={skew:+d}s, max={MAX_SKEW}s)"
+    if received_at is not None:
+        read_elapsed = finish_ts - check_ts
+        if read_elapsed > MAX_BODY_READ_SECONDS:
+            return None, f"body_read_timeout (read={read_elapsed}s, max={MAX_BODY_READ_SECONDS}s)"
     if not hmac.compare_digest(_mac(key, path, body, stamp, nonce), signature):
-        return None
-    return nonce, stamp + MAX_SKEW
+        return None, "invalid_signature"
+    return (nonce, max(stamp + MAX_SKEW, finish_ts + MAX_SKEW)), ""
+
+
+def verify_proof(key: bytes, path: str, body: bytes, proof: str) -> tuple[str, int] | None:
+    """Return the nonce and expiry for atomic consumption only after authentication."""
+    parsed, _ = verify_proof_detailed(key, path, body, proof)
+    return parsed

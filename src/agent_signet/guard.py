@@ -26,6 +26,7 @@ import os
 import queue
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.request
@@ -367,10 +368,45 @@ def _path_candidates(path_str: str) -> tuple[str, ...]:
     return tuple(cands)
 
 
+_CMD_TOKEN_FILE_PATH_RE = re.compile(
+    r"""(?:^|[\s"'=<>;&|(])(?:[^\s"'=<>;&|()]*[/~][^\s"'=<>;&|()]*\.token)(?=$|[\s"'/;&|)<>,:])"""
+)
+_CMD_DOT_TOKEN_FILE_RE = re.compile(
+    r"""(?:^|[\s=<>;&|(/(~])\.token(?=$|[\s"'/;&|)<>,:])"""
+)
+_CMD_TOKEN_FILE_OP_RE = re.compile(
+    r"""(?:(?:^|[;&|]\s*)(?:cat|head|tail|less|more|cp|mv|rm|scp|rsync|curl|base64|xxd|od|strings|chmod|chown|ln|tee|wc|file|stat|ls|pbcopy|xclip)\b[^;&|\n]*?|[<>]\s*)(?:^|[\s"'=<>])(?:\.token|[A-Za-z0-9._-]+\.token)(?=$|[\s"'/;&|)<>,:])"""
+)
+_CMD_TOKEN_CODE_OPEN_RE = re.compile(
+    r"""\b(?:open|Path|readFileSync|readFile)\s*\(\s*["'][^"']*\.token["']"""
+)
+
+
+def _command_references_protected_path(cmd: str) -> str | None:
+    """Return the matched protected path pattern if `cmd` references a protected file path."""
+    for pat_str in PROTECTED_PATH_PATTERNS:
+        if pat_str == ".token":
+            if (
+                _CMD_TOKEN_FILE_PATH_RE.search(cmd)
+                or _CMD_DOT_TOKEN_FILE_RE.search(cmd)
+                or _CMD_TOKEN_FILE_OP_RE.search(cmd)
+                or _CMD_TOKEN_CODE_OPEN_RE.search(cmd)
+            ):
+                return pat_str
+            continue
+        if pat_str in cmd:
+            return pat_str
+    return None
+
+
 def _is_protected_path(path_str: str) -> bool:
     for cand in _path_candidates(path_str):
         norm = cand.replace("\\", "/")
         for pat in PROTECTED_PATH_PATTERNS:
+            if pat == ".token":
+                if norm.endswith(".token") or "/.token" in norm or ".token/" in norm:
+                    return True
+                continue
             if pat in norm or norm.endswith(pat.rstrip("/")):
                 return True
     return False
@@ -896,14 +932,33 @@ class LocalGuardEngine:
     def _resolve_hub_telemetry_config(
         persisted: dict[str, Any], *, hub_url: str = "", hub_token: str = ""
     ) -> tuple[str, str]:
+        explicit_url = (hub_url or str(persisted.get("telemetry_hub_url") or "")).strip()
+        explicit_tok = hub_token.strip()
+        persisted_tok_cfg = bool(
+            persisted.get("telemetry_token_keychain") or persisted.get("telemetry_token_file")
+        )
+        # Honor SIGNET_DISABLE_TELEMETRY=1 and never forward synthetic test blocks to a live Hub
+        # via ambient host credentials unless forwarding was explicitly configured by caller/config.
+        if not (explicit_url and (explicit_tok or persisted_tok_cfg)):
+            if os.environ.get("SIGNET_DISABLE_TELEMETRY") == "1":
+                return "", ""
+            if ("unittest" in sys.modules or "pytest" in sys.modules) and not (
+                explicit_url or explicit_tok or persisted_tok_cfg
+            ):
+                return "", ""
+
         url = (
-            hub_url
-            or str(persisted.get("telemetry_hub_url") or "")
+            explicit_url
             or os.environ.get("SIGNET_URL")
             or os.environ.get("SIGNET_HUB_URL")
             or ""
         ).strip()
-        tok = hub_token.strip()
+        # Require an explicit Hub URL or Guard telemetry token setting rather than inventing
+        # http://127.0.0.1:8787 solely from unrelated ambient host token env vars.
+        if not url and not explicit_tok and not persisted_tok_cfg:
+            return "", ""
+
+        tok = explicit_tok
         if not tok:
             env = dict(os.environ)
             if persisted.get("telemetry_token_keychain") and not env.get("SIGNET_TOKEN_KEYCHAIN"):
@@ -1051,13 +1106,13 @@ class LocalGuardEngine:
                         "stage": "hard_rail",
                         "reason": "Potentially destructive or privileged shell command requires explicit confirmation.",
                     }
-            for pat_str in PROTECTED_PATH_PATTERNS:
-                if pat_str in cmd:
-                    return {
-                        "decision": "ask",
-                        "stage": "hard_rail",
-                        "reason": f"Command references protected path ({pat_str}); requires explicit confirmation.",
-                    }
+            matched_pat = _command_references_protected_path(cmd)
+            if matched_pat is not None:
+                return {
+                    "decision": "ask",
+                    "stage": "hard_rail",
+                    "reason": f"Command references protected path ({matched_pat}); requires explicit confirmation.",
+                }
             # Remote SSH/SCP/deploy commands ALWAYS go to Stage B even if BypassSandbox is omitted
             if _is_remote_command(cmd):
                 return None

@@ -527,7 +527,7 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
                 "Authorization": f"Bearer {token}",
                 **_host_headers_for_profile(endpoint[len(hub_url):], data),
             },
-            timeout=30.0,
+            timeout=55.0,
         )
     except Exception as exc:
         return {"action": "block", "message": f"Agent Signet alignment check failed closed: {exc}"}

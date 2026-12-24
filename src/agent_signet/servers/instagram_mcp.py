@@ -580,6 +580,43 @@ def _token_fingerprint(token: str, api_base: str) -> str:
     return hashlib.sha256(f"{api_base}|{token}".encode("utf-8")).hexdigest()[:24]
 
 
+_TRANSIENT_GRAPH_STATUS_CODES = frozenset({500, 502, 503, 504})
+_TRANSIENT_GRAPH_ERROR_CODES = frozenset({1, 2})
+_GRAPH_RETRY_BASE_SECONDS = 1.0
+_PUBLISH_RETRY_BASE_SECONDS = 2.0
+
+
+class InstagramAPIError(RuntimeError):
+    """Structured Meta / Instagram Graph API error carrying HTTP status and transience metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int = 0,
+        code: Any = None,
+        subcode: Any = None,
+        is_transient: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.subcode = subcode
+        self.is_transient = is_transient
+
+
+def _is_transient_graph_error(status: int, err_obj: dict[str, Any]) -> bool:
+    if err_obj.get("is_transient") is True:
+        return True
+    if status in _TRANSIENT_GRAPH_STATUS_CODES or status >= 500:
+        return True
+    code = err_obj.get("code")
+    subcode = err_obj.get("error_subcode")
+    if code in _TRANSIENT_GRAPH_ERROR_CODES and subcode == 99:
+        return True
+    return False
+
+
 def _graph_request(
     method: str,
     path: str,
@@ -591,7 +628,10 @@ def _graph_request(
     form_body: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
     timeout: float = 45.0,
+    max_retries: int | None = None,
 ) -> dict[str, Any]:
+    method_u = method.upper()
+    retries = (2 if method_u == "GET" else 0) if max_retries is None else max(0, int(max_retries))
     clean_path = path if path.startswith("/") else "/" + path
     url = f"{api_base}/{api_version}{clean_path}"
     params: dict[str, str] = {}
@@ -625,32 +665,106 @@ def _graph_request(
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         body_bytes = urllib.parse.urlencode(encoded_fields).encode("utf-8")
 
-    resp = _HTTP_POOL.request(
-        url,
-        method=method.upper(),
-        headers=headers,
-        body=body_bytes,
-        timeout=timeout,
-        raise_for_status=False,
-    )
-    raw = resp.body.decode("utf-8", errors="replace").strip()
-    try:
-        parsed: Any = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        parsed = {"raw": raw[:800]}
+    for attempt in range(retries + 1):
+        resp = _HTTP_POOL.request(
+            url,
+            method=method_u,
+            headers=headers,
+            body=body_bytes,
+            timeout=timeout,
+            raise_for_status=False,
+        )
+        raw = resp.body.decode("utf-8", errors="replace").strip()
+        try:
+            parsed: Any = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": raw[:800]}
 
-    if resp.status >= 400 or (isinstance(parsed, dict) and isinstance(parsed.get("error"), dict)):
-        err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
-        msg = str(err_obj.get("message") or raw[:600] or f"HTTP {resp.status}")
-        code = err_obj.get("code")
-        subcode = err_obj.get("error_subcode")
-        user_msg = err_obj.get("error_user_msg")
-        extra = f" (code={code}" + (f", subcode={subcode}" if subcode else "") + ")" if code is not None else ""
-        if user_msg and str(user_msg) not in msg:
-            msg = f"{msg} — {user_msg}"
-        raise RuntimeError(f"Instagram Graph API HTTP {resp.status}{extra}: {msg}")
+        if resp.status >= 400 or (isinstance(parsed, dict) and isinstance(parsed.get("error"), dict)):
+            err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
+            msg = str(err_obj.get("message") or raw[:600] or f"HTTP {resp.status}")
+            code = err_obj.get("code")
+            subcode = err_obj.get("error_subcode")
+            user_msg = err_obj.get("error_user_msg")
+            transient = _is_transient_graph_error(resp.status, err_obj)
+            extra = f" (code={code}" + (f", subcode={subcode}" if subcode else "") + ")" if code is not None else ""
+            if user_msg and str(user_msg) not in msg:
+                msg = f"{msg} — {user_msg}"
+            if transient and attempt < retries:
+                time.sleep(_GRAPH_RETRY_BASE_SECONDS * (2**attempt))
+                continue
+            raise InstagramAPIError(
+                f"Instagram Graph API HTTP {resp.status}{extra}: {msg}",
+                status=resp.status,
+                code=code,
+                subcode=subcode,
+                is_transient=transient,
+            )
 
-    return parsed if isinstance(parsed, dict) else {"data": parsed}
+        return parsed if isinstance(parsed, dict) else {"data": parsed}
+    raise InstagramAPIError("Instagram Graph API request failed after retries.", is_transient=True)
+
+
+def _publish_container_with_retry(
+    ig_uid: str,
+    creation_id: str,
+    *,
+    token: str,
+    api_base: str,
+    api_version: str,
+    max_retries: int = 2,
+) -> dict[str, Any]:
+    """Publish a FINISHED container with idempotent backoff retry on transient Meta 5xx / code=1 errors."""
+    last_exc: InstagramAPIError | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return _graph_request(
+                "POST",
+                f"/{ig_uid}/media_publish",
+                token=token,
+                api_base=api_base,
+                api_version=api_version,
+                form_body={"creation_id": creation_id},
+                max_retries=0,
+            )
+        except InstagramAPIError as exc:
+            if not exc.is_transient:
+                raise
+            last_exc = exc
+            # Before retrying media_publish, verify container status so we never double-publish
+            # if Meta committed the publish before returning an HTTP 500.
+            try:
+                st = _graph_request(
+                    "GET",
+                    f"/{creation_id}",
+                    token=token,
+                    api_base=api_base,
+                    api_version=api_version,
+                    query={"fields": "id,status_code,status"},
+                    max_retries=1,
+                )
+                scode = str(st.get("status_code") or "").upper()
+                if scode == "PUBLISHED":
+                    return {"id": "", "already_published": True, "container_status": scode}
+                if scode in {"ERROR", "EXPIRED"}:
+                    raise RuntimeError(f"Instagram container {creation_id} failed during publish: {st}") from exc
+            except InstagramAPIError:
+                pass
+            if attempt < max_retries:
+                time.sleep(_PUBLISH_RETRY_BASE_SECONDS * (2**attempt))
+                continue
+            break
+
+    assert last_exc is not None
+    raise InstagramAPIError(
+        f"{last_exc} [retryable=True; container creation_id={creation_id} was preserved — "
+        f"check get_container_status(creation_id='{creation_id}') and retry "
+        f"publish_media_container(creation_id='{creation_id}') without re-uploading]",
+        status=last_exc.status,
+        code=last_exc.code,
+        subcode=last_exc.subcode,
+        is_transient=True,
+    ) from last_exc
 
 
 def _resolve_ig_user_id(
@@ -1126,13 +1240,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 api_base=api_base,
                 api_version=api_version,
             )
-            published = _graph_request(
-                "POST",
-                f"/{ig_uid}/media_publish",
+            published = _publish_container_with_retry(
+                ig_uid,
+                creation_id,
                 token=token,
                 api_base=api_base,
                 api_version=api_version,
-                form_body={"creation_id": creation_id},
             )
             media_id = str(published.get("id") or "")
             permalink = ""
@@ -1155,6 +1268,9 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "id": media_id,
                 "permalink": permalink,
             }
+            if published.get("already_published"):
+                data["already_published"] = True
+                data["status_code"] = published.get("container_status") or "PUBLISHED"
 
         elif name == "publish_reel":
             video_url = str(args.get("video_url") or "").strip()
@@ -1192,14 +1308,28 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             last_status: dict[str, Any] = {}
             status_code = ""
             while True:
-                last_status = _graph_request(
-                    "GET",
-                    f"/{creation_id}",
-                    token=token,
-                    api_base=api_base,
-                    api_version=api_version,
-                    query={"fields": "id,status_code,status"},
-                )
+                try:
+                    last_status = _graph_request(
+                        "GET",
+                        f"/{creation_id}",
+                        token=token,
+                        api_base=api_base,
+                        api_version=api_version,
+                        query={"fields": "id,status_code,status"},
+                    )
+                except InstagramAPIError as exc:
+                    if exc.is_transient and time.monotonic() < deadline:
+                        time.sleep(poll_interval)
+                        continue
+                    raise InstagramAPIError(
+                        f"{exc} [retryable=True; container creation_id={creation_id} — "
+                        f"continue polling with get_container_status(creation_id='{creation_id}') "
+                        f"and publish with publish_media_container(creation_id='{creation_id}')]",
+                        status=exc.status,
+                        code=exc.code,
+                        subcode=exc.subcode,
+                        is_transient=exc.is_transient,
+                    ) from exc
                 status_code = str(last_status.get("status_code") or "").upper()
                 if status_code in {"FINISHED", "PUBLISHED"}:
                     break
@@ -1225,14 +1355,16 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 if upload_result is not None:
                     data["upload"] = upload_result
             else:
-                published = _graph_request(
-                    "POST",
-                    f"/{ig_uid}/media_publish",
-                    token=token,
-                    api_base=api_base,
-                    api_version=api_version,
-                    form_body={"creation_id": creation_id},
-                )
+                if status_code == "PUBLISHED":
+                    published = {"id": "", "already_published": True, "container_status": status_code}
+                else:
+                    published = _publish_container_with_retry(
+                        ig_uid,
+                        creation_id,
+                        token=token,
+                        api_base=api_base,
+                        api_version=api_version,
+                    )
                 media_id = str(published.get("id") or "")
                 permalink = ""
                 if media_id:
@@ -1254,8 +1386,10 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     "creation_id": creation_id,
                     "id": media_id,
                     "permalink": permalink,
-                    "status_code": status_code,
+                    "status_code": str(published.get("container_status") or status_code),
                 }
+                if published.get("already_published"):
+                    data["already_published"] = True
                 if upload_result is not None:
                     data["upload"] = upload_result
 

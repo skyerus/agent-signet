@@ -272,9 +272,11 @@ class TestGooglePlayMCP(unittest.TestCase):
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "signet-google-play")
         tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
         self.assertIn("upload_bundle", tool_names)
+        self.assertIn("create_bundle_upload_session", tool_names)
+        self.assertIn("commit_bundle_edit", tool_names)
         self.assertIn("upsert_subscription", tool_names)
         self.assertIn("convert_region_prices", tool_names)
-        self.assertEqual(len(tool_names), 22)
+        self.assertEqual(len(tool_names), 24)
 
     def test_update_app_details_omits_changes_not_sent_for_review_by_default(self) -> None:
         commit_urls: list[str] = []

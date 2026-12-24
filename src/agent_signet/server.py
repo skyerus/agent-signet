@@ -48,7 +48,7 @@ from .drive_downloads import (
 from .escalations import EscalationManager
 from .feedback import AgentRateLimiter, build_patterns_digest, summarize_telemetry
 from .guard import PriorDenialMemory, format_prior_denials_for_prompt
-from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof
+from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof, verify_proof_detailed
 from .leases import CronRunCounter, ExecutionContextStore, ImageBlobCache, LeaseStore
 from .ledger import ConversationLedger, compute_snapshot_alignment
 from .oauth_onboarding import (
@@ -431,9 +431,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
         def _read_evaluation(self, path: str, agent_id: str) -> tuple[dict[str, Any], str] | None:
             """Authenticate the raw body before accepting any assistant-supplied context."""
+            received_at = int(time.time())
             try:
                 length = int(self.headers.get("Content-Length") or "0")
+                if length < 0:
+                    raise ValueError("Negative Content-Length")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
+                if length > 0 and len(raw) != length:
+                    raise ValueError(f"Truncated evaluation body ({len(raw)}/{length} bytes)")
                 body = json.loads(raw.decode("utf-8"))
                 if not isinstance(body, dict):
                     raise ValueError("Expected a JSON object")
@@ -443,11 +448,36 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             proofs = self.headers.get_all(HOST_PROOF_HEADER) or []
             if not proofs:
                 return body, ""
+            if len(proofs) != 1:
+                self._reject_intent(
+                    agent_id,
+                    path,
+                    f"Invalid, expired or reused host proof (duplicate_header={len(proofs)}).",
+                )
+                return None
             key = ctx.host_key_for_bearer(self._bearer_token())
-            proof = verify_proof(key, path, raw, proofs[0]) if len(proofs) == 1 else None
-            if proof and ctx.store.claim_host_nonce(*proof):
+            proof, proof_err = verify_proof_detailed(
+                key,
+                path,
+                raw,
+                proofs[0],
+                now=int(time.time()),
+                received_at=received_at,
+            )
+            if proof is None:
+                self._reject_intent(
+                    agent_id,
+                    path,
+                    f"Invalid, expired or reused host proof ({proof_err}, body={len(raw)}B).",
+                )
+                return None
+            if ctx.store.claim_host_nonce(*proof):
                 return body, proof[0]
-            self._reject_intent(agent_id, path, "Invalid, expired or reused host proof.")
+            self._reject_intent(
+                agent_id,
+                path,
+                f"Invalid, expired or reused host proof (reused_nonce, body={len(raw)}B).",
+            )
             return None
 
         def _reject_intent(self, agent_id: str, target: str, reason: str) -> None:
