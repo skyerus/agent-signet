@@ -60,18 +60,36 @@ def _post_signed(hub_url: str, path: str, token: str, payload: dict[str, Any]) -
     from agent_signet.host_auth import host_headers
 
     data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
-    req = urllib.request.Request(
-        hub_url.rstrip("/") + path,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            **host_headers(path, data),
-        },
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    timeout = 35 if len(data) > 256_000 else 10
+    url = hub_url.rstrip("/") + path
+
+    def _send_once() -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                **host_headers(path, data),
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    res = _send_once()
+    if (
+        isinstance(res, dict)
+        and res.get("decision") == "deny"
+        and res.get("tier") == "unverified_intent"
+    ):
+        reason_low = str(res.get("reason") or "").lower()
+        # Retry once with a freshly minted timestamp+nonce ONLY for explicit
+        # transient skew/timeout rejections (never retry permanent invalid_signature
+        # or reused_nonce, and never reuse the previous proof header).
+        if "expired_or_skew" in reason_low or "body_read_timeout" in reason_low:
+            res = _send_once()
+    return res
 
 
 def _extract_envelope(text: str) -> str:
