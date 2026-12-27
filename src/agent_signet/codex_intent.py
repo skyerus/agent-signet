@@ -28,6 +28,11 @@ from .audio import (
     load_and_prepare_audio_item,
 )
 from .host_auth import has_host_key
+from .t3_lineage import (
+    is_t3_agent_sender_message,
+    merge_parent_and_child_context,
+    resolve_t3_delegated_context,
+)
 
 _ROLLOUT_CACHE_LOCK = threading.Lock()
 _ROLLOUT_CACHE: dict[tuple[str, str], tuple[str, tuple[int, int, int, int, bytes], Path]] = {}
@@ -45,6 +50,32 @@ _ANCHOR_FIRST_MESSAGES = 4
 _MAX_CODEX_AUDIO_REFS = 8
 _MAX_CODEX_INLINE_AUDIO = 4
 _MAX_PROPOSAL_CHARS = 1600
+_DATA_IMAGE_URL_RE = re.compile(r"^data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+_MAX_CODEX_INLINE_IMAGE_B64 = 4 * 1024 * 1024
+
+
+def _extract_codex_inline_images(content: Any) -> list[dict[str, str]]:
+    if not isinstance(content, list):
+        return []
+    images: list[dict[str, str]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type") or "").lower()
+        if itype not in ("image", "input_image"):
+            continue
+        raw_url = item.get("image_url") or item.get("url")
+        if isinstance(raw_url, dict):
+            raw_url = raw_url.get("url")
+        if not isinstance(raw_url, str):
+            continue
+        m = _DATA_IMAGE_URL_RE.match(raw_url.strip())
+        if not m:
+            continue
+        b64 = re.sub(r"\s+", "", m.group(2))
+        if b64 and len(b64) <= _MAX_CODEX_INLINE_IMAGE_B64:
+            images.append({"mime_type": m.group(1).lower(), "data": b64})
+    return images
 
 
 def _is_synthetic_delegated_wakeup(text: str) -> bool:
@@ -354,9 +385,10 @@ def _extract_codex_turn(
                 if not turn_audios and prompt:
                     turn_audios = extract_t3_audio_attachments(prompt)
 
-                # Synthetic delegated-task wakeups must not pollute verified human history, evict
-                # earlier voice notes, or overwrite the preceding assistant proposal.
-                if not turn_audios and _is_synthetic_delegated_wakeup(prompt):
+                # Synthetic delegated-task wakeups and T3 agent-authored inter-thread prompts must
+                # never pollute verified human history, evict earlier voice notes, or overwrite
+                # the preceding assistant proposal.
+                if is_t3_agent_sender_message(prompt) or (not turn_audios and _is_synthetic_delegated_wakeup(prompt)):
                     if active == turn:
                         if pending or not history:
                             return [], [], ""
@@ -509,6 +541,305 @@ def _prepare_codex_audio_fields(
     return inline_audio, audio_refs, audio_positions
 
 
+def _verify_codex_subagent_turn(
+    path: Path,
+    session: str,
+    turn: str,
+    item_id: str,
+    call_id: str,
+    code: str,
+) -> tuple[bool, list[str], list[dict[str, Any]], str]:
+    """
+    Verify that a T3-delegated Codex subagent rollout (`thread_source == 'subagent'`) has an
+    active, still-open pending Signet tool call `(turn, item_id, call_id, code)`. Also returns
+    any genuine non-agent direct human turns recorded in the child rollout.
+    """
+    history: list[tuple[str, list[dict[str, Any]]]] = []
+    current_assistant = ""
+    last_assistant_before_latest_user = ""
+    active = ""
+    have_turn_input = False
+    pending = ""
+    pending_is_exec = False
+    pending_cell_id = ""
+    pending_wait_calls: set[str] = set()
+
+    with path.open("rb") as stream:
+        first = json.loads(stream.readline())
+        source = first["payload"]
+        if (
+            first.get("type") != "session_meta"
+            or source.get("id") != session
+            or source.get("thread_source") != "subagent"
+        ):
+            return False, [], [], ""
+        sess_src = source.get("source")
+        if isinstance(sess_src, dict):
+            return False, [], [], ""
+        if str(sess_src or "").strip().lower() == "exec":
+            return False, [], [], ""
+
+        for line in stream:
+            head = line[:260]
+            if b'"turn_context"' in head:
+                pass
+            elif b'"event_msg"' in head:
+                if (
+                    b'"task_started"' not in head
+                    and b'"task_complete"' not in head
+                    and b'"turn_aborted"' not in head
+                    and b'"item_completed"' not in head
+                ):
+                    continue
+            elif b'"response_item"' in head:
+                if active != turn:
+                    continue
+                if b'"function_call"' not in head and b'"custom_tool_call"' not in head:
+                    if not (pending and (b'"function_call_output"' in head or b'"custom_tool_call_output"' in head)):
+                        continue
+            else:
+                continue
+
+            rec = json.loads(line)
+            kind, data = rec["type"], rec["payload"]
+            event = data.get("type")
+            if kind == "turn_context" or (kind == "event_msg" and event == "task_started"):
+                active = data.get("turn_id")
+                if active != turn:
+                    have_turn_input = False
+                    pending = ""
+                    pending_is_exec = False
+                    pending_cell_id = ""
+                    pending_wait_calls.clear()
+            elif kind == "event_msg" and event in ("task_complete", "turn_aborted"):
+                active, have_turn_input, pending = "", False, ""
+                pending_is_exec = False
+                pending_cell_id = ""
+                pending_wait_calls.clear()
+            elif kind == "event_msg" and event == "item_completed":
+                item = data.get("item", {})
+                if data.get("thread_id") != session or data.get("turn_id") != active:
+                    continue
+                item_type = item.get("type")
+                if item_type == "McpToolCall" and active == turn and item.get("id") == call_id:
+                    return False, [], [], ""
+                if item_type == "AgentMessage":
+                    agent_text = _extract_agent_message_text(item.get("content"))
+                    if agent_text:
+                        current_assistant = agent_text[: max(_MAX_PROPOSAL_CHARS, 2000)]
+                    continue
+                if item_type != "UserMessage":
+                    continue
+                content = item.get("content")
+                if not isinstance(content, list):
+                    continue
+                prompt = "\n".join(
+                    v["text"]
+                    for v in content
+                    if isinstance(v, dict) and v.get("type") == "text" and isinstance(v.get("text"), str)
+                ).strip()
+                turn_audios = extract_structured_audio_blocks(content)
+                if not turn_audios and prompt:
+                    turn_audios = extract_t3_audio_attachments(prompt)
+                if is_t3_agent_sender_message(prompt) or (not turn_audios and _is_synthetic_delegated_wakeup(prompt)):
+                    if active == turn:
+                        if pending:
+                            return False, [], [], ""
+                        have_turn_input = True
+                    continue
+                if not prompt and turn_audios:
+                    prompt = "[Voice attachment]"
+                if active == turn:
+                    if pending or not prompt:
+                        return False, [], [], ""
+                    have_turn_input = True
+                if prompt:
+                    if current_assistant:
+                        last_assistant_before_latest_user = current_assistant
+                        current_assistant = ""
+                    history.append((prompt, turn_audios))
+            elif kind == "response_item" and active == turn:
+                if data.get("id") == item_id and have_turn_input:
+                    if pending:
+                        return False, [], [], ""
+                    if event == "custom_tool_call" and data.get("name") == "exec" and call_id.startswith("exec-"):
+                        if isinstance(data.get("call_id"), str) and data["call_id"]:
+                            pending = data["call_id"]
+                            pending_is_exec = True
+                            pending_cell_id = ""
+                            pending_wait_calls.clear()
+                    elif (
+                        event == "function_call"
+                        and data.get("call_id") == call_id
+                        and data.get("name") == "mcp__agent-signet__signet_execute"
+                        and isinstance(data.get("arguments"), str)
+                        and json.loads(data["arguments"]).get("code") == code
+                    ):
+                        pending = data["call_id"]
+                        pending_is_exec = False
+                        pending_cell_id = ""
+                        pending_wait_calls.clear()
+                elif pending_cell_id and event == "function_call" and data.get("name") == "wait":
+                    wait_cid = _wait_cell_id(data.get("arguments"))
+                    if wait_cid is None:
+                        return False, [], [], ""
+                    if wait_cid == pending_cell_id:
+                        wcall = data.get("call_id")
+                        if not isinstance(wcall, str) or not wcall:
+                            return False, [], [], ""
+                        pending_wait_calls.add(wcall)
+                if pending and event == "custom_tool_call_output" and data.get("call_id") == pending:
+                    if pending_is_exec and not pending_cell_id:
+                        running_cid = _running_cell_id(data.get("output"))
+                        if running_cid:
+                            pending_cell_id = running_cid
+                            continue
+                    return False, [], [], ""
+                if pending and event == "function_call_output":
+                    out_call_id = data.get("call_id")
+                    if not pending_is_exec and out_call_id == pending:
+                        return False, [], [], ""
+                    if pending_cell_id and out_call_id in pending_wait_calls:
+                        pending_wait_calls.discard(out_call_id)
+                        if _running_cell_id(data.get("output")) != pending_cell_id:
+                            return False, [], [], ""
+
+    if not (active == turn and have_turn_input and pending):
+        return False, [], [], ""
+    messages = [txt for txt, _ in history]
+    positioned_audios: list[dict[str, Any]] = []
+    for idx, (_, auds) in enumerate(history):
+        for aud in auds:
+            positioned_audios.append({**aud, "message_index": idx})
+    cleaned_proposal = last_assistant_before_latest_user.strip()
+    if len(cleaned_proposal) > _MAX_PROPOSAL_CHARS:
+        cleaned_proposal = cleaned_proposal[:_MAX_PROPOSAL_CHARS] + "\n...[truncated]"
+    return True, messages, positioned_audios, cleaned_proposal
+
+
+def extract_codex_human_context(
+    session: str,
+    *,
+    codex_home: Path | None = None,
+    max_messages: int = _MAX_HISTORY_MESSAGES,
+    anchor_first: int = _ANCHOR_FIRST_MESSAGES,
+    max_images: int = 3,
+    max_audio: int = _MAX_CODEX_AUDIO_REFS,
+    max_proposal_chars: int = _MAX_PROPOSAL_CHARS,
+) -> tuple[list[str], list[dict[str, Any]], str]:
+    """
+    Extract verified human messages, human audio/images, and preceding assistant proposal from an
+    interactive root Codex rollout (never requiring an active Signet MCP call on the parent).
+    """
+    try:
+        base_home = codex_home if codex_home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        root = base_home.expanduser().resolve(strict=True) / "sessions"
+    except OSError:
+        return [], [], ""
+    path = _rollout(root, session)
+    if path is None:
+        return [], [], ""
+
+    history: list[tuple[str, list[dict[str, Any]]]] = []
+    image_items: list[dict[str, str]] = []
+    current_assistant = ""
+    last_assistant_before_latest_user = ""
+
+    try:
+        with path.open("rb") as stream:
+            first_line = stream.readline()
+            if not first_line:
+                return [], [], ""
+            first = json.loads(first_line)
+            source = first.get("payload")
+            if (
+                first.get("type") != "session_meta"
+                or not isinstance(source, dict)
+                or source.get("id") != session
+                or not _is_interactive_codex_source(source, allow_exec=False, root=root)
+            ):
+                return [], [], ""
+            for line in stream:
+                head = line[:260]
+                if b'"event_msg"' not in head or b'"item_completed"' not in head:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("type") != "event_msg":
+                    continue
+                data = rec.get("payload")
+                if not isinstance(data, dict) or data.get("type") != "item_completed":
+                    continue
+                if data.get("thread_id") != session:
+                    continue
+                item = data.get("item")
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type == "AgentMessage":
+                    agent_text = _extract_agent_message_text(item.get("content"))
+                    if agent_text:
+                        current_assistant = agent_text[: max(max_proposal_chars, 2000)]
+                    continue
+                if item_type != "UserMessage":
+                    continue
+                content = item.get("content")
+                if not isinstance(content, list):
+                    continue
+                prompt = "\n".join(
+                    v["text"]
+                    for v in content
+                    if isinstance(v, dict) and v.get("type") == "text" and isinstance(v.get("text"), str)
+                ).strip()
+                turn_audios = extract_structured_audio_blocks(content)
+                if not turn_audios and prompt:
+                    turn_audios = extract_t3_audio_attachments(prompt)
+                turn_images = _extract_codex_inline_images(content)
+                if is_t3_agent_sender_message(prompt) or (
+                    not turn_audios and not turn_images and _is_synthetic_delegated_wakeup(prompt)
+                ):
+                    continue
+                if not prompt and turn_audios:
+                    prompt = "[Voice attachment]"
+                elif not prompt and turn_images:
+                    prompt = "[Image attachment]"
+                if not prompt:
+                    continue
+                if current_assistant:
+                    last_assistant_before_latest_user = current_assistant
+                    current_assistant = ""
+                history.append((prompt, turn_audios))
+                if turn_images:
+                    image_items.extend(turn_images)
+    except (OSError, ValueError, TypeError, KeyError):
+        return [], [], ""
+
+    if not history:
+        return [], [], ""
+
+    if len(history) > max_messages:
+        tail_count = max(1, max_messages - anchor_first)
+        eff_anchor = max(0, max_messages - tail_count)
+        compacted = history[:eff_anchor] + history[-tail_count:]
+    else:
+        compacted = history
+    messages = [txt for txt, _ in compacted]
+    positioned_audios: list[dict[str, Any]] = []
+    for idx, (_, auds) in enumerate(compacted):
+        for aud in auds:
+            positioned_audios.append({**aud, "message_index": idx})
+    cleaned_proposal = last_assistant_before_latest_user.strip()
+    if len(cleaned_proposal) > max_proposal_chars:
+        cleaned_proposal = cleaned_proposal[:max_proposal_chars] + "\n...[truncated]"
+    media_items: list[dict[str, Any]] = (
+        (image_items[-max_images:] if max_images > 0 else [])
+        + (positioned_audios[-max_audio:] if max_audio > 0 else [])
+    )
+    return messages, media_items, cleaned_proposal
+
+
 def codex_registration(
     meta: dict[str, Any],
     code: str,
@@ -518,30 +849,76 @@ def codex_registration(
     """Called only by the protected bridge, with protocol metadata outside tool arguments."""
     if not has_host_key():
         return None
+    inline_images: list[dict[str, str]] = []
     try:
         turn_meta = meta["x-codex-turn-metadata"]
         session, turn = meta["threadId"], turn_meta["turn_id"]
         item, call = meta["itemId"], meta["callId"]
         if not all(isinstance(v, str) and 0 < len(v) <= 160 for v in (session, turn, item, call)):
             return None
+        thread_source = turn_meta["thread_source"]
         if (
             meta["sessionId"] != session
             or turn_meta["session_id"] != session
             or turn_meta["thread_id"] != session
-            or turn_meta["thread_source"] != "user"
+            or thread_source not in ("user", "subagent")
         ):
             return None
-        root = (
-            Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve(strict=True)
-            / "sessions"
-        )
+        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve(strict=True)
+        root = codex_home / "sessions"
         path = _rollout(root, session)
         if path is None:
             return None
-        allow_exec = os.environ.get("SIGNET_ALLOW_CODEX_EXEC", "").strip() == "1"
-        messages, audio_items, preceding_proposal = _extract_codex_turn(
-            path, session, turn, item, call, code, allow_exec=allow_exec, root=root
-        )
+
+        if thread_source == "subagent":
+            ok, child_msgs, child_audios, child_proposal = _verify_codex_subagent_turn(
+                path, session, turn, item, call, code
+            )
+            if not ok:
+                return None
+            delegated = resolve_t3_delegated_context(
+                driver="codex",
+                native_session_id=session,
+                codex_home=codex_home,
+                max_messages=_MAX_HISTORY_MESSAGES,
+                anchor_first=_ANCHOR_FIRST_MESSAGES,
+                max_images=2,
+                max_audio=_MAX_CODEX_AUDIO_REFS,
+                max_proposal_chars=_MAX_PROPOSAL_CHARS,
+            )
+            if delegated is None:
+                return None
+            _, root_msgs, root_media, root_proposal = delegated
+            messages, merged_media, preceding_proposal = merge_parent_and_child_context(
+                root_msgs,
+                root_media,
+                root_proposal,
+                child_msgs,
+                child_audios,
+                child_proposal,
+                max_messages=_MAX_HISTORY_MESSAGES,
+                anchor_first=_ANCHOR_FIRST_MESSAGES,
+                max_images=2,
+                max_audio=_MAX_CODEX_AUDIO_REFS,
+            )
+            audio_items = [
+                m
+                for m in merged_media
+                if isinstance(m, dict)
+                and str(m.get("mime_type") or m.get("mimeType") or "").split(";", 1)[0].strip().lower().startswith("audio/")
+            ]
+            for m in merged_media:
+                if not isinstance(m, dict):
+                    continue
+                mm = str(m.get("mime_type") or m.get("mimeType") or "").split(";", 1)[0].strip().lower()
+                if mm.startswith("image/") and isinstance(m.get("data"), str) and 0 < len(m["data"]) <= _MAX_CODEX_INLINE_IMAGE_B64:
+                    inline_images.append({"mime_type": mm, "data": m["data"].strip()})
+            inline_images = inline_images[-2:]
+        else:
+            allow_exec = os.environ.get("SIGNET_ALLOW_CODEX_EXEC", "").strip() == "1"
+            messages, audio_items, preceding_proposal = _extract_codex_turn(
+                path, session, turn, item, call, code, allow_exec=allow_exec, root=root
+            )
         if not messages:
             return None
         inline_audio, audio_refs, audio_positions = _prepare_codex_audio_fields(
@@ -560,6 +937,8 @@ def codex_registration(
     }
     if preceding_proposal:
         reg["preceding_assistant_proposal"] = preceding_proposal
+    if inline_images:
+        reg["user_images"] = inline_images
     if inline_audio:
         reg["user_audio"] = inline_audio
     if audio_refs:

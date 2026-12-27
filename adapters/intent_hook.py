@@ -246,6 +246,7 @@ def process_event(
         _extract_user_envelope,
         _is_audio_mime,
         _is_synthetic_delegated_wakeup,
+        _is_t3_agent_sender_message,
         _load_hook_cache,
         _prepare_audio_payload,
         _record_server_cached_media,
@@ -316,14 +317,39 @@ def process_event(
 
         msgs, media_items = _read_antigravity_user_context(transcript_path)
         raw_last = str(payload.get("lastUserInput") or "").strip()
-        if raw_last:
-            cleaned_last = _extract_user_envelope(raw_last)
-            if cleaned_last and not _is_synthetic_delegated_wakeup(cleaned_last):
-                if not msgs or msgs[-1] != cleaned_last:
-                    msgs.append(cleaned_last)
-                if not any(_is_audio_mime(m.get("mime_type") or m.get("mimeType") or "") for m in media_items):
-                    last_idx = len(msgs) - 1
-                    media_items.extend({**ta, "message_index": last_idx} for ta in _extract_t3_audio_attachments(cleaned_last))
+        cleaned_last = _extract_user_envelope(raw_last) if raw_last else ""
+        is_t3_agent_turn = _is_t3_agent_sender_message(cleaned_last)
+
+        if is_t3_agent_turn or (not msgs and not media_items):
+            _ensure_src_path()
+            from agent_signet.t3_lineage import resolve_t3_delegated_parent
+
+            delegated_parent = resolve_t3_delegated_parent(driver="antigravity", native_session_id=session_id)
+            if delegated_parent is not None:
+                if (
+                    delegated_parent.root_driver == "antigravity"
+                    and delegated_parent.root_native_id != session_id
+                    and has_host_key
+                    and token
+                ):
+                    return _post_signed(
+                        hub_url,
+                        "/v1/intent/link-subagent",
+                        token,
+                        {
+                            "session_id": session_id,
+                            "root_session_id": delegated_parent.root_native_id,
+                            "harness": "antigravity",
+                        },
+                    )
+                return {"skipped": "t3_delegated_subagent", "root_driver": delegated_parent.root_driver}
+
+        if cleaned_last and not _is_synthetic_delegated_wakeup(cleaned_last) and not is_t3_agent_turn:
+            if not msgs or msgs[-1] != cleaned_last:
+                msgs.append(cleaned_last)
+            if not any(_is_audio_mime(m.get("mime_type") or m.get("mimeType") or "") for m in media_items):
+                last_idx = len(msgs) - 1
+                media_items.extend({**ta, "message_index": last_idx} for ta in _extract_t3_audio_attachments(cleaned_last))
 
         audio_items = [m for m in media_items if isinstance(m, dict) and _is_audio_mime(m.get("mime_type") or m.get("mimeType") or "")]
         prewarm_res: dict[str, Any] = {}
@@ -358,6 +384,8 @@ def process_event(
             return {"rejected": f"non_human_source:{sess_source}"}
 
         raw_prompt = str(payload.get("prompt") or payload.get("user_prompt") or payload.get("input") or "").strip()
+        if _is_t3_agent_sender_message(_extract_user_envelope(raw_prompt)):
+            return {"rejected": "t3_delegated_agent_prompt"}
         audio_items: list[dict[str, Any]] = []
         for field_name in ("media", "attachments", "content"):
             raw_field = payload.get(field_name)
