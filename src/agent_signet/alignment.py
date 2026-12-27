@@ -555,6 +555,7 @@ class _WarmAgyAcpWorker:
     ) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_buffer = bytearray()
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
         self._rpc_id = 1
         self._sessions: dict[str, _AcpReviewSession] = {}
@@ -578,8 +579,9 @@ class _WarmAgyAcpWorker:
         }
         atexit.register(self.close)
 
-    @staticmethod
-    def _close_proc_locked(proc: subprocess.Popen[str] | None) -> None:
+    def _close_proc_locked(self) -> None:
+        proc, self._proc = self._proc, None
+        self._stdout_buffer.clear()
         if proc is None:
             return
         try:
@@ -616,9 +618,7 @@ class _WarmAgyAcpWorker:
     def _reset_locked(self) -> None:
         self._sessions.clear()
         self._browser_sessions.clear()
-        if self._proc is not None:
-            self._close_proc_locked(self._proc)
-            self._proc = None
+        self._close_proc_locked()
         if self._tmpdir is not None:
             try:
                 self._tmpdir.cleanup()
@@ -706,11 +706,38 @@ class _WarmAgyAcpWorker:
                 return proc, self._tmpdir.name
             except Exception as exc:
                 last_exc = exc
-                if self._proc is not None:
-                    self._close_proc_locked(self._proc)
-                    self._proc = None
+                self._close_proc_locked()
         assert last_exc is not None
         raise last_exc
+
+    def _read_frame_locked(self, method: str, deadline: float) -> str:
+        """Read one ACP line, retaining any following bytes for the next frame or RPC."""
+        assert self._proc is not None and self._proc.stdout is not None
+        fd = self._proc.stdout.fileno()
+        buf = self._stdout_buffer
+        start = 0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Warm agy acp timed out waiting for {method}")
+            end = buf.find(b"\n", start)
+            if end >= 0:
+                frame = buf[:end]
+                del buf[:end + 1]
+                return frame.decode("utf-8")
+
+            # select only sees bytes in the pipe. TextIOWrapper.readline can read
+            # ahead past a newline, or block beyond the deadline on a partial line.
+            start = len(buf)
+            ready, _, _ = select.select([fd], [], [], min(rem, 0.5))
+            if not ready:
+                if self._proc.poll() is not None:
+                    raise RuntimeError("Warm agy acp exited unexpectedly")
+                continue
+            data = os.read(fd, 65536)
+            if not data:
+                raise RuntimeError("Warm agy acp closed stdout unexpectedly")
+            buf.extend(data)
 
     def _rpc_locked(self, method: str, params: dict[str, Any], timeout_seconds: float) -> tuple[dict[str, Any], str]:
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
@@ -722,20 +749,12 @@ class _WarmAgyAcpWorker:
         chunks: list[str] = []
         deadline = time.monotonic() + timeout_seconds
         while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError(f"Warm agy acp timed out waiting for {method}")
-            ready, _, _ = select.select([self._proc.stdout], [], [], min(rem, 0.5))
-            if not ready:
-                if self._proc.poll() is not None:
-                    raise RuntimeError("Warm agy acp exited unexpectedly")
-                continue
-            line = self._proc.stdout.readline()
-            if not line:
-                raise RuntimeError("Warm agy acp closed stdout unexpectedly")
-            msg = json.loads(line)
+            msg = json.loads(self._read_frame_locked(method, deadline))
             if msg.get("method") == "session/update":
-                upd = (msg.get("params") or {}).get("update") or {}
+                event = msg.get("params") or {}
+                if event.get("sessionId") != params.get("sessionId"):
+                    continue
+                upd = event.get("update") or {}
                 if upd.get("sessionUpdate") == "agent_message_chunk":
                     content = upd.get("content") or {}
                     if content.get("type") == "text":

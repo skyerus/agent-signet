@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import errno
+import io
+import json
 import os
 import threading
 import time
@@ -43,6 +45,84 @@ class _DummyProc:
 
     def kill(self) -> None:
         self.terminated = True
+
+
+class TestAcpResponseReader(unittest.TestCase):
+    def setUp(self) -> None:
+        self.worker = _WarmAgyAcpWorker()
+        self.addCleanup(self.worker.close)
+        self.attach_pipe()
+
+    def attach_pipe(self) -> None:
+        read_fd, write_fd = os.pipe()
+        self.writer = os.fdopen(write_fd, "wb", buffering=0)
+        self.addCleanup(self.writer.close)
+        proc = _DummyProc()
+        proc.stdin = io.StringIO()
+        proc.stdout = os.fdopen(read_fd, "r", encoding="utf-8")
+        self.worker._proc = proc
+
+    @staticmethod
+    def update(text: str, session: str = "current") -> bytes:
+        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+        msg = {"method": "session/update", "params": {"sessionId": session, "update": update}}
+        return (json.dumps(msg, ensure_ascii=False) + "\n").encode()
+
+    def result(self, offset: int = 1) -> bytes:
+        return (json.dumps({"id": self.worker._rpc_id + offset, "result": {"stopReason": "end_turn"}}) + "\n").encode()
+
+    def prompt(self, timeout: float = 0.5):
+        with self.worker._lock:
+            return self.worker._rpc_locked("session/prompt", {"sessionId": "current"}, timeout)
+
+    def test_final_response_in_same_write_as_updates_needs_no_more_output(self) -> None:
+        # The child stays alive and won't write again until it gets the next request.
+        self.writer.write(self.update("de") + self.update("ny") + self.result())
+        self.assertEqual(self.prompt(), ({"stopReason": "end_turn"}, "deny"))
+        self.assertEqual(self.worker.usage_totals["calls"], 1)
+
+    def test_trailing_frames_survive_and_late_updates_cannot_change_next_verdict(self) -> None:
+        permission = b'{"method":"session/request_permission","id":100}\n'
+        self.writer.write(self.result() + permission + self.update("allow", "old"))
+        self.prompt()
+        self.writer.write(self.update("deny") + self.result())
+        self.assertEqual(self.prompt()[1], "deny")
+        replies = [json.loads(line) for line in self.worker._proc.stdin.getvalue().splitlines()]
+        self.assertIn({"id": 100, "jsonrpc": "2.0", "result": {"outcome": {"outcome": "cancelled"}}}, replies)
+
+    def test_partial_frame_times_out_without_accepting_a_truncated_verdict(self) -> None:
+        self.writer.write(self.update("allow") + self.result().rstrip())
+        # Bound the test even if a blocking readline is reintroduced.
+        watchdog = threading.Timer(1, self.writer.close)
+        watchdog.start()
+        try:
+            with self.assertRaises(TimeoutError):
+                self.prompt(0.05)
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+
+    def test_multi_byte_character_split_across_reads(self) -> None:
+        data = self.update("café")
+        cut = data.index(b"\xc3") + 1
+        self.writer.write(self.result() + data[:cut])
+        self.prompt()
+        self.writer.write(data[cut:] + self.result())
+        self.assertEqual(self.prompt()[1], "café")
+
+    def test_replacing_worker_discards_unconsumed_output(self) -> None:
+        self.writer.write(self.result() + self.update("stale"))
+        self.prompt()
+        self.worker.close()
+        self.attach_pipe()
+        self.writer.write(self.update("fresh") + self.result())
+        self.assertEqual(self.prompt()[1], "fresh")
+
+    def test_truncated_response_fails_closed_on_eof(self) -> None:
+        self.writer.write(self.update("allow") + self.result().rstrip())
+        self.writer.close()
+        with self.assertRaisesRegex(RuntimeError, "closed stdout"):
+            self.prompt()
 
 
 class TestAgyJudgeResilience(unittest.TestCase):
