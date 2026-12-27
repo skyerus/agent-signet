@@ -32,6 +32,8 @@ from typing import Any, Callable
 
 MAX_AUDIO_BYTES = 16 * 1024 * 1024
 MAX_INLINE_AUDIO_BYTES = 4 * 1024 * 1024
+UNCOMPRESSED_AUDIO_COMPRESS_THRESHOLD = 256 * 1024
+UNCOMPRESSED_AUDIO_MIMES = frozenset({"audio/wav", "audio/aiff", "audio/flac"})
 AUDIO_TRANSCRIPT_PREFIX = "[Verified voice note transcript]: "
 
 _AUDIO_MIME_ALIASES: dict[str, str] = {
@@ -59,6 +61,19 @@ _AUDIO_EXT_BY_MIME: dict[str, str] = {
     "audio/aiff": ".aiff",
 }
 
+AUDIO_EXT_TO_MIME: dict[str, str] = {ext: mime for mime, ext in _AUDIO_EXT_BY_MIME.items()}
+
+_DATA_AUDIO_URL_RE = re.compile(
+    r"^data:(audio/[a-z0-9.+-]+)(?:;[a-z0-9_.+-]+=[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)$",
+    flags=re.IGNORECASE,
+)
+_AUDIO_TAG_PATH_RE = re.compile(r'<audio\b[^>]*\bpath="([^"]+)"', flags=re.IGNORECASE)
+_T3_AUDIO_CONTEXT_RE = re.compile(
+    r'<context\s+kind="file"[^>]*>.*?mimeType:\s*(audio/[^\s<]+).*?</context>',
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_T3_ATTACHED_FILE_RE = re.compile(r'\[Attached file "[^"]+" is saved at:\s*([^\]]+)\]')
+
 TRANSCRIBE_SYSTEM_PROMPT = (
     "You are a verbatim speech-to-text transcriber for a security alignment verifier.\n"
     "Transcribe ONLY the spoken words in the attached human voice note accurately and verbatim, "
@@ -83,6 +98,214 @@ def is_audio_mime(mime: str) -> bool:
 def audio_ext_for_mime(mime: str) -> str:
     norm = normalize_audio_mime(mime)
     return _AUDIO_EXT_BY_MIME.get(norm, ".wav")
+
+
+def audio_mime_for_path(path: str | Path) -> str:
+    """Return canonical audio/* MIME for a known audio file extension, or '' otherwise."""
+    return AUDIO_EXT_TO_MIME.get(Path(str(path)).suffix.lower(), "")
+
+
+def is_valid_audio_bytes(raw: bytes, mime: str) -> bool:
+    """Defense-in-depth magic-byte validation ensuring on-disk audio paths are genuine audio containers."""
+    if not raw or len(raw) < 4:
+        return False
+    norm = normalize_audio_mime(mime)
+    if norm == "audio/wav":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+    if norm == "audio/mpeg":
+        return raw[:3] == b"ID3" or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0)
+    if norm == "audio/mp4":
+        return len(raw) >= 12 and raw[4:8] == b"ftyp"
+    if norm == "audio/aac":
+        return (
+            raw[:3] == b"ID3"
+            or (raw[0] == 0xFF and (raw[1] & 0xF0) == 0xF0)
+            or (len(raw) >= 12 and raw[4:8] == b"ftyp")
+        )
+    if norm in ("audio/ogg", "audio/opus"):
+        return raw[:4] == b"OggS"
+    if norm == "audio/webm":
+        return raw[:4] == b"\x1a\x45\xdf\xa3"
+    if norm == "audio/flac":
+        return raw[:4] == b"fLaC"
+    if norm == "audio/aiff":
+        return len(raw) >= 12 and raw[:4] == b"FORM" and raw[8:12] in (b"AIFF", b"AIFC")
+    return False
+
+
+def parse_audio_data_url(url: str) -> dict[str, str] | None:
+    """Parse a `data:audio/...;base64,...` URL into `{"mime_type": ..., "data": ...}`."""
+    s = str(url or "").strip()
+    if not s or not s.lower().startswith("data:audio/"):
+        return None
+    m = _DATA_AUDIO_URL_RE.match(s)
+    if not m:
+        return None
+    mime = normalize_audio_mime(m.group(1))
+    b64 = re.sub(r"\s+", "", m.group(2))
+    if not mime or not b64:
+        return None
+    return {"mime_type": mime, "data": b64}
+
+
+def extract_t3_audio_attachments(text: str) -> list[dict[str, str]]:
+    """
+    Safely extract T3 Code audio file attachments from verified human user-request text.
+    Strictly restricts paths to resolved regular files inside `~/.t3/userdata/attachments/`.
+    """
+    if not text or "<t3_context" not in text or "is saved at:" not in text:
+        return []
+    mimes = [normalize_audio_mime(m) for m in _T3_AUDIO_CONTEXT_RE.findall(text)]
+    mimes = [m for m in mimes if m]
+    if not mimes:
+        return []
+    try:
+        attachments_root = (Path.home() / ".t3" / "userdata" / "attachments").resolve()
+    except OSError:
+        return []
+    found: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+    for raw_path in _T3_ATTACHED_FILE_RE.findall(text):
+        cand_str = raw_path.strip()
+        if not cand_str:
+            continue
+        try:
+            resolved = Path(cand_str).expanduser().resolve()
+        except OSError:
+            continue
+        if attachments_root not in resolved.parents or not resolved.is_file():
+            continue
+        ext_mime = audio_mime_for_path(resolved)
+        if not ext_mime:
+            continue
+        key = str(resolved)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        found.append({"mime_type": ext_mime, "uri": key})
+    return found
+
+
+def extract_structured_audio_blocks(content: Any) -> list[dict[str, Any]]:
+    """Extract trusted audio/* items from list-formatted Codex/Claude/OpenAI user content."""
+    auds: list[dict[str, Any]] = []
+    if not isinstance(content, list):
+        return auds
+    seen_uris: set[str] = set()
+    last_audio_tag_path = ""
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type") or "").strip().lower()
+        if itype in ("tool_result", "function_response", "tool_use", "thinking"):
+            continue
+        if itype in ("input_text", "text"):
+            txt = item.get("text")
+            if isinstance(txt, str) and "<audio" in txt and 'path="' in txt:
+                m_path = _AUDIO_TAG_PATH_RE.search(txt)
+                if m_path:
+                    last_audio_tag_path = m_path.group(1).strip()
+            continue
+        if itype == "local_audio":
+            raw_path = str(item.get("path") or item.get("uri") or "").strip()
+            if raw_path.startswith("file://"):
+                raw_path = raw_path[7:]
+            if not raw_path:
+                continue
+            try:
+                resolved = Path(raw_path).expanduser().resolve()
+            except OSError:
+                continue
+            mime = normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "") or audio_mime_for_path(resolved)
+            if mime and resolved.is_file():
+                key = str(resolved)
+                if key not in seen_uris:
+                    seen_uris.add(key)
+                    auds.append({"mime_type": mime, "uri": key})
+            continue
+        if itype in ("input_audio", "audio"):
+            ia = item.get("input_audio") if isinstance(item.get("input_audio"), dict) else None
+            src = item.get("source") if isinstance(item.get("source"), dict) else None
+            if ia and isinstance(ia.get("data"), str) and ia["data"].strip():
+                fmt = str(ia.get("format") or "wav").strip().lower().lstrip(".")
+                mime = AUDIO_EXT_TO_MIME.get(f".{fmt}", f"audio/{fmt}")
+                auds.append({"mime_type": normalize_audio_mime(mime) or "audio/wav", "data": ia["data"].strip()})
+            elif src and isinstance(src.get("data"), str) and src["data"].strip():
+                mime = normalize_audio_mime(src.get("media_type") or src.get("mime_type") or "audio/wav")
+                if mime:
+                    auds.append({"mime_type": mime, "data": src["data"].strip()})
+            elif isinstance(item.get("audio_url"), str) and item["audio_url"].strip():
+                # Codex `response_item` pairs `<audio name=... path="...">` with `input_audio.audio_url`.
+                # Prefer the on-disk audio file when present so transcript caches avoid multi-MB base64 strings.
+                used_path = False
+                if last_audio_tag_path:
+                    try:
+                        resolved = Path(last_audio_tag_path).expanduser().resolve()
+                        ext_mime = audio_mime_for_path(resolved)
+                        if ext_mime and resolved.is_file():
+                            key = str(resolved)
+                            if key not in seen_uris:
+                                seen_uris.add(key)
+                                auds.append({"mime_type": ext_mime, "uri": key})
+                            used_path = True
+                    except OSError:
+                        pass
+                    last_audio_tag_path = ""
+                if not used_path:
+                    parsed = parse_audio_data_url(item["audio_url"])
+                    if parsed:
+                        auds.append(parsed)
+            else:
+                mime = normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "")
+                if mime and (item.get("data") or item.get("uri") or item.get("path")):
+                    auds.append(dict(item, mime_type=mime))
+    return auds
+
+
+def load_and_prepare_audio_item(
+    item: dict[str, Any],
+    *,
+    max_bytes: int = MAX_AUDIO_BYTES,
+    require_magic: bool = False,
+) -> tuple[str, str, bytes] | None:
+    """Load, optionally magic-check, compress, and SHA-256 hash a trusted audio item."""
+    mime = normalize_audio_mime(str(item.get("mime_type") or item.get("mimeType") or ""))
+    raw: bytes | None = None
+    if isinstance(item.get("data"), str) and item["data"].strip():
+        if not mime:
+            return None
+        try:
+            raw = base64.b64decode(item["data"].strip(), validate=False)
+        except Exception:
+            return None
+        if not raw or len(raw) > max_bytes:
+            return None
+    else:
+        uri = str(item.get("uri") or item.get("path") or "").strip()
+        if uri.startswith("file://"):
+            uri = uri[7:]
+        if not uri:
+            return None
+        p = Path(uri).expanduser()
+        if not mime:
+            mime = audio_mime_for_path(p)
+        if not mime:
+            return None
+        try:
+            st = p.stat()
+            if not p.is_file() or st.st_size <= 0 or st.st_size > max_bytes:
+                return None
+            raw = p.read_bytes()
+        except OSError:
+            return None
+        if not raw or len(raw) > max_bytes:
+            return None
+        if require_magic and not is_valid_audio_bytes(raw, mime):
+            return None
+    raw, mime = compress_audio_bytes(raw, mime)
+    if not raw or len(raw) > max_bytes:
+        return None
+    return hashlib.sha256(raw).hexdigest(), mime, raw
 
 
 def compute_audio_sha256(b64_data: str) -> str:
@@ -120,14 +343,25 @@ def compress_audio_bytes(
     mime_type: str,
     *,
     max_bytes: int = MAX_INLINE_AUDIO_BYTES,
+    compress_uncompressed_over: int = UNCOMPRESSED_AUDIO_COMPRESS_THRESHOLD,
     timeout_seconds: float = 15.0,
 ) -> tuple[bytes, str]:
     """
-    Keep audio under `max_bytes` using optional `ffmpeg` downsampling when oversized.
-    Returns `(raw, normalized_mime)` unchanged if already within budget or if `ffmpeg` is unavailable.
+    Keep audio compact using optional `ffmpeg` downsampling when oversized or when
+    uncompressed PCM/lossless audio (`audio/wav`, `audio/aiff`, `audio/flac`) exceeds
+    `compress_uncompressed_over` (default 256 KB).
+    Returns `(raw, normalized_mime)` unchanged if already compact or if `ffmpeg` is unavailable.
     """
     norm_mime = normalize_audio_mime(mime_type) or "audio/wav"
-    if not raw or len(raw) <= max_bytes:
+    if not raw:
+        return raw, norm_mime
+    is_oversized = len(raw) > max_bytes
+    is_large_uncompressed = (
+        norm_mime in UNCOMPRESSED_AUDIO_MIMES
+        and compress_uncompressed_over > 0
+        and len(raw) > compress_uncompressed_over
+    )
+    if not is_oversized and not is_large_uncompressed:
         return raw, norm_mime
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -151,7 +385,7 @@ def compress_audio_bytes(
                 continue
             if proc.returncode == 0 and out_path.is_file():
                 out_bytes = out_path.read_bytes()
-                if out_bytes and len(out_bytes) <= max_bytes:
+                if out_bytes and len(out_bytes) <= max_bytes and (is_oversized or len(out_bytes) < len(raw)):
                     return out_bytes, out_mime
     return raw, norm_mime
 
@@ -165,10 +399,21 @@ def _find_whisper_model() -> str:
     search_dirs = (
         Path.home() / ".cache" / "whisper",
         Path.home() / "Library" / "Application Support" / "whisper",
+        Path.home() / "Library" / "Application Support" / "MacWhisper" / "models",
+        Path.home() / "Library" / "Application Support" / "superwhisper",
         Path("/opt/homebrew/share/whisper-cpp"),
         Path("/usr/local/share/whisper-cpp"),
     )
-    preferred_names = ("ggml-base.en.bin", "ggml-base.bin", "ggml-small.en.bin", "ggml-small.bin", "ggml-tiny.en.bin", "ggml-tiny.bin")
+    preferred_names = (
+        "ggml-base.en.bin",
+        "ggml-base.bin",
+        "ggml-small.en.bin",
+        "ggml-small.bin",
+        "ggml-model-whisper-small.en.bin",
+        "ggml-model-whisper-small.bin",
+        "ggml-tiny.en.bin",
+        "ggml-tiny.bin",
+    )
     for d in search_dirs:
         if not d.is_dir():
             continue

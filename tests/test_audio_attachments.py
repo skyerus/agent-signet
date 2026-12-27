@@ -676,5 +676,541 @@ class TestLocalGuardAndHubVoiceE2E(unittest.TestCase):
             ctx.close()
 
 
+class TestCodexVoiceIntentAndBridgeE2E(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="signet-codex-voice-test-"))
+        pretool_hook._TRANSCRIPT_MEM_CACHE.clear()
+        from agent_signet import codex_intent
+
+        codex_intent._AUDIO_FILE_CACHE.clear()
+
+    def tearDown(self) -> None:
+        pretool_hook._TRANSCRIPT_MEM_CACHE.clear()
+        from agent_signet import codex_intent
+
+        codex_intent._AUDIO_FILE_CACHE.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_codex_rollout(
+        self,
+        session: str,
+        events: list[tuple[str, dict[str, object]]],
+    ) -> Path:
+        rollout = self.tmp / ".codex" / "sessions" / "2026" / "12" / "27" / f"rollout-2026-12-27T10-47-40-{session}.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"type": kind, "payload": payload}) for kind, payload in events]
+        rollout.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return rollout
+
+    @staticmethod
+    def _codex_meta(session: str, turn: str, item: str = "ctc_1", call: str = "exec-1") -> dict[str, object]:
+        return {
+            "sessionId": session,
+            "threadId": session,
+            "itemId": item,
+            "callId": call,
+            "x-codex-turn-metadata": {
+                "session_id": session,
+                "thread_id": session,
+                "turn_id": turn,
+                "thread_source": "user",
+            },
+        }
+
+    def test_codex_registration_extracts_local_audio_positions_and_skips_delegated_wakeups(self) -> None:
+        from agent_signet.codex_intent import codex_registration
+
+        session = "01a2b71c-fdcf-7723-99bb-29d2e53c695a"
+        wav1 = self.tmp / "voice1.wav"
+        wav2 = self.tmp / "voice2.wav"
+        w1_bytes = _fake_wav_bytes(b"codex-voice-1")
+        w2_bytes = _fake_wav_bytes(b"codex-voice-2")
+        wav1.write_bytes(w1_bytes)
+        wav2.write_bytes(w2_bytes)
+        sha1 = hashlib.sha256(w1_bytes).hexdigest()
+        sha2 = hashlib.sha256(w2_bytes).hexdigest()
+
+        code = "print(signet.call('redline/sablehouse:create_script', title='Architect', content='Hello'))"
+        events: list[tuple[str, dict[str, object]]] = [
+            ("session_meta", {"id": session, "source": "vscode", "thread_source": "user"}),
+            ("event_msg", {"type": "task_started", "turn_id": "turn-1"}),
+            ("turn_context", {"turn_id": "turn-1"}),
+            (
+                "event_msg",
+                {
+                    "type": "item_completed",
+                    "thread_id": session,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [
+                            {"type": "text", "text": "[File: Voice; ref=file_1]"},
+                            {"type": "local_audio", "path": str(wav1)},
+                        ],
+                    },
+                },
+            ),
+            # Synthetic T3 delegated wakeup must not pollute history or shift real audio positions
+            (
+                "event_msg",
+                {
+                    "type": "item_completed",
+                    "thread_id": session,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": 'Delegated task finished. Read the result with task_status {"taskId":"t-1"}',
+                            }
+                        ],
+                    },
+                },
+            ),
+            ("event_msg", {"type": "task_complete", "turn_id": "turn-1"}),
+            ("event_msg", {"type": "task_started", "turn_id": "turn-2"}),
+            ("turn_context", {"turn_id": "turn-2"}),
+            (
+                "event_msg",
+                {
+                    "type": "item_completed",
+                    "thread_id": session,
+                    "turn_id": "turn-2",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [
+                            {"type": "text", "text": "[File: Voice; ref=file_2]"},
+                            {"type": "local_audio", "path": str(wav2)},
+                        ],
+                    },
+                },
+            ),
+            ("response_item", {"type": "custom_tool_call", "name": "exec", "id": "ctc_1", "call_id": "outer_1"}),
+        ]
+        self._write_codex_rollout(session, events)
+        key_file = self.tmp / "host.key"
+        key_file.write_text("00" * 32, encoding="ascii")
+
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / ".codex"), "SIGNET_HOST_KEY_FILE": str(key_file)}):
+            reg = codex_registration(self._codex_meta(session, "turn-2"), code)
+            self.assertIsNotNone(reg)
+            assert reg is not None
+            self.assertEqual(reg["user_messages"], ["[File: Voice; ref=file_1]", "[File: Voice; ref=file_2]"])
+            self.assertEqual(reg["user_audio_refs"], [sha1, sha2])
+            self.assertEqual(len(reg["user_audio"]), 2)
+            self.assertEqual(reg["user_audio_positions"], {sha1: 0, sha2: 1})
+
+            # Repeat call with known Hub hashes sends refs only (zero inline audio re-upload)
+            reg_cached = codex_registration(self._codex_meta(session, "turn-2"), code, known_audio_hashes={sha1, sha2})
+            self.assertIsNotNone(reg_cached)
+            assert reg_cached is not None
+            self.assertNotIn("user_audio", reg_cached)
+            self.assertEqual(reg_cached["user_audio_refs"], [sha1, sha2])
+            self.assertEqual(reg_cached["user_audio_positions"], {sha1: 0, sha2: 1})
+
+    def test_codex_registration_voice_only_turn_and_rejects_fake_audio_magic(self) -> None:
+        from agent_signet.codex_intent import codex_registration
+
+        session = "01a2b71c-fdcf-7723-99bb-29d2e53c695b"
+        real_wav = self.tmp / "real.wav"
+        fake_wav = self.tmp / "secret.wav"
+        real_bytes = _fake_wav_bytes(b"voice-only")
+        real_wav.write_bytes(real_bytes)
+        fake_wav.write_text("API_KEY=super-secret-do-not-exfiltrate\n", encoding="utf-8")
+        real_sha = hashlib.sha256(real_bytes).hexdigest()
+
+        events: list[tuple[str, dict[str, object]]] = [
+            ("session_meta", {"id": session, "source": "vscode", "thread_source": "user"}),
+            ("event_msg", {"type": "task_started", "turn_id": "turn-1"}),
+            ("turn_context", {"turn_id": "turn-1"}),
+            (
+                "event_msg",
+                {
+                    "type": "item_completed",
+                    "thread_id": session,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [
+                            {"type": "local_audio", "path": str(real_wav)},
+                            {"type": "local_audio", "path": str(fake_wav)},
+                        ],
+                    },
+                },
+            ),
+            ("response_item", {"type": "custom_tool_call", "name": "exec", "id": "ctc_1", "call_id": "outer_1"}),
+        ]
+        self._write_codex_rollout(session, events)
+        key_file = self.tmp / "host.key"
+        key_file.write_text("11" * 32, encoding="ascii")
+
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / ".codex"), "SIGNET_HOST_KEY_FILE": str(key_file)}):
+            reg = codex_registration(self._codex_meta(session, "turn-1"), "print(1)")
+        self.assertIsNotNone(reg)
+        assert reg is not None
+        self.assertEqual(reg["user_messages"], ["[Voice attachment]"])
+        self.assertEqual(reg["user_audio_refs"], [real_sha])
+        self.assertEqual(len(reg["user_audio"]), 1)
+        self.assertEqual(reg["user_audio_positions"], {real_sha: 0})
+
+    def test_codex_registration_bounds_cold_inline_audio_to_newest_four(self) -> None:
+        from agent_signet.codex_intent import codex_registration
+
+        session = "01a2b71c-fdcf-7723-99bb-29d2e53c695c"
+        events: list[tuple[str, dict[str, object]]] = [
+            ("session_meta", {"id": session, "source": "vscode", "thread_source": "user"}),
+        ]
+        shas: list[str] = []
+        for idx in range(5):
+            turn = f"turn-{idx + 1}"
+            wav = self.tmp / f"clip_{idx}.wav"
+            raw = _fake_wav_bytes(f"clip-{idx}".encode("ascii"))
+            wav.write_bytes(raw)
+            shas.append(hashlib.sha256(raw).hexdigest())
+            events.append(("event_msg", {"type": "task_started", "turn_id": turn}))
+            events.append(("turn_context", {"turn_id": turn}))
+            events.append(
+                (
+                    "event_msg",
+                    {
+                        "type": "item_completed",
+                        "thread_id": session,
+                        "turn_id": turn,
+                        "item": {
+                            "type": "UserMessage",
+                            "content": [
+                                {"type": "text", "text": f"[File: Voice {idx}]"},
+                                {"type": "local_audio", "path": str(wav)},
+                            ],
+                        },
+                    },
+                )
+            )
+            if idx < 4:
+                events.append(("event_msg", {"type": "task_complete", "turn_id": turn}))
+        events.append(("response_item", {"type": "custom_tool_call", "name": "exec", "id": "ctc_1", "call_id": "outer_1"}))
+        self._write_codex_rollout(session, events)
+        key_file = self.tmp / "host.key"
+        key_file.write_text("22" * 32, encoding="ascii")
+
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / ".codex"), "SIGNET_HOST_KEY_FILE": str(key_file)}):
+            reg_cold = codex_registration(self._codex_meta(session, "turn-5"), "print(1)")
+            assert reg_cold is not None
+            self.assertEqual(len(reg_cold["user_audio"]), 4)
+            # Must keep the newest 4 voice notes (indices 1..4), never truncating turn-5
+            self.assertEqual(reg_cold["user_audio_refs"], shas[1:])
+            self.assertEqual(reg_cold["user_audio_positions"], {shas[i]: i for i in range(1, 5)})
+
+            # Once first 4 are cached, all 5 are preserved (4 refs + 1 inline)
+            reg_warm = codex_registration(self._codex_meta(session, "turn-5"), "print(1)", known_audio_hashes=set(shas[:4]))
+            assert reg_warm is not None
+            self.assertEqual(len(reg_warm["user_audio"]), 1)
+            self.assertEqual(reg_warm["user_audio_refs"], shas)
+            self.assertEqual(reg_warm["user_audio_positions"], {shas[i]: i for i in range(5)})
+
+    def test_codemode_bridge_codex_voice_e2e_and_cache_miss_retry(self) -> None:
+        from adapters.codemode_bridge import CodeModeBridge
+
+        data_dir = self.tmp / "hub-codex-voice"
+        ctx = SignetContext(data_dir, judge_config=JudgeConfig(provider="heuristic"))
+        ctx.store.upsert_upstream("demo-mail", "work", "builtin_demo", {})
+        _, token = ctx.store.create_agent(
+            "codex-voice-agent",
+            "Codex Voice Agent",
+            [{"integration": "demo-mail", "instance": "work"}],
+            escalation_mode="conversational_deny",
+            assurance_tier="isolated",
+        )
+        srv = create_server("127.0.0.1", 0, ctx)
+        hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+        host_key_path = self.tmp / "host.key"
+        host_key_path.write_text(ctx.host_key_for_bearer(token).hex(), encoding="ascii")
+
+        session = "01a2b71c-fdcf-7723-99bb-29d2e53c695d"
+        wav_path = self.tmp / "codex_redline_voice.wav"
+        wav_bytes = _fake_wav_bytes(b"send-alex-friday")
+        wav_path.write_bytes(wav_bytes)
+        wav_sha = hashlib.sha256(wav_bytes).hexdigest()
+
+        code = "print(signet.call('demo-mail/work:send_email', to='alex@example.com', subject='Hi', body='Friday works'))"
+        events: list[tuple[str, dict[str, object]]] = [
+            ("session_meta", {"id": session, "source": "vscode", "thread_source": "user"}),
+            ("event_msg", {"type": "task_started", "turn_id": "turn-1"}),
+            ("turn_context", {"turn_id": "turn-1"}),
+            (
+                "event_msg",
+                {
+                    "type": "item_completed",
+                    "thread_id": session,
+                    "turn_id": "turn-1",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [
+                            {"type": "text", "text": "[File: Voice; ref=file_voice_only_meta]"},
+                            {"type": "local_audio", "path": str(wav_path)},
+                        ],
+                    },
+                },
+            ),
+            ("response_item", {"type": "custom_tool_call", "name": "exec", "id": "ctc_1", "call_id": "outer_1"}),
+        ]
+        rollout = self._write_codex_rollout(session, events)
+
+        transcribe_calls = 0
+
+        def fake_transcriber(_aud: dict[str, str]) -> str:
+            nonlocal transcribe_calls
+            transcribe_calls += 1
+            return "Send an email to alex@example.com saying Friday works."
+
+        bridge = CodeModeBridge(hub_url, token)
+        try:
+            with mock.patch("agent_signet.server.build_audio_transcriber", return_value=fake_transcriber), mock.patch.dict(
+                os.environ,
+                {
+                    "CODEX_HOME": str(self.tmp / ".codex"),
+                    "SIGNET_HOST_KEY_FILE": str(host_key_path),
+                    "SIGNET_QUIET": "1",
+                    "SIGNET_DISABLE_TELEMETRY": "1",
+                },
+            ):
+                # 1. Cold Codex call: bridge uploads local_audio -> Hub transcribes -> allows write
+                res1 = bridge.handle_execute({"code": code}, meta=self._codex_meta(session, "turn-1", item="ctc_1", call="exec-1"))
+                self.assertFalse(res1.get("isError"), msg=str(res1))
+                self.assertEqual(transcribe_calls, 1)
+                self.assertIn(wav_sha, bridge._hub_audio_hashes)
+
+                # 2. Second Codex turn using same voice note: bridge sends refs only (no re-transcription)
+                with rollout.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-1"}}) + "\n")
+                    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-2"}}) + "\n")
+                    fh.write(json.dumps({"type": "turn_context", "payload": {"turn_id": "turn-2"}}) + "\n")
+                    fh.write(
+                        json.dumps(
+                            {
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "item_completed",
+                                    "thread_id": session,
+                                    "turn_id": "turn-2",
+                                    "item": {
+                                        "type": "UserMessage",
+                                        "content": [{"type": "text", "text": "Go ahead again."}],
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+                    fh.write(
+                        json.dumps(
+                            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "id": "ctc_2", "call_id": "outer_2"}}
+                        )
+                        + "\n"
+                    )
+                res2 = bridge.handle_execute({"code": code}, meta=self._codex_meta(session, "turn-2", item="ctc_2", call="exec-2"))
+                self.assertFalse(res2.get("isError"), msg=str(res2))
+                self.assertEqual(transcribe_calls, 1)
+
+                # 3. Simulate Hub restart (evict both audio_cache & audio_transcripts) -> transparent audio_cache_miss retry!
+                ctx.audio_cache._blobs.clear()
+                ctx.audio_transcripts._entries.clear()
+                with rollout.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-2"}}) + "\n")
+                    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-3"}}) + "\n")
+                    fh.write(json.dumps({"type": "turn_context", "payload": {"turn_id": "turn-3"}}) + "\n")
+                    fh.write(
+                        json.dumps(
+                            {
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "item_completed",
+                                    "thread_id": session,
+                                    "turn_id": "turn-3",
+                                    "item": {
+                                        "type": "UserMessage",
+                                        "content": [{"type": "text", "text": "Try once more."}],
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+                    fh.write(
+                        json.dumps(
+                            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "id": "ctc_3", "call_id": "outer_3"}}
+                        )
+                        + "\n"
+                    )
+                res3 = bridge.handle_execute({"code": code}, meta=self._codex_meta(session, "turn-3", item="ctc_3", call="exec-3"))
+                self.assertFalse(res3.get("isError"), msg=str(res3))
+                self.assertEqual(transcribe_calls, 2)
+        finally:
+            bridge.close()
+            srv.shutdown()
+            srv.server_close()
+            ctx.close()
+
+    def test_pretool_hook_extracts_codex_local_audio_and_input_audio_url(self) -> None:
+        wav_disk = self.tmp / "disk_voice.wav"
+        wav_bytes = _fake_wav_bytes(b"codex-disk")
+        wav_disk.write_bytes(wav_bytes)
+        b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+        # 1. Codex response_item with sibling <audio path="..."> + input_audio.audio_url prefers on-disk URI
+        t_resp = self.tmp / "codex_resp.jsonl"
+        t_resp.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "session_meta", "payload": {"id": "sess-1"}}),
+                    json.dumps({"type": "turn_context", "payload": {"turn_id": "t-1"}}),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "[File: Voice; ref=file_1]"},
+                                    {"type": "input_text", "text": f'<audio name=[Audio #1] path="{wav_disk}">'},
+                                    {"type": "input_audio", "audio_url": f"data:audio/wav;base64,{b64}"},
+                                    {"type": "input_text", "text": "</audio>"},
+                                ],
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "input_text",
+                                        "text": 'Delegated task finished. Read the result with task_status {"taskId":"t-9"}',
+                                    }
+                                ],
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        msgs, media_items, _ = pretool_hook.extract_trusted_context_bundle(
+            str(t_resp), codex_session="sess-1", codex_turn="t-1"
+        )
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(len(media_items), 1)
+        self.assertEqual(media_items[0]["uri"], str(wav_disk.resolve()))
+        self.assertEqual(media_items[0]["mime_type"], "audio/wav")
+
+        # 2. Standalone input_audio.audio_url without disk file extracts inline base64, and local_audio extracts URI
+        _, aud_inline = pretool_hook._extract_structured_content_media(
+            [{"type": "input_audio", "audio_url": f"data:audio/wav;base64,{b64}"}]
+        )
+        self.assertEqual(aud_inline, [{"mime_type": "audio/wav", "data": b64}])
+        _, aud_local = pretool_hook._extract_structured_content_media(
+            [{"type": "local_audio", "path": str(wav_disk)}]
+        )
+        self.assertEqual(aud_local, [{"mime_type": "audio/wav", "uri": str(wav_disk.resolve())}])
+
+    def test_intent_hook_codex_retries_missing_audio_after_hub_restart(self) -> None:
+        data_dir = self.tmp / "hub-intent-retry"
+        ctx = SignetContext(data_dir, judge_config=JudgeConfig(provider="heuristic"))
+        _, token = ctx.store.create_agent(
+            "codex-intent-agent",
+            "Codex Intent Agent",
+            [{"integration": "github", "instance": "default"}],
+            escalation_mode="conversational_deny",
+            assurance_tier="isolated",
+        )
+        srv = create_server("127.0.0.1", 0, ctx)
+        hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+        host_key_path = self.tmp / "host.key"
+        host_key_path.write_text(ctx.host_key_for_bearer(token).hex(), encoding="ascii")
+        cache_file = self.tmp / "hook_cache.json"
+
+        fake_home = self.tmp / "home"
+        att_dir = fake_home / ".t3" / "userdata" / "attachments"
+        att_dir.mkdir(parents=True)
+        wav = att_dir / "rec-retry.wav"
+        wav_bytes = _fake_wav_bytes(b"codex-intent-retry")
+        wav.write_bytes(wav_bytes)
+        wav_sha = hashlib.sha256(wav_bytes).hexdigest()
+
+        # Seed stale local hook cache claiming Hub already has wav_sha (simulating pre-restart cache)
+        cache_file.write_text(
+            json.dumps(
+                {
+                    "servers": {hub_url: {"instance_id": "stale-hub-id", "hashes": [], "audio_hashes": [wav_sha]}},
+                    "files": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        prompt = (
+            '<t3_context version="1"><context kind="file" id="f1">mimeType: audio/wav</context></t3_context>\n'
+            f'[Attached file "rec-retry.wav" is saved at: {wav}]'
+        )
+        try:
+            with mock.patch.object(Path, "home", return_value=fake_home), mock.patch.dict(
+                os.environ,
+                {"SIGNET_HOST_KEY_FILE": str(host_key_path), "SIGNET_HOOK_CACHE_PATH": str(cache_file), "SIGNET_QUIET": "1"},
+            ):
+                res = intent_hook.process_event(
+                    {
+                        "hook_event_name": "UserPromptSubmit",
+                        "session_id": "codex-retry-sess",
+                        "turn_id": "turn-1",
+                        "prompt": prompt,
+                    },
+                    hub_url=hub_url,
+                    token=token,
+                    has_host_key=True,
+                )
+            self.assertTrue(res.get("ok"), msg=str(res))
+            self.assertNotIn("missing_audio", res)
+            self.assertIn(wav_sha, res.get("cached_audio_hashes") or [])
+            self.assertIsNotNone(ctx.audio_cache.get_blob(wav_sha))
+            ledger_ctx = ctx.ledger.get_session_context("codex-intent-agent", "codex-retry-sess")
+            self.assertIsNotNone(ledger_ctx)
+            assert ledger_ctx is not None
+            self.assertIn(wav_sha, ledger_ctx["media_refs"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ctx.close()
+
+    def test_compress_audio_bytes_shrinks_large_uncompressed_wav_only(self) -> None:
+        from agent_signet.audio import UNCOMPRESSED_AUDIO_COMPRESS_THRESHOLD, compress_audio_bytes
+
+        small_wav = _fake_wav_bytes(b"tiny")
+        out_small, mime_small = compress_audio_bytes(small_wav, "audio/wav")
+        self.assertEqual((out_small, mime_small), (small_wav, "audio/wav"))
+
+        # Large WAV (> 256 KB) triggers ffmpeg downsampling when available and smaller
+        big_wav = _fake_wav_bytes(b"x" * 10000)
+        self.assertGreater(len(big_wav), UNCOMPRESSED_AUDIO_COMPRESS_THRESHOLD)
+
+        def fake_ffmpeg(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            Path(cmd[-1]).write_bytes(b"ID3" + b"\x00" * 4096)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch("agent_signet.audio.shutil.which", return_value="/usr/bin/ffmpeg"), mock.patch(
+            "agent_signet.audio.subprocess.run", side_effect=fake_ffmpeg
+        ):
+            out_big, mime_big = compress_audio_bytes(big_wav, "audio/wav")
+        self.assertEqual(mime_big, "audio/mpeg")
+        self.assertLess(len(out_big), len(big_wav))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2164,10 +2164,17 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if str(r or "").strip()
             ]
             cached_audio_hashes: list[str] = []
+            still_missing_audio: list[str] = []
             if inline_uaud or arefs:
-                resolved_uaud, cached_audio_hashes, _ = ctx.audio_cache.resolve_and_merge(inline_uaud, arefs)
+                resolved_uaud, cached_audio_hashes, missing_audio = ctx.audio_cache.resolve_and_merge(inline_uaud, arefs)
                 if resolved_uaud:
                     ctx.prewarm_audio(resolved_uaud)
+                for mh in missing_audio:
+                    if ctx.audio_transcripts.has_or_inflight(mh):
+                        if mh not in cached_audio_hashes:
+                            cached_audio_hashes.append(mh)
+                    else:
+                        still_missing_audio.append(mh)
                 for h in cached_audio_hashes:
                     if h not in raw_media:
                         raw_media.append(h)
@@ -2184,6 +2191,18 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
             if not texts and cached_audio_hashes:
                 texts = ["[Voice attachment]"]
+
+            if not texts and still_missing_audio and session_id:
+                self._send_json(
+                    200,
+                    {
+                        "ok": False,
+                        "session_id": session_id,
+                        "missing_audio": still_missing_audio,
+                        "server_instance_id": ctx.image_cache.instance_id,
+                    },
+                )
+                return
 
             if not session_id or not texts:
                 self._send_json(400, {"error": "session_id and non-empty text/prompts are required."})
@@ -2219,9 +2238,11 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 "seq": last_entry.seq,
                 "chain_head": last_entry.entry_hash,
             }
-            if cached_audio_hashes:
+            if cached_audio_hashes or still_missing_audio:
                 append_resp["cached_audio_hashes"] = cached_audio_hashes
                 append_resp["server_instance_id"] = ctx.image_cache.instance_id
+            if still_missing_audio:
+                append_resp["missing_audio"] = still_missing_audio
             self._send_json(200, append_resp)
 
         def _handle_intent_close_turn(self) -> None:

@@ -1057,9 +1057,31 @@ def _is_audio_mime(raw_mime: Any) -> bool:
     return bool(_normalize_audio_mime(raw_mime))
 
 
-def _compress_audio_bytes_if_needed(raw: bytes, mime: str, max_bytes: int = MAX_INLINE_AUDIO_BYTES) -> tuple[bytes, str]:
+_UNCOMPRESSED_AUDIO_MIMES = frozenset({"audio/wav", "audio/aiff", "audio/flac"})
+_UNCOMPRESSED_AUDIO_COMPRESS_THRESHOLD = 256 * 1024
+_DATA_AUDIO_URL_RE = re.compile(
+    r"^data:(audio/[a-z0-9.+-]+)(?:;[a-z0-9_.+-]+=[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)$",
+    flags=re.IGNORECASE,
+)
+_AUDIO_TAG_PATH_RE = re.compile(r'<audio\b[^>]*\bpath="([^"]+)"', flags=re.IGNORECASE)
+
+
+def _compress_audio_bytes_if_needed(
+    raw: bytes,
+    mime: str,
+    max_bytes: int = MAX_INLINE_AUDIO_BYTES,
+    compress_uncompressed_over: int = _UNCOMPRESSED_AUDIO_COMPRESS_THRESHOLD,
+) -> tuple[bytes, str]:
     norm_mime = _normalize_audio_mime(mime) or "audio/wav"
-    if not raw or len(raw) <= max_bytes:
+    if not raw:
+        return raw, norm_mime
+    is_oversized = len(raw) > max_bytes
+    is_large_uncompressed = (
+        norm_mime in _UNCOMPRESSED_AUDIO_MIMES
+        and compress_uncompressed_over > 0
+        and len(raw) > compress_uncompressed_over
+    )
+    if not is_oversized and not is_large_uncompressed:
         return raw, norm_mime
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -1082,7 +1104,7 @@ def _compress_audio_bytes_if_needed(raw: bytes, mime: str, max_bytes: int = MAX_
                 continue
             if proc.returncode == 0 and out_path.is_file():
                 out_bytes = out_path.read_bytes()
-                if out_bytes and len(out_bytes) <= max_bytes:
+                if out_bytes and len(out_bytes) <= max_bytes and (is_oversized or len(out_bytes) < len(raw)):
                     return out_bytes, out_mime
     return raw, norm_mime
 
@@ -1099,11 +1121,11 @@ def _load_audio_item(item: dict[str, Any], max_bytes: int = MAX_AUDIO_BYTES) -> 
             return None
         if not raw or len(raw) > max_bytes:
             return None
-        if len(raw) > MAX_INLINE_AUDIO_BYTES:
-            raw, mime = _compress_audio_bytes_if_needed(raw, mime)
-            if len(raw) > MAX_AUDIO_BYTES:
+        cmp_raw, cmp_mime = _compress_audio_bytes_if_needed(raw, mime)
+        if cmp_raw is not raw or cmp_mime != mime:
+            if len(cmp_raw) > MAX_AUDIO_BYTES:
                 return None
-            return {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}
+            return {"mime_type": cmp_mime, "data": base64.b64encode(cmp_raw).decode("ascii")}
         return {"mime_type": mime, "data": b64}
     uri = str(item.get("uri") or item.get("path") or "").strip()
     if uri.startswith("file://"):
@@ -1125,8 +1147,7 @@ def _load_audio_item(item: dict[str, Any], max_bytes: int = MAX_AUDIO_BYTES) -> 
         return None
     if not raw or len(raw) > max_bytes:
         return None
-    if len(raw) > MAX_INLINE_AUDIO_BYTES:
-        raw, mime = _compress_audio_bytes_if_needed(raw, mime)
+    raw, mime = _compress_audio_bytes_if_needed(raw, mime)
     return {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}
 
 
@@ -1145,9 +1166,9 @@ def _hash_audio_item(
             return None
         if not raw or len(raw) > max_bytes:
             return None
-        if len(raw) > MAX_INLINE_AUDIO_BYTES:
-            raw, mime = _compress_audio_bytes_if_needed(raw, mime)
-            return hashlib.sha256(raw).hexdigest(), mime, raw, None
+        cmp_raw, cmp_mime = _compress_audio_bytes_if_needed(raw, mime)
+        if cmp_raw is not raw or cmp_mime != mime:
+            return hashlib.sha256(cmp_raw).hexdigest(), cmp_mime, cmp_raw, None
         return hashlib.sha256(raw).hexdigest(), mime, None, b64
     uri = str(item.get("uri") or item.get("path") or "").strip()
     if uri.startswith("file://"):
@@ -1178,8 +1199,7 @@ def _hash_audio_item(
         return None
     if not raw or len(raw) > max_bytes:
         return None
-    if len(raw) > MAX_INLINE_AUDIO_BYTES:
-        raw, mime = _compress_audio_bytes_if_needed(raw, mime)
+    raw, mime = _compress_audio_bytes_if_needed(raw, mime)
     digest = hashlib.sha256(raw).hexdigest()
     fcache[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "sha256": digest, "mime_type": mime}
     return digest, mime, raw, None
@@ -1307,11 +1327,11 @@ _T3_AUDIO_CONTEXT_RE = re.compile(
 )
 _T3_ATTACHED_FILE_RE = re.compile(r'\[Attached file "[^"]+" is saved at:\s*([^\]]+)\]')
 _DELEGATED_TASK_WAKEUP_RE = re.compile(
-    r'^Delegated task "[^"\n]+" \[[A-Za-z0-9_ -]+\] in child thread \S+',
+    r'^(?:Delegated task "[^"\n]+" \[[A-Za-z0-9_ -]+\] in child thread \S+|Delegated task finished\. Read the result with task_status\b)',
 )
 _TRANSCRIPT_MEM_CACHE: dict[tuple[str, int, str], dict[str, Any]] = {}
 _TRANSCRIPT_DISK_THRESHOLD = 32 * 1024
-_TRANSCRIPT_CACHE_VERSION = 3
+_TRANSCRIPT_CACHE_VERSION = 4
 
 
 def _is_synthetic_delegated_wakeup(text: str) -> bool:
@@ -1391,11 +1411,37 @@ def _extract_structured_content_media(content: Any) -> tuple[list[dict[str, Any]
     auds: list[dict[str, Any]] = []
     if not isinstance(content, list):
         return imgs, auds
+    seen_aud_uris: set[str] = set()
+    last_audio_tag_path = ""
     for item in content:
         if not isinstance(item, dict):
             continue
         itype = str(item.get("type") or "").strip().lower()
         if itype in ("tool_result", "function_response", "tool_use", "thinking"):
+            continue
+        if itype in ("input_text", "text"):
+            txt = item.get("text")
+            if isinstance(txt, str) and "<audio" in txt and 'path="' in txt:
+                m_path = _AUDIO_TAG_PATH_RE.search(txt)
+                if m_path:
+                    last_audio_tag_path = m_path.group(1).strip()
+            continue
+        if itype == "local_audio":
+            raw_path = str(item.get("path") or item.get("uri") or "").strip()
+            if raw_path.startswith("file://"):
+                raw_path = raw_path[7:]
+            if not raw_path:
+                continue
+            try:
+                resolved = Path(raw_path).expanduser().resolve()
+            except OSError:
+                continue
+            mime = _normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "") or _AUDIO_EXT_TO_MIME.get(resolved.suffix.lower(), "")
+            if mime and resolved.is_file():
+                key = str(resolved)
+                if key not in seen_aud_uris:
+                    seen_aud_uris.add(key)
+                    auds.append({"mime_type": mime, "uri": key})
             continue
         if itype in ("input_audio", "audio"):
             ia = item.get("input_audio") if isinstance(item.get("input_audio"), dict) else None
@@ -1408,6 +1454,28 @@ def _extract_structured_content_media(content: Any) -> tuple[list[dict[str, Any]
                 mime = _normalize_audio_mime(src.get("media_type") or src.get("mime_type") or "audio/wav")
                 if mime:
                     auds.append({"mime_type": mime, "data": src["data"].strip()})
+            elif isinstance(item.get("audio_url"), str) and item["audio_url"].strip():
+                used_path = False
+                if last_audio_tag_path:
+                    try:
+                        resolved = Path(last_audio_tag_path).expanduser().resolve()
+                        ext_mime = _AUDIO_EXT_TO_MIME.get(resolved.suffix.lower(), "")
+                        if ext_mime and resolved.is_file():
+                            key = str(resolved)
+                            if key not in seen_aud_uris:
+                                seen_aud_uris.add(key)
+                                auds.append({"mime_type": ext_mime, "uri": key})
+                            used_path = True
+                    except OSError:
+                        pass
+                    last_audio_tag_path = ""
+                if not used_path:
+                    m_url = _DATA_AUDIO_URL_RE.match(item["audio_url"].strip())
+                    if m_url:
+                        mime = _normalize_audio_mime(m_url.group(1))
+                        b64 = re.sub(r"\s+", "", m_url.group(2))
+                        if mime and b64:
+                            auds.append({"mime_type": mime, "data": b64})
             else:
                 mime = _normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "")
                 if mime and (item.get("data") or item.get("uri") or item.get("path")):
@@ -1852,7 +1920,10 @@ def extract_trusted_context_bundle(
     if len(_TRANSCRIPT_MEM_CACHE) > 32:
         _TRANSCRIPT_MEM_CACHE.clear()
     _TRANSCRIPT_MEM_CACHE[mem_key] = cache_entry
-    if fsize >= _TRANSCRIPT_DISK_THRESHOLD:
+    has_oversized_inline_audio = any(
+        isinstance(a, dict) and isinstance(a.get("data"), str) and len(a["data"]) > 65536 for a in cached_audio
+    )
+    if fsize >= _TRANSCRIPT_DISK_THRESHOLD and not has_oversized_inline_audio:
         _save_transcript_cache_entry(disk_key, cache_entry)
 
     if codex_session and (active_turn != codex_turn or user_turn != codex_turn):
