@@ -44,10 +44,23 @@ _MAX_HISTORY_MESSAGES = 20
 _ANCHOR_FIRST_MESSAGES = 4
 _MAX_CODEX_AUDIO_REFS = 8
 _MAX_CODEX_INLINE_AUDIO = 4
+_MAX_PROPOSAL_CHARS = 1600
 
 
 def _is_synthetic_delegated_wakeup(text: str) -> bool:
     return bool(text and _SYNTHETIC_WAKEUP_RE.match(text.strip()))
+
+
+def _extract_agent_message_text(content: Any) -> str:
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        v["text"]
+        for v in content
+        if isinstance(v, dict)
+        and str(v.get("type") or "").lower() in ("text", "output_text")
+        and isinstance(v.get("text"), str)
+    ).strip()
 
 
 def _load_cached_audio_item(item: dict[str, Any]) -> tuple[str, str, bytes] | None:
@@ -257,8 +270,10 @@ def _extract_codex_turn(
     *,
     allow_exec: bool = False,
     root: Path | None = None,
-) -> tuple[list[str], list[dict[str, Any]]]:
+) -> tuple[list[str], list[dict[str, Any]], str]:
     history: list[tuple[str, list[dict[str, Any]]]] = []
+    current_assistant = ""
+    last_assistant_before_latest_user = ""
     active = ""
     have_prompt = False
     pending = ""
@@ -273,7 +288,7 @@ def _extract_codex_turn(
             or source["id"] != session
             or not _is_interactive_codex_source(source, allow_exec=allow_exec, root=root)
         ):
-            return [], []
+            return [], [], ""
         for line in stream:
             # Long sessions contain large binary tool outputs. Never read these
             # as instructions. Only the harness's user event is prompt evidence.
@@ -319,7 +334,12 @@ def _extract_codex_turn(
                     continue
                 item_type = item.get("type")
                 if item_type == "McpToolCall" and active == turn and item.get("id") == call_id:
-                    return [], []
+                    return [], [], ""
+                if item_type == "AgentMessage":
+                    agent_text = _extract_agent_message_text(item.get("content"))
+                    if agent_text:
+                        current_assistant = agent_text[: max(_MAX_PROPOSAL_CHARS, 2000)]
+                    continue
                 if item_type != "UserMessage":
                     continue
                 content = item.get("content")
@@ -334,12 +354,12 @@ def _extract_codex_turn(
                 if not turn_audios and prompt:
                     turn_audios = extract_t3_audio_attachments(prompt)
 
-                # Synthetic delegated-task wakeups must not pollute verified human history or evict
-                # earlier voice notes; only keep the turn open when prior human intent already exists.
+                # Synthetic delegated-task wakeups must not pollute verified human history, evict
+                # earlier voice notes, or overwrite the preceding assistant proposal.
                 if not turn_audios and _is_synthetic_delegated_wakeup(prompt):
                     if active == turn:
                         if pending or not history:
-                            return [], []
+                            return [], [], ""
                         have_prompt = True
                     continue
 
@@ -347,14 +367,17 @@ def _extract_codex_turn(
                     prompt = "[Voice attachment]"
                 if active == turn:
                     if pending or not prompt:
-                        return [], []
+                        return [], [], ""
                     have_prompt = True
                 if prompt:
+                    if current_assistant:
+                        last_assistant_before_latest_user = current_assistant
+                        current_assistant = ""
                     history.append((prompt, turn_audios))
             elif kind == "response_item" and active == turn:
                 if data.get("id") == item_id and have_prompt:
                     if pending:
-                        return [], []
+                        return [], [], ""
                     if event == "custom_tool_call" and data.get("name") == "exec" and call_id.startswith("exec-"):
                         if isinstance(data.get("call_id"), str) and data["call_id"]:
                             pending = data["call_id"]
@@ -376,11 +399,11 @@ def _extract_codex_turn(
                 elif pending_cell_id and event == "function_call" and data.get("name") == "wait":
                     wait_cid = _wait_cell_id(data.get("arguments"))
                     if wait_cid is None:
-                        return [], []
+                        return [], [], ""
                     if wait_cid == pending_cell_id:
                         wcall = data.get("call_id")
                         if not isinstance(wcall, str) or not wcall:
-                            return [], []
+                            return [], [], ""
                         pending_wait_calls.add(wcall)
                 if pending and event == "custom_tool_call_output" and data.get("call_id") == pending:
                     # A Codex Code Mode `exec` cell can yield while still running (for example,
@@ -391,17 +414,17 @@ def _extract_codex_turn(
                         if running_cid:
                             pending_cell_id = running_cid
                             continue
-                    return [], []
+                    return [], [], ""
                 if pending and event == "function_call_output":
                     out_call_id = data.get("call_id")
                     if not pending_is_exec and out_call_id == pending:
-                        return [], []
+                        return [], [], ""
                     if pending_cell_id and out_call_id in pending_wait_calls:
                         pending_wait_calls.discard(out_call_id)
                         if _running_cell_id(data.get("output")) != pending_cell_id:
-                            return [], []
+                            return [], [], ""
     if not (active == turn and have_prompt and pending and history):
-        return [], []
+        return [], [], ""
     if len(history) > _MAX_HISTORY_MESSAGES:
         tail_count = _MAX_HISTORY_MESSAGES - _ANCHOR_FIRST_MESSAGES
         compacted = history[:_ANCHOR_FIRST_MESSAGES] + history[-tail_count:]
@@ -412,7 +435,10 @@ def _extract_codex_turn(
     for idx, (_, auds) in enumerate(compacted):
         for aud in auds:
             positioned_audios.append({**aud, "message_index": idx})
-    return messages, positioned_audios
+    cleaned_proposal = last_assistant_before_latest_user.strip()
+    if len(cleaned_proposal) > _MAX_PROPOSAL_CHARS:
+        cleaned_proposal = cleaned_proposal[:_MAX_PROPOSAL_CHARS] + "\n...[truncated]"
+    return messages, positioned_audios, cleaned_proposal
 
 
 def _messages(
@@ -426,7 +452,7 @@ def _messages(
     allow_exec: bool = False,
     root: Path | None = None,
 ) -> list[str]:
-    messages, _ = _extract_codex_turn(path, session, turn, item_id, call_id, code, allow_exec=allow_exec, root=root)
+    messages, _, _ = _extract_codex_turn(path, session, turn, item_id, call_id, code, allow_exec=allow_exec, root=root)
     return messages
 
 
@@ -513,7 +539,9 @@ def codex_registration(
         if path is None:
             return None
         allow_exec = os.environ.get("SIGNET_ALLOW_CODEX_EXEC", "").strip() == "1"
-        messages, audio_items = _extract_codex_turn(path, session, turn, item, call, code, allow_exec=allow_exec, root=root)
+        messages, audio_items, preceding_proposal = _extract_codex_turn(
+            path, session, turn, item, call, code, allow_exec=allow_exec, root=root
+        )
         if not messages:
             return None
         inline_audio, audio_refs, audio_positions = _prepare_codex_audio_fields(
@@ -530,6 +558,8 @@ def codex_registration(
         "execution_id": "call:" + hashlib.sha256(b"codex-mcp-v1\x00" + identity).hexdigest(),
         "user_messages": messages,
     }
+    if preceding_proposal:
+        reg["preceding_assistant_proposal"] = preceding_proposal
     if inline_audio:
         reg["user_audio"] = inline_audio
     if audio_refs:
