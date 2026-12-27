@@ -462,10 +462,20 @@ class ConversationLedger:
                 sess.harness = harness.strip().lower()
             self._sessions.move_to_end(key)
 
+        def _attach_media_to_existing(target: LedgerEntry) -> None:
+            if not norm_media:
+                return
+            existing_for_entry = set(target.media_refs) | set(sess.entry_media_refs.get(target.seq, ()))
+            added_refs = tuple(r for r in norm_media if r not in existing_for_entry)
+            if added_refs:
+                sess.entry_media_refs[target.seq] = sess.entry_media_refs.get(target.seq, ()) + added_refs
+                sess.rebuild_projections()
+
         # Idempotent deduplication for hooks that fire multiple times per turn (e.g., PreInvocation)
         if client_seq is not None and client_seq <= sess.max_client_seq and sess.entries:
             existing = sess.client_seq_index.get(client_seq)
             if existing is not None and existing.text == cleaned:
+                _attach_media_to_existing(existing)
                 if norm_turn:
                     sess.active_turn_id = norm_turn
                 sess.turn_open = True
@@ -478,6 +488,7 @@ class ConversationLedger:
                 (norm_turn and last.turn_id == norm_turn)
                 or (client_seq is not None and last.client_seq == client_seq)
             ):
+                _attach_media_to_existing(last)
                 sess.turn_open = True
                 return last, False
 

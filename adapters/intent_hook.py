@@ -241,6 +241,7 @@ def process_event(
         sys.path.insert(0, root_dir)
     from adapters.pretool_hook import (
         _extract_audio_positions,
+        _extract_structured_content_media,
         _extract_t3_audio_attachments,
         _extract_user_envelope,
         _is_audio_mime,
@@ -250,6 +251,50 @@ def process_event(
         _record_server_cached_media,
         _save_hook_cache,
     )
+
+    def _post_intent_append_with_audio_retry(
+        base_body: dict[str, Any],
+        audio_items: list[dict[str, Any]],
+        *,
+        include_positions: bool = True,
+    ) -> dict[str, Any]:
+        hub_target = hub_url.rstrip("/")
+        hub_cache = _load_hook_cache() if audio_items else {}
+        hub_cache_dirty = False
+        inline_aud: list[dict[str, str]] = []
+        aud_refs: list[str] = []
+        aud_positions: dict[str, int] = {}
+        if audio_items:
+            inline_aud, aud_refs, hub_cache_dirty = _prepare_audio_payload(audio_items, hub_target, hub_cache)
+            if include_positions:
+                aud_positions = _extract_audio_positions(audio_items, hub_cache)
+
+        def _build_body(auds: list[dict[str, str]], arefs: list[str]) -> dict[str, Any]:
+            req_body = dict(base_body)
+            if auds:
+                req_body["user_audio"] = auds
+            if arefs:
+                req_body["user_audio_refs"] = arefs
+            if include_positions and aud_positions and (auds or arefs):
+                req_body["user_audio_positions"] = aud_positions
+            return req_body
+
+        res = _post_signed(hub_url, "/v1/intent/append", token, _build_body(inline_aud, aud_refs))
+        missing = res.get("missing_audio") if isinstance(res, dict) else None
+        if audio_items and isinstance(missing, list) and missing:
+            retry_aud, retry_refs, retry_dirty = _prepare_audio_payload(
+                audio_items,
+                hub_target,
+                hub_cache,
+                force_hashes={str(h).strip().lower() for h in missing if str(h or "").strip()},
+            )
+            hub_cache_dirty = hub_cache_dirty or retry_dirty
+            res = _post_signed(hub_url, "/v1/intent/append", token, _build_body(retry_aud, retry_refs))
+        if audio_items and isinstance(res, dict) and _record_server_cached_media(hub_target, res, hub_cache):
+            hub_cache_dirty = True
+        if hub_cache_dirty:
+            _save_hook_cache(hub_cache)
+        return res
 
     # Antigravity PreInvocation
     if harness == "antigravity" or event == "PreInvocation":
@@ -290,19 +335,10 @@ def process_event(
         if not msgs and not audio_items:
             return {"skipped": "no_user_messages"}
 
-        hub_cache = _load_hook_cache() if audio_items else {}
-        hub_cache_dirty = False
-        inline_aud: list[dict[str, str]] = []
-        aud_refs: list[str] = []
-        aud_positions: dict[str, int] = {}
-        if audio_items:
-            inline_aud, aud_refs, hub_cache_dirty = _prepare_audio_payload(audio_items, hub_url.rstrip("/"), hub_cache)
-            aud_positions = _extract_audio_positions(audio_items, hub_cache)
-
         # Append monotonically; Hub deduplicates identical trailing entries on repeated invocations.
         inv_num = payload.get("invocationNum")
         effective_turn = turn_id or f"inv-{max(len(msgs), 1)}"
-        req_body: dict[str, Any] = {
+        base_body: dict[str, Any] = {
             "session_id": session_id,
             "turn_id": effective_turn,
             "prompts": msgs,
@@ -310,18 +346,7 @@ def process_event(
             "harness": "antigravity",
             "invocation_num": inv_num,
         }
-        if inline_aud:
-            req_body["user_audio"] = inline_aud
-        if aud_refs:
-            req_body["user_audio_refs"] = aud_refs
-        if aud_positions and (inline_aud or aud_refs):
-            req_body["user_audio_positions"] = aud_positions
-        res = _post_signed(hub_url, "/v1/intent/append", token, req_body)
-        if audio_items and _record_server_cached_media(hub_url.rstrip("/"), res, hub_cache):
-            hub_cache_dirty = True
-        if hub_cache_dirty:
-            _save_hook_cache(hub_cache)
-        return res
+        return _post_intent_append_with_audio_retry(base_body, audio_items, include_positions=True)
 
     # Codex UserPromptSubmit
     if event == "UserPromptSubmit" or harness == "codex":
@@ -333,7 +358,19 @@ def process_event(
             return {"rejected": f"non_human_source:{sess_source}"}
 
         raw_prompt = str(payload.get("prompt") or payload.get("user_prompt") or payload.get("input") or "").strip()
-        audio_items = _extract_t3_audio_attachments(raw_prompt) if raw_prompt else []
+        audio_items: list[dict[str, Any]] = []
+        for field_name in ("media", "attachments", "content"):
+            raw_field = payload.get(field_name)
+            if isinstance(raw_field, list):
+                _, c_auds = _extract_structured_content_media(raw_field)
+                for aud in c_auds:
+                    audio_items.append({**aud, "message_index": 0})
+                for m in raw_field:
+                    if isinstance(m, dict) and _is_audio_mime(m.get("mime_type") or m.get("mimeType") or ""):
+                        if m.get("data") or m.get("uri") or m.get("path"):
+                            audio_items.append({**m, "message_index": 0})
+        if not audio_items and raw_prompt:
+            audio_items = [{**ta, "message_index": 0} for ta in _extract_t3_audio_attachments(raw_prompt)]
         prewarm_res = _prewarm_local_guard_audio(effective_guard_url, audio_items) if (audio_items and effective_guard_url) else {}
 
         if not has_host_key or not token:
@@ -341,29 +378,14 @@ def process_event(
         if not raw_prompt and not audio_items:
             return {"skipped": "empty_prompt"}
 
-        hub_cache = _load_hook_cache() if audio_items else {}
-        hub_cache_dirty = False
-        inline_aud = []
-        aud_refs = []
-        if audio_items:
-            inline_aud, aud_refs, hub_cache_dirty = _prepare_audio_payload(audio_items, hub_url.rstrip("/"), hub_cache)
-        req_body = {
+        base_body = {
             "session_id": session_id,
             "turn_id": turn_id,
             "text": raw_prompt,
             "source": sess_source or "cli",
             "harness": "codex",
         }
-        if inline_aud:
-            req_body["user_audio"] = inline_aud
-        if aud_refs:
-            req_body["user_audio_refs"] = aud_refs
-        res = _post_signed(hub_url, "/v1/intent/append", token, req_body)
-        if audio_items and _record_server_cached_media(hub_url.rstrip("/"), res, hub_cache):
-            hub_cache_dirty = True
-        if hub_cache_dirty:
-            _save_hook_cache(hub_cache)
-        return res
+        return _post_intent_append_with_audio_retry(base_body, audio_items, include_positions=True)
 
     return {"skipped": f"unhandled_event:{event}"}
 

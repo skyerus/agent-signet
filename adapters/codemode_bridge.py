@@ -809,6 +809,8 @@ class CodeModeBridge:
         self._peers_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._scope_metadata: dict[str, str] = {}
         self._last_fetch_from_cache = False
+        self._hub_audio_instance_id = ""
+        self._hub_audio_hashes: list[str] = []
         # Pre-warmed single-use secretless child process to eliminate ~45ms Python startup per signet_execute
         self._warm_lock = threading.Lock()
         self._warm_proc: subprocess.Popen[str] | None = None
@@ -1673,11 +1675,38 @@ class CodeModeBridge:
             exec_id = "call:" + secrets.token_hex(32)
             from agent_signet.codex_intent import codex_registration
 
-            registration = codex_registration(meta, code)
+            registration = codex_registration(meta, code, known_audio_hashes=set(self._hub_audio_hashes))
             if registration:
                 verdict = self._post("/v1/evaluate", registration)
+                if (
+                    verdict.get("decision") == "ask"
+                    and verdict.get("tier") == "audio_cache_miss"
+                    and isinstance(verdict.get("needs_audio"), list)
+                ):
+                    srv_id = str(verdict.get("server_instance_id") or "").strip()
+                    if srv_id and srv_id != self._hub_audio_instance_id:
+                        self._hub_audio_instance_id = srv_id
+                        self._hub_audio_hashes = []
+                    else:
+                        missing = {str(h or "").strip().lower() for h in verdict["needs_audio"] if str(h or "").strip()}
+                        self._hub_audio_hashes = [h for h in self._hub_audio_hashes if h not in missing]
+                    registration = codex_registration(meta, code, known_audio_hashes=set(self._hub_audio_hashes))
+                    if not registration:
+                        raise ValueError("Codex intent registration failed during audio cache retry")
+                    verdict = self._post("/v1/evaluate", registration)
                 if verdict.get("decision") != "allow" or verdict.get("execution_id") != registration["execution_id"]:
                     raise ValueError(verdict.get("reason") or "Codex intent registration failed")
+                srv_id = str(verdict.get("server_instance_id") or "").strip()
+                cached_aud = verdict.get("cached_audio_hashes")
+                if srv_id and isinstance(cached_aud, list) and cached_aud:
+                    if srv_id != self._hub_audio_instance_id:
+                        self._hub_audio_instance_id = srv_id
+                        self._hub_audio_hashes = []
+                    for h in cached_aud:
+                        hs = str(h or "").strip().lower()
+                        if hs and hs not in self._hub_audio_hashes:
+                            self._hub_audio_hashes.append(hs)
+                    self._hub_audio_hashes = self._hub_audio_hashes[-128:]
                 exec_id = registration["execution_id"]
             return exec_id
         # Acquire a fresh single-use secretless child runner (pre-warmed in background for ~0ms cold start)

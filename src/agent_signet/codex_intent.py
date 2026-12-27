@@ -7,27 +7,86 @@ turn, and leave authentication and the actual decision to the Hub.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import threading
-from collections import deque
+from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from .audio import (
+    MAX_AUDIO_BYTES,
+    extract_structured_audio_blocks,
+    extract_t3_audio_attachments,
+    load_and_prepare_audio_item,
+)
 from .host_auth import has_host_key
 
 _ROLLOUT_CACHE_LOCK = threading.Lock()
 _ROLLOUT_CACHE: dict[tuple[str, str], tuple[str, tuple[int, int, int, int, bytes], Path]] = {}
+_AUDIO_FILE_CACHE_LOCK = threading.Lock()
+_AUDIO_FILE_CACHE: OrderedDict[tuple[str, int, int], tuple[str, str, bytes]] = OrderedDict()
 _RUNNING_CELL_RE = re.compile(
     r"^Script running with cell ID ([A-Za-z0-9:_-]{1,64})\nWall time [0-9]+(?:\.[0-9]+)? seconds?\nOutput:(?:\n|$)"
 )
+_SYNTHETIC_WAKEUP_RE = re.compile(
+    r'^(?:Delegated task finished\. Read the result with task_status\b|Delegated task "[^"\n]+" \[[A-Za-z0-9_ -]+\] in child thread \S+)'
+)
 _MAX_FORK_DEPTH = 8
+_MAX_HISTORY_MESSAGES = 20
+_ANCHOR_FIRST_MESSAGES = 4
+_MAX_CODEX_AUDIO_REFS = 8
+_MAX_CODEX_INLINE_AUDIO = 4
+
+
+def _is_synthetic_delegated_wakeup(text: str) -> bool:
+    return bool(text and _SYNTHETIC_WAKEUP_RE.match(text.strip()))
+
+
+def _load_cached_audio_item(item: dict[str, Any]) -> tuple[str, str, bytes] | None:
+    """Load/compress/hash a trusted Codex audio attachment with in-process mtime/size caching."""
+    if not isinstance(item, dict):
+        return None
+    if isinstance(item.get("data"), str) and item["data"].strip():
+        return load_and_prepare_audio_item(item, max_bytes=MAX_AUDIO_BYTES, require_magic=False)
+    uri = str(item.get("uri") or item.get("path") or "").strip()
+    if uri.startswith("file://"):
+        uri = uri[7:]
+    if not uri:
+        return None
+    try:
+        resolved = Path(uri).expanduser().resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    if not resolved.is_file() or st.st_size <= 0 or st.st_size > MAX_AUDIO_BYTES:
+        return None
+    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    with _AUDIO_FILE_CACHE_LOCK:
+        hit = _AUDIO_FILE_CACHE.get(cache_key)
+        if hit is not None:
+            _AUDIO_FILE_CACHE.move_to_end(cache_key)
+            return hit
+    loaded = load_and_prepare_audio_item(
+        {**item, "uri": str(resolved)},
+        max_bytes=MAX_AUDIO_BYTES,
+        require_magic=True,
+    )
+    if loaded is None:
+        return None
+    with _AUDIO_FILE_CACHE_LOCK:
+        _AUDIO_FILE_CACHE[cache_key] = loaded
+        _AUDIO_FILE_CACHE.move_to_end(cache_key)
+        while len(_AUDIO_FILE_CACHE) > 64:
+            _AUDIO_FILE_CACHE.popitem(last=False)
+    return loaded
 
 
 def _running_cell_id(output: Any) -> str:
@@ -188,7 +247,7 @@ def _is_interactive_codex_source(
     return norm in ("cli", "vscode", "appserver")
 
 
-def _messages(
+def _extract_codex_turn(
     path: Path,
     session: str,
     turn: str,
@@ -198,8 +257,8 @@ def _messages(
     *,
     allow_exec: bool = False,
     root: Path | None = None,
-) -> list[str]:
-    history: deque[str] = deque(maxlen=12)
+) -> tuple[list[str], list[dict[str, Any]]]:
+    history: list[tuple[str, list[dict[str, Any]]]] = []
     active = ""
     have_prompt = False
     pending = ""
@@ -214,7 +273,7 @@ def _messages(
             or source["id"] != session
             or not _is_interactive_codex_source(source, allow_exec=allow_exec, root=root)
         ):
-            return []
+            return [], []
         for line in stream:
             # Long sessions contain large binary tool outputs. Never read these
             # as instructions. Only the harness's user event is prompt evidence.
@@ -260,24 +319,42 @@ def _messages(
                     continue
                 item_type = item.get("type")
                 if item_type == "McpToolCall" and active == turn and item.get("id") == call_id:
-                    return []
+                    return [], []
                 if item_type != "UserMessage":
+                    continue
+                content = item.get("content")
+                if not isinstance(content, list):
                     continue
                 prompt = "\n".join(
                     v["text"]
-                    for v in item["content"]
+                    for v in content
                     if isinstance(v, dict) and v.get("type") == "text" and isinstance(v.get("text"), str)
                 ).strip()
+                turn_audios = extract_structured_audio_blocks(content)
+                if not turn_audios and prompt:
+                    turn_audios = extract_t3_audio_attachments(prompt)
+
+                # Synthetic delegated-task wakeups must not pollute verified human history or evict
+                # earlier voice notes; only keep the turn open when prior human intent already exists.
+                if not turn_audios and _is_synthetic_delegated_wakeup(prompt):
+                    if active == turn:
+                        if pending or not history:
+                            return [], []
+                        have_prompt = True
+                    continue
+
+                if not prompt and turn_audios:
+                    prompt = "[Voice attachment]"
                 if active == turn:
                     if pending or not prompt:
-                        return []
+                        return [], []
                     have_prompt = True
                 if prompt:
-                    history.append(prompt)
+                    history.append((prompt, turn_audios))
             elif kind == "response_item" and active == turn:
                 if data.get("id") == item_id and have_prompt:
                     if pending:
-                        return []
+                        return [], []
                     if event == "custom_tool_call" and data.get("name") == "exec" and call_id.startswith("exec-"):
                         if isinstance(data.get("call_id"), str) and data["call_id"]:
                             pending = data["call_id"]
@@ -299,11 +376,11 @@ def _messages(
                 elif pending_cell_id and event == "function_call" and data.get("name") == "wait":
                     wait_cid = _wait_cell_id(data.get("arguments"))
                     if wait_cid is None:
-                        return []
+                        return [], []
                     if wait_cid == pending_cell_id:
                         wcall = data.get("call_id")
                         if not isinstance(wcall, str) or not wcall:
-                            return []
+                            return [], []
                         pending_wait_calls.add(wcall)
                 if pending and event == "custom_tool_call_output" and data.get("call_id") == pending:
                     # A Codex Code Mode `exec` cell can yield while still running (for example,
@@ -314,19 +391,104 @@ def _messages(
                         if running_cid:
                             pending_cell_id = running_cid
                             continue
-                    return []
+                    return [], []
                 if pending and event == "function_call_output":
                     out_call_id = data.get("call_id")
                     if not pending_is_exec and out_call_id == pending:
-                        return []
+                        return [], []
                     if pending_cell_id and out_call_id in pending_wait_calls:
                         pending_wait_calls.discard(out_call_id)
                         if _running_cell_id(data.get("output")) != pending_cell_id:
-                            return []
-    return list(history) if active == turn and have_prompt and pending else []
+                            return [], []
+    if not (active == turn and have_prompt and pending and history):
+        return [], []
+    if len(history) > _MAX_HISTORY_MESSAGES:
+        tail_count = _MAX_HISTORY_MESSAGES - _ANCHOR_FIRST_MESSAGES
+        compacted = history[:_ANCHOR_FIRST_MESSAGES] + history[-tail_count:]
+    else:
+        compacted = history
+    messages = [txt for txt, _ in compacted]
+    positioned_audios: list[dict[str, Any]] = []
+    for idx, (_, auds) in enumerate(compacted):
+        for aud in auds:
+            positioned_audios.append({**aud, "message_index": idx})
+    return messages, positioned_audios
 
 
-def codex_registration(meta: dict[str, Any], code: str) -> dict[str, Any] | None:
+def _messages(
+    path: Path,
+    session: str,
+    turn: str,
+    item_id: str,
+    call_id: str,
+    code: str,
+    *,
+    allow_exec: bool = False,
+    root: Path | None = None,
+) -> list[str]:
+    messages, _ = _extract_codex_turn(path, session, turn, item_id, call_id, code, allow_exec=allow_exec, root=root)
+    return messages
+
+
+def _prepare_codex_audio_fields(
+    audio_items: list[dict[str, Any]],
+    *,
+    known_audio_hashes: set[str] | None = None,
+    max_audio: int = _MAX_CODEX_AUDIO_REFS,
+    max_inline_audio: int = _MAX_CODEX_INLINE_AUDIO,
+) -> tuple[list[dict[str, str]], list[str], dict[str, int]]:
+    """Prepare deduplicated, bounded `(user_audio, user_audio_refs, user_audio_positions)`."""
+    if not audio_items:
+        return [], [], {}
+    known = {str(h).strip().lower() for h in (known_audio_hashes or ()) if str(h).strip()}
+    # Deduplicate by SHA-256 while preserving chronological order (latest position wins if repeated)
+    ordered: list[tuple[str, str, bytes, int]] = []
+    idx_by_hash: dict[str, int] = {}
+    for item in audio_items:
+        msg_idx = item.get("message_index")
+        if isinstance(msg_idx, bool) or not isinstance(msg_idx, int):
+            continue
+        loaded = _load_cached_audio_item(item)
+        if loaded is None:
+            continue
+        digest, mime, raw_bytes = loaded
+        if digest in idx_by_hash:
+            pos_i = idx_by_hash[digest]
+            prev_d, prev_m, prev_raw, _ = ordered[pos_i]
+            ordered[pos_i] = (prev_d, prev_m, prev_raw, msg_idx)
+        else:
+            idx_by_hash[digest] = len(ordered)
+            ordered.append((digest, mime, raw_bytes, msg_idx))
+    if not ordered:
+        return [], [], {}
+    # Keep the newest `max_audio` voice attachments so Hub's ref cap never drops recent speech
+    if len(ordered) > max_audio:
+        ordered = ordered[-max_audio:]
+    # If more than `max_inline_audio` items are uncached on a cold upload, keep only the newest
+    # `max_inline_audio` uncached blobs so Hub's `raw_uaud[:4]` cap never drops the newest turn.
+    uncached_digests = [d for d, _, _, _ in ordered if d not in known]
+    allowed_uncached = set(uncached_digests[-max_inline_audio:]) if len(uncached_digests) > max_inline_audio else set(uncached_digests)
+
+    inline_audio: list[dict[str, str]] = []
+    audio_refs: list[str] = []
+    audio_positions: dict[str, int] = {}
+    for digest, mime, raw_bytes, msg_idx in ordered:
+        if digest in known:
+            audio_refs.append(digest)
+            audio_positions[digest] = msg_idx
+        elif digest in allowed_uncached:
+            inline_audio.append({"mime_type": mime, "data": base64.b64encode(raw_bytes).decode("ascii")})
+            audio_refs.append(digest)
+            audio_positions[digest] = msg_idx
+    return inline_audio, audio_refs, audio_positions
+
+
+def codex_registration(
+    meta: dict[str, Any],
+    code: str,
+    *,
+    known_audio_hashes: set[str] | None = None,
+) -> dict[str, Any] | None:
     """Called only by the protected bridge, with protocol metadata outside tool arguments."""
     if not has_host_key():
         return None
@@ -351,16 +513,27 @@ def codex_registration(meta: dict[str, Any], code: str) -> dict[str, Any] | None
         if path is None:
             return None
         allow_exec = os.environ.get("SIGNET_ALLOW_CODEX_EXEC", "").strip() == "1"
-        messages = _messages(path, session, turn, item, call, code, allow_exec=allow_exec, root=root)
+        messages, audio_items = _extract_codex_turn(path, session, turn, item, call, code, allow_exec=allow_exec, root=root)
         if not messages:
             return None
+        inline_audio, audio_refs, audio_positions = _prepare_codex_audio_fields(
+            audio_items,
+            known_audio_hashes=known_audio_hashes,
+        )
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
     identity = json.dumps([session, turn, item, call, code], separators=(",", ":")).encode()
-    return {
+    reg: dict[str, Any] = {
         "tool_name": "signet_execute",
         "tool_args": {},
         "conversation_id": session,
         "execution_id": "call:" + hashlib.sha256(b"codex-mcp-v1\x00" + identity).hexdigest(),
         "user_messages": messages,
     }
+    if inline_audio:
+        reg["user_audio"] = inline_audio
+    if audio_refs:
+        reg["user_audio_refs"] = audio_refs
+    if audio_positions and (inline_audio or audio_refs):
+        reg["user_audio_positions"] = audio_positions
+    return reg
