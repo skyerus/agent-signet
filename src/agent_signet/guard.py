@@ -106,6 +106,7 @@ PROTECTED_WRITE_PATH_PATTERNS = (
     "/.claude/rules/",
     "/.agent-signet/trusted_rules.md",
     "/.agent-signet/rules/",
+    "/.t3/userdata/statev2.sqlite",
 )
 
 DANGEROUS_CMD_PATTERNS = (

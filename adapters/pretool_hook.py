@@ -1329,14 +1329,22 @@ _T3_ATTACHED_FILE_RE = re.compile(r'\[Attached file "[^"]+" is saved at:\s*([^\]
 _DELEGATED_TASK_WAKEUP_RE = re.compile(
     r'^(?:Delegated task "[^"\n]+" \[[A-Za-z0-9_ -]+\] in child thread \S+|Delegated task finished\. Read the result with task_status\b)',
 )
+_T3_AGENT_SENDER_RE = re.compile(
+    r'^\[T3 Code:\s+the agent in T3 thread "[^"\n]{1,256}" sent this message,\s+not the user\.\](?:\s|$)'
+)
 _TRANSCRIPT_MEM_CACHE: dict[tuple[str, int, str], dict[str, Any]] = {}
 _TRANSCRIPT_DISK_THRESHOLD = 32 * 1024
-_TRANSCRIPT_CACHE_VERSION = 4
+_TRANSCRIPT_CACHE_VERSION = 5
 
 
 def _is_synthetic_delegated_wakeup(text: str) -> bool:
     """Return True for synthetic T3 Code child-agent completion notifications injected as USER_INPUT."""
     return bool(text and _DELEGATED_TASK_WAKEUP_RE.match(text.strip()))
+
+
+def _is_t3_agent_sender_message(text: str) -> bool:
+    """Return True for T3 Code agent-authored inter-thread/delegation prompts (never human intent)."""
+    return bool(text and _T3_AGENT_SENDER_RE.match(text.strip()))
 
 
 def _remap_audio_indices(
@@ -1752,6 +1760,7 @@ def extract_trusted_context_bundle(
                 active_turn = str(cached.get("active_turn") or "")
                 user_turn = str(cached.get("user_turn") or "")
                 codex_valid = bool(cached.get("codex_valid", True))
+                saw_t3_agent = bool(cached.get("saw_t3_agent", False))
                 fh.seek(cached["offset"])
             else:
                 user_texts = []
@@ -1762,6 +1771,7 @@ def extract_trusted_context_bundle(
                 active_turn = ""
                 user_turn = ""
                 codex_valid = True
+                saw_t3_agent = False
                 fh.seek(0)
                 if codex_session:
                     first_line = fh.readline()
@@ -1807,6 +1817,9 @@ def extract_trusted_context_bundle(
                     if item.get("role") == "user":
                         txt = _extract_user_envelope(_extract_human_text(item.get("content")))
                         c_imgs_probe, c_auds_probe = _extract_structured_content_media(item.get("content"))
+                        if _is_t3_agent_sender_message(txt):
+                            saw_t3_agent = True
+                            continue
                         if (
                             (not txt and not c_imgs_probe and not c_auds_probe)
                             or txt.startswith(("# AGENTS.md instructions", "<environment_context>"))
@@ -1823,6 +1836,9 @@ def extract_trusted_context_bundle(
                     if rec_source and rec_source != "USER_EXPLICIT":
                         continue
                     extracted = _extract_user_envelope(_extract_human_text(rec.get("content") or rec.get("text")))
+                    if _is_t3_agent_sender_message(extracted):
+                        saw_t3_agent = True
+                        continue
                     if _is_synthetic_delegated_wakeup(extracted):
                         continue
                     if current_assistant:
@@ -1865,6 +1881,9 @@ def extract_trusted_context_bundle(
 
                 if role in ("user", "human", "user_message"):
                     extracted = _extract_user_envelope(_extract_human_text(content))
+                    if _is_t3_agent_sender_message(extracted):
+                        saw_t3_agent = True
+                        continue
                     if _is_synthetic_delegated_wakeup(extracted):
                         continue
                     if current_assistant:
@@ -1911,6 +1930,7 @@ def extract_trusted_context_bundle(
         "codex_valid": codex_valid,
         "active_turn": active_turn,
         "user_turn": user_turn,
+        "saw_t3_agent": saw_t3_agent,
         "user_texts": cached_texts,
         "media_items": cached_media,
         "audio_items": cached_audio,
@@ -2283,6 +2303,132 @@ def _resolve_hub_token() -> str:
     return token
 
 
+def _transcript_saw_t3_agent(transcript_path: str, codex_session: str = "") -> bool:
+    if not transcript_path:
+        return False
+    path = Path(transcript_path).expanduser()
+    if path.name == "transcript.jsonl":
+        full_sibling = path.with_name("transcript_full.jsonl")
+        if full_sibling.is_file():
+            path = full_sibling
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    entry = _TRANSCRIPT_MEM_CACHE.get((str(path), getattr(st, "st_ino", 0), codex_session))
+    return bool(isinstance(entry, dict) and entry.get("saw_t3_agent"))
+
+
+def _verify_codex_hook_subagent_active_turn(transcript_path: str, codex_session: str, codex_turn: str) -> bool:
+    """Verify `transcript_path` belongs to `codex_session` with active `codex_turn` for a T3 subagent."""
+    if not transcript_path or not codex_session or not codex_turn:
+        return False
+    path = Path(transcript_path).expanduser()
+    if not path.is_file():
+        return False
+    active_turn = ""
+    saw_agent_in_turn = False
+    try:
+        with path.open("rb") as fh:
+            first_line = fh.readline()
+            meta = json.loads(first_line.decode("utf-8", errors="replace"))
+            payload = meta.get("payload") if isinstance(meta, dict) else None
+            if (
+                not isinstance(meta, dict)
+                or meta.get("type") != "session_meta"
+                or not isinstance(payload, dict)
+                or payload.get("id") != codex_session
+            ):
+                return False
+            for raw_line in fh:
+                head = raw_line[:260]
+                if (
+                    b'"turn_context"' not in head
+                    and b'"task_started"' not in head
+                    and b'"task_complete"' not in head
+                    and b'"turn_aborted"' not in head
+                    and b'"response_item"' not in head
+                ):
+                    continue
+                if b'"function_call_output"' in head or b'"custom_tool_call_output"' in head:
+                    continue
+                try:
+                    rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                item = rec.get("payload")
+                if not isinstance(item, dict):
+                    continue
+                rtype = rec.get("type")
+                if rtype == "turn_context" or (rtype == "event_msg" and item.get("type") == "task_started"):
+                    active_turn = str(item.get("turn_id") or "")
+                elif rtype == "event_msg" and item.get("type") in ("task_complete", "turn_aborted"):
+                    active_turn = ""
+                elif rtype == "response_item" and item.get("type") == "message" and item.get("role") == "user":
+                    if active_turn == codex_turn:
+                        txt = _extract_user_envelope(_extract_human_text(item.get("content")))
+                        if _is_t3_agent_sender_message(txt):
+                            saw_agent_in_turn = True
+    except (OSError, ValueError, TypeError):
+        return False
+    return active_turn == codex_turn and saw_agent_in_turn
+
+
+def _resolve_t3_delegated_context_for_hook(
+    *,
+    harness: str,
+    conv_id: str,
+    transcript_path: str,
+    codex_session: str,
+    codex_turn: str,
+    user_messages: list[str],
+    media_items: list[dict[str, Any]],
+    preceding_assistant_proposal: str,
+) -> tuple[list[str], list[dict[str, Any]], str, bool]:
+    """
+    Resolve host-verified T3 Code parent human context when a delegated child thread runs.
+    Returns `(user_messages, media_items, preceding_assistant_proposal, resolved_parent)`.
+    """
+    if harness not in ("antigravity", "codex"):
+        return user_messages, media_items, preceding_assistant_proposal, False
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    try:
+        from agent_signet.t3_lineage import (
+            extract_antigravity_brain_session_id,
+            merge_parent_and_child_context,
+            resolve_t3_delegated_context,
+        )
+    except Exception:
+        return user_messages, media_items, preceding_assistant_proposal, False
+
+    if harness == "codex":
+        native_sid = codex_session or conv_id
+        if codex_session and not _verify_codex_hook_subagent_active_turn(transcript_path, codex_session, codex_turn):
+            return user_messages, media_items, preceding_assistant_proposal, False
+    else:
+        native_sid = conv_id or extract_antigravity_brain_session_id(transcript_path)
+    if not native_sid:
+        return user_messages, media_items, preceding_assistant_proposal, False
+
+    delegated = resolve_t3_delegated_context(driver=harness, native_session_id=native_sid)
+    if delegated is None:
+        return user_messages, media_items, preceding_assistant_proposal, False
+    _, root_msgs, root_media, root_proposal = delegated
+    merged_msgs, merged_media, merged_proposal = merge_parent_and_child_context(
+        root_msgs,
+        root_media,
+        root_proposal,
+        user_messages,
+        media_items,
+        preceding_assistant_proposal,
+    )
+    return merged_msgs, merged_media, merged_proposal, True
+
+
 def _load_trusted_user_rules(harness: str, transcript_path: str) -> list[str]:
     """Load trusted user-global AGENTS.md / rule files (never repo working-tree files)."""
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
@@ -2505,14 +2651,32 @@ def main(argv: list[str] | None = None) -> int:
         user_messages, media_items, preceding_assistant_proposal = extract_trusted_context_bundle(
             transcript_path, codex_session=codex_session, codex_turn=payload.get("turn_id", ""),
         )
-        if codex_session and not user_messages and not media_items:
-            return emit_decision(harness, "deny", "No active Codex user turn matched the hook session.")
-        if harness != "codex" and last_user_input and not _is_synthetic_delegated_wakeup(last_user_input) and (not user_messages or user_messages[-1] != last_user_input):
+        saw_t3_agent = _transcript_saw_t3_agent(transcript_path, codex_session=codex_session) or _is_t3_agent_sender_message(last_user_input)
+        if (
+            harness != "codex"
+            and last_user_input
+            and not _is_synthetic_delegated_wakeup(last_user_input)
+            and not _is_t3_agent_sender_message(last_user_input)
+            and (not user_messages or user_messages[-1] != last_user_input)
+        ):
             user_messages.append(last_user_input)
             if not any(_is_audio_mime(m.get("mime_type") or m.get("mimeType") or "") for m in media_items):
                 last_idx = len(user_messages) - 1
                 for ta in _extract_t3_audio_attachments(last_user_input):
                     media_items.append({**ta, "message_index": last_idx})
+        if saw_t3_agent or (not user_messages and not media_items):
+            user_messages, media_items, preceding_assistant_proposal, _ = _resolve_t3_delegated_context_for_hook(
+                harness=harness,
+                conv_id=conv_id,
+                transcript_path=transcript_path,
+                codex_session=codex_session,
+                codex_turn=payload.get("turn_id", ""),
+                user_messages=user_messages,
+                media_items=media_items,
+                preceding_assistant_proposal=preceding_assistant_proposal,
+            )
+        if codex_session and not user_messages and not media_items:
+            return emit_decision(harness, "deny", "No active Codex user turn matched the hook session.")
         trusted_user_rules = _load_trusted_user_rules(harness, transcript_path)
 
     # Zero-overhead fast-pass for pure read-only browser / CUA observation tools
