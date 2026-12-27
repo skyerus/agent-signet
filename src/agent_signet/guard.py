@@ -573,6 +573,89 @@ def _is_safe_mcp_schema_path(path_str: str, *, tool_name: str = "", artifact_dir
     return False
 
 
+_SAFE_SKILL_READ_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".toml"})
+
+
+def _extract_skill_read_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+    """Return path components relative to a trusted harness skill-documentation root, or None."""
+    try:
+        home = Path.home().resolve()
+    except Exception:
+        home = _HOME_RESOLVED
+
+    roots: list[Path] = [
+        home / ".gemini" / "config" / "skills",
+        home / ".codex" / "skills",
+        home / ".agents" / "skills",
+        home / ".local" / "share" / "skyerus-skills" / "skills",
+    ]
+    for base_dotdir in (".gemini", ".riptide-antigravity"):
+        for variant in _HARNESS_MCP_VARIANTS:
+            roots.append(home / base_dotdir / variant / "builtin" / "skills")
+
+    if artifact_dir:
+        try:
+            art = Path(os.path.expanduser(artifact_dir)).resolve()
+            if art.parent.name == "brain" and len(art.parents) >= 2:
+                roots.append(art.parents[1] / "builtin" / "skills")
+        except Exception:
+            pass
+
+    for skill_root in roots:
+        try:
+            res_root = skill_root.resolve()
+        except Exception:
+            res_root = skill_root
+        if resolved == res_root:
+            return ()
+        try:
+            return resolved.relative_to(res_root).parts
+        except ValueError:
+            continue
+
+    t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
+    try:
+        t3_rel = resolved.relative_to(t3_agy_root).parts
+    except ValueError:
+        t3_rel = ()
+    if (
+        len(t3_rel) >= 4
+        and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(t3_rel[0])
+        and t3_rel[1] in _HARNESS_MCP_VARIANTS
+        and t3_rel[2] == "builtin"
+        and t3_rel[3] == "skills"
+    ):
+        return t3_rel[4:]
+
+    return None
+
+
+def _is_safe_skill_read_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
+    """Allowlist read-only access to non-secret harness skill documentation files."""
+    if not path_str or _is_sensitive_read_secret_path(path_str):
+        return False
+    try:
+        resolved = Path(os.path.expanduser(path_str)).resolve()
+    except Exception:
+        return False
+    if _is_sensitive_read_secret_path(str(resolved)):
+        return False
+
+    rel_parts = _extract_skill_read_rel_parts(resolved, artifact_dir=artifact_dir)
+    if rel_parts is None:
+        return False
+    if any(not part or part.startswith(".") for part in rel_parts):
+        return False
+
+    if len(rel_parts) == 0 or resolved.is_dir():
+        return tool_name in _DIR_READ_TOOLS
+
+    file_low = rel_parts[-1].lower()
+    if file_low in _DISALLOWED_MCP_SCHEMA_FILENAMES:
+        return False
+    return Path(file_low).suffix in _SAFE_SKILL_READ_EXTS
+
+
 def _inside_workspace(path_str: str, workspace_root: str) -> bool:
     if not workspace_root:
         return False
@@ -1156,6 +1239,17 @@ class LocalGuardEngine:
                     "decision": "auto_approve",
                     "stage": "fast_path_mcp_schema_read",
                     "reason": "Read-only harness MCP tool schema/instructions fast-pass.",
+                }
+            if all(
+                _inside_any_workspace(p, base_roots)
+                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                or _is_safe_skill_read_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                for p in paths
+            ):
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_skill_doc_read",
+                    "reason": "Read-only harness skill documentation fast-pass.",
                 }
             return None  # Outside-workspace read -> Stage B
 
