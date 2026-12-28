@@ -568,6 +568,7 @@ class _WarmAgyAcpWorker:
         self._max_browser_turns = max_turns_per_browser_session
         self._max_browser_images = max_images_per_browser_session
         self._start_profile_idx = 0
+        self.last_used_at: float = time.monotonic()
         self.usage_totals: dict[str, int] = {
             "sessions": 0,
             "session_reuses": 0,
@@ -578,6 +579,20 @@ class _WarmAgyAcpWorker:
             "thought_tokens": 0,
         }
         atexit.register(self.close)
+
+    def is_busy(self) -> bool:
+        return self._lock.locked()
+
+    def is_running(self) -> bool:
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    def has_session(self, *, session_key: str = "", browser_session_key: str = "") -> bool:
+        if browser_session_key and browser_session_key in self._browser_sessions:
+            return True
+        if session_key and session_key in self._sessions:
+            return True
+        return False
 
     def _close_proc_locked(self) -> None:
         proc, self._proc = self._proc, None
@@ -901,6 +916,7 @@ class _WarmAgyAcpWorker:
                         raise
             raise RuntimeError("Warm agy acp failed")
         finally:
+            self.last_used_at = time.monotonic()
             self._lock.release()
 
     def transcribe_audio(
@@ -947,6 +963,7 @@ class _WarmAgyAcpWorker:
                         raise
             raise RuntimeError("Warm agy acp audio transcription failed")
         finally:
+            self.last_used_at = time.monotonic()
             self._lock.release()
 
     def evaluate_stateful(
@@ -1087,6 +1104,7 @@ class _WarmAgyAcpWorker:
                         raise
             raise RuntimeError("Warm agy acp stateful review failed")
         finally:
+            self.last_used_at = time.monotonic()
             self._lock.release()
 
     def evaluate_stateful_browser(
@@ -1280,6 +1298,7 @@ class _WarmAgyAcpWorker:
                         raise
             raise RuntimeError("Warm agy acp stateful browser review failed")
         finally:
+            self.last_used_at = time.monotonic()
             self._lock.release()
 
 
@@ -1335,9 +1354,21 @@ class _VerdictCache:
         with self._lock:
             self._entries.clear()
 
+    def record_hit(self) -> None:
+        with self._lock:
+            self.hits += 1
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {"hits": self.hits, "misses": self.misses, "entries": len(self._entries)}
+
+
+class _InflightVerdict:
+    __slots__ = ("event", "verdict")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.verdict: AlignmentVerdict | None = None
 
 
 def _hash_image_list(images: list[dict[str, str]] | None) -> list[str]:
@@ -1361,9 +1392,24 @@ class AlignmentJudge:
         self._lock = threading.Lock()
         self._config = config
         self._agy_worker = _WarmAgyAcpWorker()
+        self._agy_overflow_lock = threading.Lock()
+        self._agy_overflow_workers: list[_WarmAgyAcpWorker] = []
+        self._agy_worker_inflight: dict[int, int] = {}
+        self._agy_overflow_idle_ttl: float = 120.0
+        self._agy_retired_usage: dict[str, int] = {
+            "sessions": 0,
+            "session_reuses": 0,
+            "calls": 0,
+            "input_tokens": 0,
+            "cached_read_tokens": 0,
+            "output_tokens": 0,
+            "thought_tokens": 0,
+        }
         self._cold_cli_sem = threading.BoundedSemaphore(2)
         self._http_pool = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
         self._verdict_cache = _VerdictCache(max_entries=512, ttl_seconds=120.0)
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[str, _InflightVerdict] = {}
         self._api_usage_lock = threading.Lock()
         self._api_usage: dict[str, int] = {
             "calls": 0,
@@ -1373,8 +1419,109 @@ class AlignmentJudge:
             "output_tokens": 0,
         }
 
+    @staticmethod
+    def _max_agy_workers() -> int:
+        raw = os.environ.get("SIGNET_AGY_MAX_WORKERS", "").strip()
+        if raw:
+            try:
+                return max(1, min(4, int(raw)))
+            except ValueError:
+                pass
+        return 3 if (os.cpu_count() or 2) >= 8 else 2
+
+    def _reap_idle_overflow_locked(self, now: float) -> None:
+        keep: list[_WarmAgyAcpWorker] = []
+        for w in self._agy_overflow_workers:
+            if (
+                not w.is_busy()
+                and self._agy_worker_inflight.get(id(w), 0) == 0
+                and (now - w.last_used_at) > self._agy_overflow_idle_ttl
+            ):
+                for k, v in (getattr(w, "usage_totals", {}) or {}).items():
+                    self._agy_retired_usage[k] = self._agy_retired_usage.get(k, 0) + int(v or 0)
+                self._agy_worker_inflight.pop(id(w), None)
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            else:
+                keep.append(w)
+        self._agy_overflow_workers = keep
+
+    def _worker_is_busy_locked(self, w: _WarmAgyAcpWorker) -> bool:
+        return w.is_busy() or self._agy_worker_inflight.get(id(w), 0) > 0
+
+    def _select_agy_worker(
+        self,
+        *,
+        session_key: str = "",
+        browser_session_key: str = "",
+        reserve: bool = False,
+    ) -> _WarmAgyAcpWorker:
+        primary = self._agy_worker
+        max_workers = self._max_agy_workers()
+        if max_workers <= 1 or type(primary) is not _WarmAgyAcpWorker:
+            return primary
+        now = time.monotonic()
+        with self._agy_overflow_lock:
+            self._reap_idle_overflow_locked(now)
+            chosen: _WarmAgyAcpWorker | None = None
+            if session_key or browser_session_key:
+                for w in self._agy_overflow_workers:
+                    if not self._worker_is_busy_locked(w) and w.has_session(
+                        session_key=session_key, browser_session_key=browser_session_key
+                    ):
+                        chosen = w
+                        break
+            if chosen is None and (not self._worker_is_busy_locked(primary) or not primary.is_running()):
+                chosen = primary
+            if chosen is None:
+                for w in self._agy_overflow_workers:
+                    if not self._worker_is_busy_locked(w):
+                        chosen = w
+                        break
+            if chosen is None and len(self._agy_overflow_workers) < (max_workers - 1):
+                chosen = _WarmAgyAcpWorker()
+                self._agy_overflow_workers.append(chosen)
+            if chosen is None:
+                all_workers = [primary, *self._agy_overflow_workers]
+                chosen = min(
+                    all_workers,
+                    key=lambda w: (self._agy_worker_inflight.get(id(w), 0), w.last_used_at),
+                )
+            if reserve:
+                wid = id(chosen)
+                self._agy_worker_inflight[wid] = self._agy_worker_inflight.get(wid, 0) + 1
+            return chosen
+
+    def _release_agy_worker(self, worker: _WarmAgyAcpWorker) -> None:
+        with self._agy_overflow_lock:
+            wid = id(worker)
+            cur = self._agy_worker_inflight.get(wid, 0)
+            if cur <= 1:
+                self._agy_worker_inflight.pop(wid, None)
+            else:
+                self._agy_worker_inflight[wid] = cur - 1
+
+    def _evict_browser_session_all(self, browser_session_key: str) -> None:
+        if not browser_session_key:
+            return
+        self._agy_worker.evict_browser_session(browser_session_key)
+        with self._agy_overflow_lock:
+            overflows = list(self._agy_overflow_workers)
+        for w in overflows:
+            w.evict_browser_session(browser_session_key)
+
     def close(self) -> None:
         self._agy_worker.close()
+        with self._agy_overflow_lock:
+            overflows = list(self._agy_overflow_workers)
+            self._agy_overflow_workers.clear()
+        for w in overflows:
+            try:
+                w.close()
+            except Exception:
+                pass
         self._http_pool.close_all()
 
     @property
@@ -1402,7 +1549,11 @@ class AlignmentJudge:
         if cfg.provider == "agy-cli":
             if os.environ.get("SIGNET_AGY_COLD_CLI") == "1":
                 return ""
-            return self._agy_worker.transcribe_audio({"mime_type": mime, "data": b64}, cfg.model, timeout)
+            worker = self._select_agy_worker(reserve=True)
+            try:
+                return worker.transcribe_audio({"mime_type": mime, "data": b64}, cfg.model, timeout)
+            finally:
+                self._release_agy_worker(worker)
         if cfg.provider == "gemini":
             model = cfg.model or "gemini-2.5-flash-lite"
             url = cfg.base_url or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={cfg.api_key}"
@@ -1457,6 +1608,16 @@ class AlignmentJudge:
         """Return live inference caching telemetry across verdict memoization, ACP sessions, and API providers."""
         vstats = self._verdict_cache.stats()
         acp_totals = dict(getattr(self._agy_worker, "usage_totals", {}) or {})
+        with self._agy_overflow_lock:
+            for k, v in self._agy_retired_usage.items():
+                acp_totals[k] = int(acp_totals.get(k, 0)) + int(v or 0)
+            active_overflow = 0
+            for w in self._agy_overflow_workers:
+                if w.is_running():
+                    active_overflow += 1
+                for k, v in (getattr(w, "usage_totals", {}) or {}).items():
+                    acp_totals[k] = int(acp_totals.get(k, 0)) + int(v or 0)
+            acp_totals["overflow_workers_active"] = active_overflow
         with self._api_usage_lock:
             api_totals = dict(self._api_usage)
         total_input = int(acp_totals.get("input_tokens", 0)) + int(api_totals.get("input_tokens", 0))
@@ -1520,6 +1681,7 @@ class AlignmentJudge:
         tool_uri: str,
         tool_args: dict[str, Any],
         *,
+        cache_tool_args: dict[str, Any] | None = None,
         images: list[dict[str, str]] | None = None,
         user_images: list[dict[str, str]] | None = None,
         user_audio: list[dict[str, str]] | None = None,
@@ -1560,6 +1722,7 @@ class AlignmentJudge:
 
         use_verdict_cache = os.environ.get("SIGNET_VERDICT_CACHE", "1").strip() != "0"
         cache_key = ""
+        inflight_leader: _InflightVerdict | None = None
         if use_verdict_cache:
             scope_ns = "browser" if browser_session_key else "standard"
             cache_key = self._verdict_cache_key(
@@ -1567,7 +1730,7 @@ class AlignmentJudge:
                 clean_msgs,
                 plain_english_policy,
                 tool_uri,
-                tool_args,
+                cache_tool_args if cache_tool_args is not None else tool_args,
                 clean_rules=clean_rules,
                 grounding=grounding,
                 user_images=user_images,
@@ -1579,8 +1742,31 @@ class AlignmentJudge:
             if cached_verdict is not None:
                 return cached_verdict
 
+            # Coalesce concurrent identical cacheable evaluations (only `allow` verdicts are shared).
+            wait_slot: _InflightVerdict | None = None
+            with self._inflight_lock:
+                wait_slot = self._inflight.get(cache_key)
+                if wait_slot is None:
+                    inflight_leader = _InflightVerdict()
+                    self._inflight[cache_key] = inflight_leader
+            if wait_slot is not None:
+                finished = wait_slot.event.wait(timeout=max(1.0, float(cfg.timeout_seconds)))
+                if not finished:
+                    return AlignmentVerdict(
+                        decision="escalate",
+                        confidence=0.0,
+                        plain_english_reason="Alignment judge unavailable (TimeoutError: busy); escalating fail-closed.",
+                        provider=cfg.provider,
+                        model=cfg.model,
+                    )
+                shared = wait_slot.verdict
+                if shared is not None and shared.decision == "allow" and shared.confidence > 0.0:
+                    self._verdict_cache.record_hit()
+                    return shared
+
         combined_images = [*(user_images or []), *(images or [])] or None
         prompt_cache_hint = browser_session_key or session_key or hash_trusted_rules(clean_rules)
+        leader_allow: AlignmentVerdict | None = None
         try:
             if cfg.provider == "agy-cli":
                 verdict = self._call_agy_cli(
@@ -1626,6 +1812,7 @@ class AlignmentJudge:
                 )
             if use_verdict_cache and cache_key and verdict.decision == "allow" and verdict.confidence > 0.0:
                 self._verdict_cache.put(cache_key, verdict)
+                leader_allow = verdict
             return verdict
         except Exception as exc:
             return AlignmentVerdict(
@@ -1635,6 +1822,13 @@ class AlignmentJudge:
                 provider=cfg.provider,
                 model=cfg.model,
             )
+        finally:
+            if inflight_leader is not None:
+                inflight_leader.verdict = leader_allow
+                with self._inflight_lock:
+                    if self._inflight.get(cache_key) is inflight_leader:
+                        self._inflight.pop(cache_key, None)
+                inflight_leader.event.set()
 
     @staticmethod
     def _cli_prompt(
@@ -1693,9 +1887,14 @@ class AlignmentJudge:
         # - Generic `session_key` with untrusted `images` or `grounding` ALWAYS runs in an isolated
         #   one-shot `session/new` so untrusted webpages can never contaminate MCP/guard checks.
         if os.environ.get("SIGNET_AGY_COLD_CLI") != "1":
+            worker = self._select_agy_worker(
+                session_key=session_key if (session_key and not images and not grounding) else "",
+                browser_session_key=browser_session_key,
+                reserve=True,
+            )
             try:
                 if browser_session_key:
-                    raw_text = self._agy_worker.evaluate_stateful_browser(
+                    raw_text = worker.evaluate_stateful_browser(
                         browser_session_key=browser_session_key,
                         full_prompt=prompt,
                         user_messages=user_messages,
@@ -1714,10 +1913,10 @@ class AlignmentJudge:
                     )
                     verdict = _parse_judge_json(raw_text, "agy-cli", cfg.model)
                     if verdict.decision != "allow":
-                        self._agy_worker.evict_browser_session(browser_session_key)
+                        self._evict_browser_session_all(browser_session_key)
                     return verdict
                 if session_key and not images and not grounding:
-                    raw_text = self._agy_worker.evaluate_stateful(
+                    raw_text = worker.evaluate_stateful(
                         session_key=session_key,
                         full_prompt=prompt,
                         user_messages=user_messages,
@@ -1732,7 +1931,7 @@ class AlignmentJudge:
                     )
                 else:
                     combined = [*(user_images or []), *(images or [])] or None
-                    raw_text = self._agy_worker.evaluate(
+                    raw_text = worker.evaluate(
                         prompt=prompt,
                         model=cfg.model,
                         timeout_seconds=cfg.timeout_seconds,
@@ -1754,6 +1953,8 @@ class AlignmentJudge:
                 if isinstance(exc, OSError) and exc.errno in (errno.EMFILE, errno.ENFILE, errno.EAGAIN):
                     # Avoid compounding FD/process exhaustion by spawning more subprocesses
                     raise
+            finally:
+                self._release_agy_worker(worker)
 
         # Fallback: bounded one-shot `agy -p` (cap concurrent cold spawns to prevent FD/CPU stampedes)
         if not self._cold_cli_sem.acquire(timeout=min(max(1.0, float(cfg.timeout_seconds)), 10.0)):

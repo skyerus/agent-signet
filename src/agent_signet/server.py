@@ -423,8 +423,13 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
             super().log_message(format, *args)
 
+        def handle_one_request(self) -> None:
+            self._body_consumed = False
+            super().handle_one_request()
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
+            self._body_consumed = True
             if length <= 0:
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
@@ -436,6 +441,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 length = int(self.headers.get("Content-Length") or "0")
                 if length < 0:
                     raise ValueError("Negative Content-Length")
+                self._body_consumed = True
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 if length > 0 and len(raw) != length:
                     raise ValueError(f"Truncated evaluation body ({len(raw)}/{length} bytes)")
@@ -493,11 +499,21 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if use_gzip:
                 body = gzip.compress(body, compresslevel=5)
             try:
+                unconsumed_body = int(self.headers.get("Content-Length") or "0") > 0 and not getattr(
+                    self, "_body_consumed", False
+                )
+            except ValueError:
+                unconsumed_body = True
+            if unconsumed_body:
+                self.close_connection = True
+            try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 if use_gzip:
                     self.send_header("Content-Encoding", "gzip")
                     self.send_header("Vary", "Accept-Encoding")
+                if unconsumed_body:
+                    self.send_header("Connection", "close")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

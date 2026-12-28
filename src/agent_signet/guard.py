@@ -589,6 +589,7 @@ def _extract_skill_read_rel_parts(resolved: Path, *, artifact_dir: str = "") -> 
         home / ".codex" / "skills",
         home / ".agents" / "skills",
         home / ".local" / "share" / "skyerus-skills" / "skills",
+        home / "web" / "skills" / "skills",
     ]
     for base_dotdir in (".gemini", ".riptide-antigravity"):
         for variant in _HARNESS_MCP_VARIANTS:
@@ -613,6 +614,20 @@ def _extract_skill_read_rel_parts(resolved: Path, *, artifact_dir: str = "") -> 
             return resolved.relative_to(res_root).parts
         except ValueError:
             continue
+
+    # Repo-local canonical skills dirs: ~/web/<repo>/.agents/skills/...
+    web_root = home / "web"
+    try:
+        web_rel = resolved.relative_to(web_root.resolve()).parts
+    except Exception:
+        web_rel = ()
+    if (
+        len(web_rel) >= 3
+        and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(web_rel[0])
+        and web_rel[1] == ".agents"
+        and web_rel[2] == "skills"
+    ):
+        return web_rel[3:]
 
     t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
     try:
@@ -655,6 +670,58 @@ def _is_safe_skill_read_path(path_str: str, *, tool_name: str = "", artifact_dir
     if file_low in _DISALLOWED_MCP_SCHEMA_FILENAMES:
         return False
     return Path(file_low).suffix in _SAFE_SKILL_READ_EXTS
+
+
+_READ_PAGINATION_CACHE_KEYS = frozenset(
+    {
+        "StartLine",
+        "EndLine",
+        "ByteOffset",
+        "start_line",
+        "end_line",
+        "byte_offset",
+        "offset",
+        "limit",
+    }
+)
+_READ_CACHE_NORMALIZED_TOOLS = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+    }
+)
+_READ_PATH_ARG_KEYS = frozenset({"Path", "path", "AbsolutePath", "file_path", "target_file"})
+
+
+def _normalize_readonly_cache_args(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    *,
+    hard_rail_reason: str = "",
+) -> dict[str, Any] | None:
+    """Return pagination-normalized args for `allow`-verdict caching of non-sensitive file reads."""
+    if hard_rail_reason or tool_name not in _READ_CACHE_NORMALIZED_TOOLS or not isinstance(tool_args, dict):
+        return None
+    paths = _extract_paths(tool_args)
+    if not paths or any(_is_sensitive_read_secret_path(p) for p in paths):
+        return None
+    normalized: dict[str, Any] = {}
+    for k, v in tool_args.items():
+        if k in _READ_PAGINATION_CACHE_KEYS:
+            continue
+        if k in _READ_PATH_ARG_KEYS and isinstance(v, str) and v.strip():
+            try:
+                resolved = str(Path(os.path.expanduser(v.strip())).resolve())
+            except Exception:
+                resolved = v.strip()
+            if _is_sensitive_read_secret_path(resolved):
+                return None
+            normalized[k] = resolved
+        else:
+            normalized[k] = v
+    return normalized
 
 
 def _inside_workspace(path_str: str, workspace_root: str) -> bool:
@@ -1381,11 +1448,17 @@ class LocalGuardEngine:
             )
         plain_english_policy = "\n".join(policy_parts)
 
+        cache_tool_args = _normalize_readonly_cache_args(
+            tool_name,
+            tool_args,
+            hard_rail_reason=hard_rail_reason,
+        )
         verdict = self.judge.evaluate(
             user_messages=user_messages,
             plain_english_policy=plain_english_policy,
             tool_uri=f"local:{tool_name}",
             tool_args=tool_args,
+            cache_tool_args=cache_tool_args,
             user_images=user_images or None,
             user_audio=user_audio or None,
             trusted_user_rules=(None if hard_rail_reason else trusted_user_rules),
