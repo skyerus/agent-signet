@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -176,6 +177,17 @@ def _prewarm_local_guard_audio(guard_url: str, audio_items: list[dict[str, Any]]
             _save_hook_cache(cache)
         return {}
 
+    # Skip redundant blocking HTTP POSTs on repeated PreInvocation turns when every audio blob
+    # is already cached on this guard instance within the last 120s.
+    if not inline_aud and aud_refs:
+        srv_info = (cache.get("servers") or {}).get(target)
+        if isinstance(srv_info, dict) and str(srv_info.get("instance_id") or "").strip():
+            last_prewarm = float(srv_info.get("prewarmed_at") or 0.0)
+            if (time.time() - last_prewarm) < 120.0:
+                if cache_dirty:
+                    _save_hook_cache(cache)
+                return {"ok": True, "skipped": "already_prewarmed", "cached_audio_hashes": aud_refs}
+
     def _send(auds: list[dict[str, str]], arefs: list[str]) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if auds:
@@ -201,6 +213,10 @@ def _prewarm_local_guard_audio(guard_url: str, audio_items: list[dict[str, Any]]
             cache_dirty = cache_dirty or retry_dirty
             res = _send(retry_aud, retry_refs)
         if _record_server_cached_media(target, res, cache):
+            cache_dirty = True
+        srv_info = (cache.get("servers") or {}).get(target)
+        if isinstance(res, dict) and res.get("ok") and isinstance(srv_info, dict):
+            srv_info["prewarmed_at"] = time.time()
             cache_dirty = True
     except Exception:
         res = {}
