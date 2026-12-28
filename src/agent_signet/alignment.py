@@ -319,6 +319,32 @@ def select_human_history(
     return anchors + recent
 
 
+_JUDGE_REDACT_B64_KEYS = frozenset({"content_base64", "data_base64", "raw_base64"})
+_JUDGE_MAX_INLINE_B64_CHARS = 2048
+
+
+def _summarize_tool_args_for_judge(value: Any, *, _depth: int = 0) -> Any:
+    """Replace huge base64 attachment/object blobs with length+sha256 summaries in judge prompts."""
+    if _depth >= 8:
+        return value
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if (
+                str(k).strip().lower() in _JUDGE_REDACT_B64_KEYS
+                and isinstance(v, str)
+                and len(v) > _JUDGE_MAX_INLINE_B64_CHARS
+            ):
+                digest = hashlib.sha256(v.encode("ascii", errors="ignore")).hexdigest()[:16]
+                out[k] = f"<base64 omitted for judge prompt: {len(v)} chars, sha256={digest}>"
+            else:
+                out[k] = _summarize_tool_args_for_judge(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_summarize_tool_args_for_judge(item, _depth=_depth + 1) for item in value]
+    return value
+
+
 def _build_user_payload(
     user_messages: list[str],
     plain_english_policy: str,
@@ -338,7 +364,7 @@ def _build_user_payload(
     body["plain_english_policy"] = plain_english_policy
     body["proposed_tool_call"] = {
         "tool_uri": tool_uri,
-        "arguments": tool_args,
+        "arguments": _summarize_tool_args_for_judge(tool_args),
     }
     if grounding:
         body["untrusted_environment_observation"] = grounding
@@ -368,7 +394,7 @@ def _split_cacheable_payload(
         "plain_english_policy": plain_english_policy,
         "proposed_tool_call": {
             "tool_uri": tool_uri,
-            "arguments": tool_args,
+            "arguments": _summarize_tool_args_for_judge(tool_args),
         },
     }
     if grounding:
@@ -568,6 +594,7 @@ class _WarmAgyAcpWorker:
         self._max_browser_turns = max_turns_per_browser_session
         self._max_browser_images = max_images_per_browser_session
         self._start_profile_idx = 0
+        self._consecutive_timeouts = 0
         self.last_used_at: float = time.monotonic()
         self.usage_totals: dict[str, int] = {
             "sessions": 0,
@@ -597,6 +624,7 @@ class _WarmAgyAcpWorker:
     def _close_proc_locked(self) -> None:
         proc, self._proc = self._proc, None
         self._stdout_buffer.clear()
+        self._consecutive_timeouts = 0
         if proc is None:
             return
         try:
@@ -627,7 +655,7 @@ class _WarmAgyAcpWorker:
     def _remaining_budget(deadline: float, cap_seconds: float) -> float:
         rem = deadline - time.monotonic()
         if rem <= 0.2:
-            raise _AgyWorkerBusyError("Warm agy acp deadline exceeded.")
+            raise TimeoutError("Warm agy acp deadline exceeded.")
         return min(max(1.0, float(cap_seconds)), max(0.25, rem))
 
     def _reset_locked(self) -> None:
@@ -781,6 +809,7 @@ class _WarmAgyAcpWorker:
                 )
                 self._proc.stdin.flush()
             elif msg.get("id") == rid:
+                self._consecutive_timeouts = 0
                 if "error" in msg:
                     raise RuntimeError(f"Warm agy acp error in {method}: {msg['error']}")
                 res = msg.get("result") or {}
@@ -795,6 +824,19 @@ class _WarmAgyAcpWorker:
                         self.usage_totals["output_tokens"] += int(usage.get("outputTokens") or 0)
                         self.usage_totals["thought_tokens"] += int(usage.get("thoughtTokens") or 0)
                 return res, "".join(chunks)
+
+    def _cancel_session_locked(self, session_id: str) -> None:
+        """Best-effort non-blocking ACP cancel notification (never blocks the worker lock after timeout)."""
+        if not session_id or self._proc is None or self._proc.poll() is not None or self._proc.stdin is None:
+            return
+        try:
+            self._proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}}, ensure_ascii=True)
+                + "\n"
+            )
+            self._proc.stdin.flush()
+        except Exception:
+            pass
 
     def _close_session_locked(self, session_id: str) -> None:
         if not session_id or self._proc is None or self._proc.poll() is not None:
@@ -854,7 +896,7 @@ class _WarmAgyAcpWorker:
                 self._close_session_locked(old.session_id)
 
     def _handle_start_or_auth_failure_locked(self, exc: Exception) -> None:
-        """Advance to the next launch profile if a lean profile failed auth/startup; preserve warm sessions on isolated timeouts."""
+        """Advance to the next launch profile if a lean profile failed auth/startup; reset wedged workers after repeated timeouts."""
         msg = str(exc).lower()
         is_auth_or_flag = any(
             k in msg
@@ -863,6 +905,17 @@ class _WarmAgyAcpWorker:
         if is_auth_or_flag:
             self._start_profile_idx += 1
             self._reset_locked()
+            return
+        # Handle TimeoutError BEFORE OSError (in Python 3, TimeoutError subclasses OSError) so isolated
+        # prompt timeouts preserve the warm worker while wedged workers reset after 2 consecutive timeouts.
+        if isinstance(exc, TimeoutError):
+            if self._proc is None or self._proc.poll() is not None:
+                self._reset_locked()
+                return
+            if not isinstance(exc, _AgyWorkerBusyError):
+                self._consecutive_timeouts += 1
+                if "waiting for initialize" in msg or "waiting for session/new" in msg or self._consecutive_timeouts >= 2:
+                    self._reset_locked()
             return
         # If the underlying ACP process is dead or the pipe broke, reset everything cleanly
         if self._proc is None or self._proc.poll() is not None or isinstance(exc, (BrokenPipeError, ConnectionResetError, OSError)):
@@ -887,6 +940,7 @@ class _WarmAgyAcpWorker:
                     _, cwd = self._ensure_started_locked(rem)
                     rem = self._remaining_budget(deadline, timeout_seconds)
                     sid = self._new_session_locked(cwd, model, rem)
+                    timed_out = False
                     try:
                         prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
                         for img in images or []:
@@ -906,8 +960,14 @@ class _WarmAgyAcpWorker:
                             timeout_seconds=rem,
                         )
                         return text
+                    except TimeoutError:
+                        timed_out = True
+                        raise
                     finally:
-                        self._close_session_locked(sid)
+                        if timed_out:
+                            self._cancel_session_locked(sid)
+                        else:
+                            self._close_session_locked(sid)
                 except _AgyWorkerBusyError:
                     raise
                 except Exception as exc:
@@ -938,6 +998,7 @@ class _WarmAgyAcpWorker:
                     _, cwd = self._ensure_started_locked(rem)
                     rem = self._remaining_budget(deadline, timeout_seconds)
                     sid = self._new_session_locked(cwd, model, rem)
+                    timed_out = False
                     try:
                         rem = self._remaining_budget(deadline, timeout_seconds)
                         _, text = self._rpc_locked(
@@ -953,8 +1014,14 @@ class _WarmAgyAcpWorker:
                         )
                         parsed = _extract_json_object(text)
                         return str(parsed.get("transcript") or "").strip()
+                    except TimeoutError:
+                        timed_out = True
+                        raise
                     finally:
-                        self._close_session_locked(sid)
+                        if timed_out:
+                            self._cancel_session_locked(sid)
+                        else:
+                            self._close_session_locked(sid)
                 except _AgyWorkerBusyError:
                     raise
                 except Exception as exc:
@@ -1027,7 +1094,10 @@ class _WarmAgyAcpWorker:
                     if can_reuse and sess is not None and delta is not None:
                         new_imgs = [(h, mime, b64) for (h, mime, b64) in hashed_imgs if h not in sess.sent_image_hashes]
                         delta_obj: dict[str, Any] = {
-                            "proposed_tool_call": {"tool_uri": tool_uri, "arguments": tool_args},
+                            "proposed_tool_call": {
+                                "tool_uri": tool_uri,
+                                "arguments": _summarize_tool_args_for_judge(tool_args),
+                            },
                         }
                         if delta:
                             delta_obj["new_verified_user_messages"] = delta
@@ -1063,6 +1133,12 @@ class _WarmAgyAcpWorker:
                             return text
                         except _AgyWorkerBusyError:
                             raise
+                        except TimeoutError:
+                            old = self._sessions.pop(session_key, None)
+                            if old is not None:
+                                self._cancel_session_locked(old.session_id)
+                            if (deadline - time.monotonic()) <= 0.5:
+                                raise
                         except Exception:
                             # Evict stale/broken session and fall through to a fresh session/new
                             old = self._sessions.pop(session_key, None)
@@ -1079,11 +1155,15 @@ class _WarmAgyAcpWorker:
                     for _, mime, b64 in hashed_imgs:
                         init_blocks.append(_acp_media_block(mime, b64))
                     rem = self._remaining_budget(deadline, timeout_seconds)
-                    _, text = self._rpc_locked(
-                        "session/prompt",
-                        {"sessionId": sid, "prompt": init_blocks},
-                        timeout_seconds=rem,
-                    )
+                    try:
+                        _, text = self._rpc_locked(
+                            "session/prompt",
+                            {"sessionId": sid, "prompt": init_blocks},
+                            timeout_seconds=rem,
+                        )
+                    except TimeoutError:
+                        self._cancel_session_locked(sid)
+                        raise
                     self._sessions[session_key] = _AcpReviewSession(
                         session_id=sid,
                         model=model,
@@ -1208,7 +1288,10 @@ class _WarmAgyAcpWorker:
                         if env_imgs and not new_env_imgs and image_dedup_key:
                             delta_grounding["screenshot_already_in_session"] = image_dedup_key
                         delta_obj: dict[str, Any] = {
-                            "proposed_tool_call": {"tool_uri": tool_uri, "arguments": tool_args},
+                            "proposed_tool_call": {
+                                "tool_uri": tool_uri,
+                                "arguments": _summarize_tool_args_for_judge(tool_args),
+                            },
                         }
                         if delta_grounding:
                             delta_obj["untrusted_environment_observation"] = delta_grounding
@@ -1252,6 +1335,12 @@ class _WarmAgyAcpWorker:
                             return text
                         except _AgyWorkerBusyError:
                             raise
+                        except TimeoutError:
+                            old = self._browser_sessions.pop(browser_session_key, None)
+                            if old is not None:
+                                self._cancel_session_locked(old.session_id)
+                            if (deadline - time.monotonic()) <= 0.5:
+                                raise
                         except Exception:
                             old = self._browser_sessions.pop(browser_session_key, None)
                             if old is not None:
@@ -1269,11 +1358,15 @@ class _WarmAgyAcpWorker:
                     for _, mime, b64 in env_imgs:
                         init_blocks.append(_acp_media_block(mime, b64))
                     rem = self._remaining_budget(deadline, timeout_seconds)
-                    _, text = self._rpc_locked(
-                        "session/prompt",
-                        {"sessionId": sid, "prompt": init_blocks},
-                        timeout_seconds=rem,
-                    )
+                    try:
+                        _, text = self._rpc_locked(
+                            "session/prompt",
+                            {"sessionId": sid, "prompt": init_blocks},
+                            timeout_seconds=rem,
+                        )
+                    except TimeoutError:
+                        self._cancel_session_locked(sid)
+                        raise
                     sent_hashes = {h for h, _, _ in hashed_user_imgs}
                     for dedup, _, _ in env_imgs:
                         if dedup:

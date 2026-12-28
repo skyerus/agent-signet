@@ -258,6 +258,12 @@ SEARCH_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "vtt": ("caption", "captions", "subtitle", "subtitles", "create_caption_upload_session"),
     "aab": ("bundle", "bundles", "upload_bundle", "create_bundle_upload_session", "commit_bundle_edit"),
     "bundle": ("aab", "bundles", "upload_bundle", "create_bundle_upload_session", "commit_bundle_edit"),
+    "attach": ("attachment", "attachments", "upload", "file", "list_attachments", "get_attachment", "send_email", "create_draft", "drive_create_upload_session"),
+    "attachment": ("attach", "attachments", "upload", "file", "list_attachments", "get_attachment", "send_email", "create_draft", "drive_create_upload_session"),
+    "attachments": ("attach", "attachment", "upload", "file", "list_attachments", "get_attachment", "send_email", "create_draft", "drive_create_upload_session"),
+    "zip": ("archive", "upload", "attachment", "attachments", "drive_create_upload_session", "send_email", "create_draft"),
+    "signed": ("presigned", "signed_url", "download_url", "share_url", "drive_create_download_session", "drive_share_file", "storage_create_signed_url"),
+    "presigned": ("signed", "signed_url", "download_url", "share_url", "drive_create_download_session", "drive_share_file", "storage_create_signed_url"),
 }
 # Ranked replacement tool-name aliases when an upstream MCP omits a commonly guessed tool name
 # (e.g. GitHub Copilot MCP exposes `search_repositories` + `get_file_contents` instead of `get_repository`,
@@ -309,6 +315,11 @@ SEARCH_TOOL_ALIASES: dict[str, tuple[str, ...]] = {
     "upload_subtitles": ("create_caption_upload_session", "list_captions"),
     "add_captions": ("create_caption_upload_session", "list_captions"),
     "add_subtitles": ("create_caption_upload_session", "list_captions"),
+    "send_attachment": ("send_email", "create_draft", "drive_create_upload_session"),
+    "attach_file": ("send_email", "create_draft", "drive_create_upload_session"),
+    "signed_url": ("storage_create_signed_url", "drive_create_download_session", "drive_share_file"),
+    "create_signed_url": ("storage_create_signed_url", "drive_create_download_session", "drive_share_file"),
+    "presigned_url": ("storage_create_signed_url", "drive_create_download_session", "drive_share_file"),
 }
 
 

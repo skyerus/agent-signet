@@ -9,18 +9,23 @@ encrypted Vault via process env (auto-refreshed by UpstreamManager).
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import difflib
 import hashlib
 import io
 import json
 import math
+import mimetypes
 import os
 import random
+import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -33,14 +38,24 @@ _HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
 _FETCH_POOL = ThreadPoolExecutor(max_workers=4)
 
 BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+UPLOAD_BASE = "https://gmail.googleapis.com/upload/gmail/v1/users/me"
+MAX_OUTBOUND_ATTACHMENT_BYTES = 5 * 1024 * 1024
+MAX_OUTBOUND_ATTACHMENTS = 20
+_SIMPLE_RAW_MIME_LIMIT = 3_500_000
+_SAFE_MIME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,127}$")
 _LIST_MESSAGE_FIELDS = (
     "id,threadId,snippet,labelIds,"
     "payload(headers,filename,parts(filename,parts(filename,parts(filename))))"
 )
-_MAX_QUOTA_RETRIES = 4
-_BACKOFF_BASE_SECONDS = 0.5
-_BACKOFF_MAX_DELAY_SECONDS = 8.0
-_BACKOFF_MAX_TOTAL_WAIT_SECONDS = 15.0
+_LIST_MESSAGE_METADATA_FIELDS = "id,threadId,snippet,labelIds,payload(headers)"
+_MAX_QUOTA_RETRIES = 5
+_BACKOFF_BASE_SECONDS = 1.0
+_BACKOFF_MAX_DELAY_SECONDS = 10.0
+_BACKOFF_MAX_TOTAL_WAIT_SECONDS = 28.0
+_LIST_FETCH_RATE_PER_SECOND = 12.0
+_LIST_FETCH_BURST = 12.0
+_LIST_META_CACHE_TTL_SECONDS = 120.0
+_LIST_META_CACHE_MAX = 512
 _QUOTA_403_TOKENS = (
     "ratelimitexceeded",
     "userratelimitexceeded",
@@ -54,17 +69,136 @@ _NON_RETRYABLE_403_TOKENS = (
     "dailylimitexceeded",
 )
 
+
+class _QuotaPacer:
+    """Thread-safe token-bucket pacer + shared 403/429 cooldown gate for Gmail API calls."""
+
+    def __init__(self, rate_per_second: float = _LIST_FETCH_RATE_PER_SECOND, burst: float = _LIST_FETCH_BURST) -> None:
+        self._rate = max(1.0, float(rate_per_second))
+        self._burst = max(1.0, float(burst))
+        self._lock = threading.Lock()
+        self._tokens = self._burst
+        self._last_refill = time.monotonic()
+        self._cooldown_until = 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._tokens = self._burst
+            self._last_refill = time.monotonic()
+            self._cooldown_until = 0.0
+
+    def record_cooldown(self, delay: float) -> float:
+        now = time.monotonic()
+        target = now + max(0.0, float(delay))
+        with self._lock:
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+            # Drain burst tokens on a quota hit so sibling workers resume smoothly after cooldown.
+            self._tokens = 0.0
+            self._last_refill = max(self._last_refill, now)
+            return self._cooldown_until
+
+    def finish_cooldown(self, until: float) -> None:
+        """Clear the shared cooldown once the thread that set it finishes sleeping."""
+        with self._lock:
+            if self._cooldown_until <= until:
+                self._cooldown_until = 0.0
+
+    def pending_peer_cooldown(self, own_until: float) -> tuple[float, float]:
+        """Return `(wait_seconds, shared_until)` if another thread raised a newer cooldown."""
+        now = time.monotonic()
+        with self._lock:
+            if self._cooldown_until <= own_until or self._cooldown_until <= now:
+                return 0.0, max(own_until, self._cooldown_until)
+            return self._cooldown_until - now, self._cooldown_until
+
+    def acquire_rate_slot(self) -> float:
+        """Reserve one paced request slot, returning the sleep duration applied (0 when burst available)."""
+        with self._lock:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self._last_refill)
+            self._tokens = min(self._burst, self._tokens + elapsed * self._rate)
+            self._last_refill = now
+            wait = 0.0
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+            else:
+                wait = (1.0 - self._tokens) / self._rate
+                self._tokens = 0.0
+                self._last_refill = now + wait
+            if self._cooldown_until > now:
+                wait = max(wait, self._cooldown_until - now)
+        if wait > 0.0:
+            time.sleep(wait)
+        return wait
+
+
+_QUOTA_PACER = _QuotaPacer()
+_LIST_META_CACHE_LOCK = threading.Lock()
+_LIST_META_CACHE: OrderedDict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = OrderedDict()
+
+
+def _token_cache_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else ""
+
+
+def _get_cached_list_item(token: str, msg_id: str, include_attachments: bool) -> dict[str, Any] | None:
+    if not token:
+        return None
+    key = (_token_cache_key(token), msg_id, include_attachments)
+    now = time.monotonic()
+    with _LIST_META_CACHE_LOCK:
+        hit = _LIST_META_CACHE.get(key)
+        if hit is None:
+            return None
+        exp, item = hit
+        if exp <= now:
+            _LIST_META_CACHE.pop(key, None)
+            return None
+        _LIST_META_CACHE.move_to_end(key)
+        return dict(item)
+
+
+def _put_cached_list_item(token: str, msg_id: str, include_attachments: bool, item: dict[str, Any]) -> None:
+    if not token:
+        return
+    key = (_token_cache_key(token), msg_id, include_attachments)
+    now = time.monotonic()
+    with _LIST_META_CACHE_LOCK:
+        _LIST_META_CACHE[key] = (now + _LIST_META_CACHE_TTL_SECONDS, dict(item))
+        _LIST_META_CACHE.move_to_end(key)
+        while _LIST_META_CACHE:
+            first_k, (exp, _) = next(iter(_LIST_META_CACHE.items()))
+            if exp <= now or len(_LIST_META_CACHE) > _LIST_META_CACHE_MAX:
+                _LIST_META_CACHE.pop(first_k, None)
+            else:
+                break
+
+
+def _clear_runtime_caches() -> None:
+    _QUOTA_PACER.reset()
+    with _LIST_META_CACHE_LOCK:
+        _LIST_META_CACHE.clear()
+
 TOOLS: list[dict[str, Any]] = [
     {"name": "get_profile", "description": "Get verified Gmail mailbox address and message counts.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
     {
         "name": "list_messages",
-        "description": "Search and list recent Gmail messages using Gmail query syntax with metadata (from, subject, date, snippet, attachments).",
+        "description": (
+            "Search and list recent Gmail messages using Gmail query syntax with metadata (from, subject, date, snippet, attachments). "
+            "Prefer focused date/sender queries and modest max_results (default 20, max 50) or include_attachments=false for broad scans "
+            "to conserve Gmail Total Query Cost quota."
+        ),
         "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Optional Gmail search query (e.g. 'from:alice subject:invoice has:attachment')."},
                 "max_results": {"type": "integer", "description": "Max messages to return (default 20, max 50)."},
+                "include_attachments": {
+                    "type": "boolean",
+                    "description": "Include attachment filenames (default true). Set false for lighter metadata-only scans.",
+                },
             },
         },
     },
@@ -72,11 +206,87 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "list_attachments", "description": "List attachments on a Gmail message with attachment_id, filename, mime_type, size, and part_id.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}}, "required": ["message_id"]}},
     {"name": "get_attachment", "description": "Download a Gmail message attachment by message_id and attachment_id (or filename/part_id). Returns metadata, sha256, standard base64 data (data_base64), and UTF-8 text for text MIME types.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}, "attachment_id": {"type": "string", "description": "Gmail attachment ID from read_message or list_attachments."}, "filename": {"type": "string", "description": "Attachment filename to match if attachment_id is omitted."}, "part_id": {"type": "string", "description": "MIME part ID to match if attachment_id is omitted."}, "max_bytes": {"type": "integer", "description": "Optional safety cap on decoded attachment bytes (default 10485760 = 10 MiB, max 26214400 = 25 MiB)."}}, "required": ["message_id"]}},
     {"name": "list_labels", "description": "List Gmail labels.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "create_draft", "description": "Create a Gmail draft without sending.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "subject", "body"]}},
-    {"name": "send_email", "description": "Send an email from this connected Gmail account.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "subject", "body"]}},
+    {
+        "name": "create_draft",
+        "description": (
+            "Create a Gmail draft (optionally with file attachments, cc/bcc, or thread reply) without sending. "
+            "Supports inline text/base64 attachments up to 5 MiB total; for larger ZIPs/media, upload via "
+            "google-workspace drive_create_upload_session and share the link."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "Recipient email address(es)."},
+                "subject": {"type": "string", "description": "Email subject line."},
+                "body": {"type": "string", "description": "Plain-text email body."},
+                "cc": {"type": "string", "description": "Optional comma-separated CC recipients."},
+                "bcc": {"type": "string", "description": "Optional comma-separated BCC recipients."},
+                "thread_id": {"type": "string", "description": "Optional Gmail thread ID to attach this draft to."},
+                "in_reply_to": {"type": "string", "description": "Optional RFC 5322 Message-ID header for reply threading."},
+                "attachments": {
+                    "type": "array",
+                    "description": (
+                        "Optional list of file attachments (up to 5 MiB total decoded; each object needs "
+                        "'filename' plus either 'content_base64' or 'content_text', and optional 'mime_type')."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "filename": {"type": "string", "description": "Attachment filename (e.g. 'walkthrough.zip')."},
+                            "mime_type": {"type": "string", "description": "Optional MIME type (auto-guessed from filename if omitted)."},
+                            "content_base64": {"type": "string", "description": "Base64-encoded binary file content."},
+                            "content_text": {"type": "string", "description": "UTF-8 text file content (mutually exclusive with content_base64)."},
+                        },
+                        "required": ["filename"],
+                    },
+                },
+            },
+            "required": ["to", "subject", "body"],
+        },
+    },
+    {
+        "name": "send_email",
+        "description": (
+            "Send an email from this connected Gmail account (optionally with file attachments, cc/bcc, or thread reply). "
+            "Supports inline text/base64 attachments up to 5 MiB total; for larger ZIPs/media, upload via "
+            "google-workspace drive_create_upload_session and share the link."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "Recipient email address(es)."},
+                "subject": {"type": "string", "description": "Email subject line."},
+                "body": {"type": "string", "description": "Plain-text email body."},
+                "cc": {"type": "string", "description": "Optional comma-separated CC recipients."},
+                "bcc": {"type": "string", "description": "Optional comma-separated BCC recipients."},
+                "thread_id": {"type": "string", "description": "Optional Gmail thread ID to attach this reply to."},
+                "in_reply_to": {"type": "string", "description": "Optional RFC 5322 Message-ID header for reply threading."},
+                "attachments": {
+                    "type": "array",
+                    "description": (
+                        "Optional list of file attachments (up to 5 MiB total decoded; each object needs "
+                        "'filename' plus either 'content_base64' or 'content_text', and optional 'mime_type')."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "filename": {"type": "string", "description": "Attachment filename (e.g. 'walkthrough.zip')."},
+                            "mime_type": {"type": "string", "description": "Optional MIME type (auto-guessed from filename if omitted)."},
+                            "content_base64": {"type": "string", "description": "Base64-encoded binary file content."},
+                            "content_text": {"type": "string", "description": "UTF-8 text file content (mutually exclusive with content_base64)."},
+                        },
+                        "required": ["filename"],
+                    },
+                },
+            },
+            "required": ["to", "subject", "body"],
+        },
+    },
     {"name": "list_send_as", "description": "List Gmail send-as aliases and their current HTML email signatures and defaults.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_send_as", "description": "Read settings and current HTML signature for a specific Gmail send-as address (defaults to the primary mailbox address).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"send_as_email": {"type": "string", "description": "Send-as email address (omit or pass 'me' for the primary mailbox address)."}}}},
-    {"name": "update_signature", "description": "Update the HTML email signature (and optional display name / reply-to) for a Gmail send-as address via the Gmail Settings API.", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"send_as_email": {"type": "string", "description": "Send-as email address to update (omit or pass 'me' for the primary mailbox address)."}, "signature": {"type": "string", "description": "HTML email signature to set (pass empty string to clear)."}, "display_name": {"type": "string", "description": "Optional display name for this send-as alias."}, "reply_to_address": {"type": "string", "description": "Optional reply-to email address."}, "treat_as_alias": {"type": "boolean", "description": "Optional treatAsAlias flag."}, "is_default": {"type": "boolean", "description": "Optional isDefault flag."}}, "required": ["signature"]}},
+    {"name": "update_signature", "description": "Update the HTML email signature (and optional display name / reply-to) for a Gmail send-as address via the Gmail Settings API.", "annotations": {"readOnlyHint": False, "destructiveHint": False}, "inputSchema": {"type": "object", "properties": {"send_as_email": {"type": "string", "description": "Send-as email address to update (omit or pass 'me' for the primary mailbox address)."}, "signature": {"type": "string", "description": "HTML email signature to set (pass empty string to clear)."}, "display_name": {"type": "string", "description": "Optional display name for this send-as alias."}, "reply_to_address": {"type": "string", "description": "Optional reply-to email address."}, "treat_as_alias": {"type": "boolean", "description": "Optional treatAsAlias flag."}, "is_default": {"type": "boolean", "description": "Optional isDefault flag."}}, "required": ["signature"]}},
 ]
 
 
@@ -129,25 +339,27 @@ def _compute_retry_delay(attempt: int, retry_after: float | None) -> float:
     return base + random.uniform(0.0, base * 0.25)
 
 
-def _gm_request(method: str, path: str, query: dict[str, Any] | None = None, body: dict[str, Any] | None = None) -> Any:
-    token = os.environ.get("access_token", "").strip()
-    if not token:
-        raise RuntimeError("Missing Gmail access_token in Hub Vault environment.")
-    url = BASE + (path if path.startswith("/") else "/" + path)
-    if query:
-        clean_q = {k: str(v) for k, v in query.items() if v is not None and str(v) != ""}
-        if clean_q:
-            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(clean_q)
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
-    data = None
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode("utf-8")
-
+def _gm_http_with_retry(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    data: bytes | None = None,
+    timeout: float = 25.0,
+) -> Any:
     total_wait = 0.0
+    own_cooldown_until = 0.0
     for attempt in range(_MAX_QUOTA_RETRIES + 1):
+        peer_wait, shared_until = _QUOTA_PACER.pending_peer_cooldown(own_cooldown_until)
+        if peer_wait > 0.0:
+            remaining = _BACKOFF_MAX_TOTAL_WAIT_SECONDS - total_wait
+            if remaining > 0.0:
+                clipped = min(peer_wait, _BACKOFF_MAX_DELAY_SECONDS, remaining)
+                time.sleep(clipped)
+                total_wait += clipped
+            own_cooldown_until = shared_until
         try:
-            resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=25)
+            resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=timeout)
             raw = resp.body.decode("utf-8")
             return json.loads(raw) if raw.strip() else {"status": resp.status}
         except urllib.error.HTTPError as exc:
@@ -166,9 +378,52 @@ def _gm_request(method: str, path: str, query: dict[str, Any] | None = None, bod
                     exc.url, exc.code, exc.msg, exc.headers, io.BytesIO(err_bytes)
                 ) from None
             delay = min(_compute_retry_delay(attempt, _parse_retry_after(exc.headers)), remaining)
-            time.sleep(delay)
+            own_cooldown_until = _QUOTA_PACER.record_cooldown(delay)
+            try:
+                time.sleep(delay)
+            finally:
+                _QUOTA_PACER.finish_cooldown(own_cooldown_until)
             total_wait += delay
     raise RuntimeError("Gmail request exhausted retry loop unexpectedly.")
+
+
+def _gm_request(method: str, path: str, query: dict[str, Any] | None = None, body: dict[str, Any] | None = None) -> Any:
+    token = os.environ.get("access_token", "").strip()
+    if not token:
+        raise RuntimeError("Missing Gmail access_token in Hub Vault environment.")
+    url = BASE + (path if path.startswith("/") else "/" + path)
+    if query:
+        clean_q = {k: str(v) for k, v in query.items() if v is not None and str(v) != ""}
+        if clean_q:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(clean_q)
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    return _gm_http_with_retry(method, url, headers=headers, data=data, timeout=25.0)
+
+
+def _gm_upload_multipart(path: str, metadata: dict[str, Any], mime_bytes: bytes) -> Any:
+    token = os.environ.get("access_token", "").strip()
+    if not token:
+        raise RuntimeError("Missing Gmail access_token in Hub Vault environment.")
+    url = UPLOAD_BASE + (path if path.startswith("/") else "/" + path) + "?uploadType=multipart"
+    boundary = f"signet_gmail_{uuid.uuid4().hex}"
+    meta_bytes = json.dumps(metadata, ensure_ascii=True).encode("utf-8")
+    payload = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+    ).encode("ascii") + meta_bytes + (
+        f"\r\n--{boundary}\r\n"
+        "Content-Type: message/rfc822\r\n\r\n"
+    ).encode("ascii") + mime_bytes + f"\r\n--{boundary}--\r\n".encode("ascii")
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+        "Content-Type": f"multipart/related; boundary={boundary}",
+    }
+    return _gm_http_with_retry("POST", url, headers=headers, data=payload, timeout=45.0)
 
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -251,12 +506,116 @@ def _extract_body_text(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _build_raw_mime(to: str, subject: str, body: str) -> str:
+def _sanitize_header(value: Any, field_name: str) -> str:
+    s = str(value or "").strip()
+    if "\r" in s or "\n" in s:
+        raise ValueError(f"Invalid '{field_name}': line breaks are not allowed in email headers.")
+    return s
+
+
+def _normalize_outbound_attachments(raw_attachments: Any) -> list[dict[str, Any]]:
+    if raw_attachments is None:
+        return []
+    if not isinstance(raw_attachments, list):
+        raise ValueError("'attachments' must be a list of attachment objects.")
+    if len(raw_attachments) > MAX_OUTBOUND_ATTACHMENTS:
+        raise ValueError(f"Too many attachments ({len(raw_attachments)} > max {MAX_OUTBOUND_ATTACHMENTS}).")
+
+    normalized: list[dict[str, Any]] = []
+    total_bytes = 0
+    for idx, item in enumerate(raw_attachments):
+        if not isinstance(item, dict):
+            raise ValueError(f"attachments[{idx}] must be an object.")
+        raw_name = str(item.get("filename") or "").strip()
+        if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name or "\r" in raw_name or "\n" in raw_name or "\x00" in raw_name:
+            raise ValueError(f"attachments[{idx}].filename must be a plain filename without path separators or control characters.")
+        has_b64 = item.get("content_base64") is not None and str(item.get("content_base64")).strip() != ""
+        has_text = item.get("content_text") is not None
+        if has_b64 and has_text:
+            raise ValueError(f"attachments[{idx}] ('{raw_name}') cannot specify both 'content_base64' and 'content_text'.")
+        if not has_b64 and not has_text:
+            raise ValueError(f"attachments[{idx}] ('{raw_name}') requires either 'content_base64' or 'content_text'.")
+        if has_b64:
+            b64_str = re.sub(r"\s+", "", str(item["content_base64"]))
+            try:
+                raw_bytes = base64.b64decode(b64_str, validate=True)
+            except Exception:
+                try:
+                    raw_bytes = _b64url_decode(b64_str)
+                except Exception:
+                    raise ValueError(f"attachments[{idx}] ('{raw_name}') contains invalid base64 in 'content_base64'.") from None
+        else:
+            raw_bytes = str(item["content_text"]).encode("utf-8")
+
+        total_bytes += len(raw_bytes)
+        if total_bytes > MAX_OUTBOUND_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"Total decoded attachment size ({total_bytes} bytes) exceeds inline limit ({MAX_OUTBOUND_ATTACHMENT_BYTES} bytes = 5 MiB). "
+                "For larger ZIPs or media files, upload via google-workspace drive_create_upload_session + drive_share_file and include the Drive link in the email body."
+            )
+
+        raw_mime = str(item.get("mime_type") or "").strip()
+        if raw_mime:
+            if not _SAFE_MIME_RE.match(raw_mime):
+                raise ValueError(f"attachments[{idx}] ('{raw_name}') has invalid mime_type: {raw_mime!r}")
+            mime_type = raw_mime
+        else:
+            guessed = mimetypes.guess_type(raw_name)[0]
+            mime_type = guessed if (guessed and _SAFE_MIME_RE.match(guessed)) else ("text/plain" if has_text else "application/octet-stream")
+        maintype, subtype = mime_type.split("/", 1)
+        normalized.append(
+            {
+                "filename": raw_name,
+                "mime_type": mime_type,
+                "maintype": maintype,
+                "subtype": subtype,
+                "raw_bytes": raw_bytes,
+                "size_bytes": len(raw_bytes),
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            }
+        )
+    return normalized
+
+
+def _build_raw_mime_bytes(
+    to: str,
+    subject: str,
+    body: str,
+    *,
+    cc: str = "",
+    bcc: str = "",
+    in_reply_to: str = "",
+    attachments: list[dict[str, Any]] | None = None,
+) -> bytes:
     msg = EmailMessage()
-    msg["To"] = to
-    msg["Subject"] = subject
+    clean_to = _sanitize_header(to, "to")
+    if not clean_to:
+        raise ValueError("'to' must be a non-empty recipient address.")
+    msg["To"] = clean_to
+    clean_cc = _sanitize_header(cc, "cc")
+    if clean_cc:
+        msg["Cc"] = clean_cc
+    clean_bcc = _sanitize_header(bcc, "bcc")
+    if clean_bcc:
+        msg["Bcc"] = clean_bcc
+    msg["Subject"] = _sanitize_header(subject, "subject")
+    clean_reply = _sanitize_header(in_reply_to, "in_reply_to")
+    if clean_reply:
+        msg["In-Reply-To"] = clean_reply
+        msg["References"] = clean_reply
     msg.set_content(body)
-    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+    for att in attachments or []:
+        msg.add_attachment(
+            att["raw_bytes"],
+            maintype=att["maintype"],
+            subtype=att["subtype"],
+            filename=att["filename"],
+        )
+    return msg.as_bytes()
+
+
+def _build_raw_mime(to: str, subject: str, body: str) -> str:
+    return base64.urlsafe_b64encode(_build_raw_mime_bytes(to, subject, body)).decode("ascii")
 
 
 def _resolve_send_as_email(args: dict[str, Any]) -> str:
@@ -300,19 +659,27 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             data = _gm_request("PATCH", f"/settings/sendAs/{quoted}", body=patch_body)
         elif name == "list_messages":
             max_r = max(1, min(int(args.get("max_results") or 20), 50))
+            include_attachments = True if args.get("include_attachments") is None else bool(args.get("include_attachments"))
+            token = os.environ.get("access_token", "").strip()
             listing = _gm_request("GET", "/messages", {"q": args.get("query") or "", "maxResults": max_r})
             msg_stubs = (listing.get("messages") or [])[:max_r]
 
             def _fetch_msg(stub: dict[str, Any]) -> dict[str, Any]:
-                msg_id = urllib.parse.quote(str(stub["id"]), safe="")
-                full = _gm_request(
-                    "GET",
-                    f"/messages/{msg_id}",
-                    {"format": "full", "fields": _LIST_MESSAGE_FIELDS},
-                )
+                raw_id = str(stub["id"])
+                cached = _get_cached_list_item(token, raw_id, include_attachments)
+                if cached is not None:
+                    return cached
+                if token:
+                    _QUOTA_PACER.acquire_rate_slot()
+                msg_id = urllib.parse.quote(raw_id, safe="")
+                if include_attachments:
+                    req_query: dict[str, Any] = {"format": "full", "fields": _LIST_MESSAGE_FIELDS}
+                else:
+                    req_query = {"format": "metadata", "fields": _LIST_MESSAGE_METADATA_FIELDS}
+                full = _gm_request("GET", f"/messages/{msg_id}", req_query)
                 payload = full.get("payload") or {}
                 hdrs = {h["name"].lower(): h["value"] for h in (payload.get("headers") or [])}
-                return {
+                item = {
                     "id": full.get("id"),
                     "thread_id": full.get("threadId"),
                     "date": hdrs.get("date"),
@@ -320,8 +687,10 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     "subject": hdrs.get("subject"),
                     "snippet": full.get("snippet"),
                     "labels": full.get("labelIds") or [],
-                    "attachments": _attachment_names(payload),
+                    "attachments": _attachment_names(payload) if include_attachments else [],
                 }
+                _put_cached_list_item(token, raw_id, include_attachments, item)
+                return item
 
             if len(msg_stubs) <= 1:
                 items = [_fetch_msg(m) for m in msg_stubs]
@@ -413,11 +782,71 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if (mime_lower.startswith("text/") or mime_lower in TEXT_MIME_TYPES) and len(raw_bytes) <= 512_000:
                 data["text"] = raw_bytes.decode("utf-8", errors="replace")
         elif name == "create_draft":
-            raw = _build_raw_mime(str(args["to"]), str(args["subject"]), str(args["body"]))
-            data = _gm_request("POST", "/drafts", body={"message": {"raw": raw}})
+            attachments = _normalize_outbound_attachments(args.get("attachments"))
+            thread_id = str(args.get("thread_id") or "").strip()
+            mime_bytes = _build_raw_mime_bytes(
+                str(args.get("to") or ""),
+                str(args.get("subject") or ""),
+                str(args.get("body") or ""),
+                cc=str(args.get("cc") or ""),
+                bcc=str(args.get("bcc") or ""),
+                in_reply_to=str(args.get("in_reply_to") or ""),
+                attachments=attachments,
+            )
+            if len(mime_bytes) > _SIMPLE_RAW_MIME_LIMIT:
+                meta: dict[str, Any] = {"message": {"threadId": thread_id}} if thread_id else {"message": {}}
+                data = _gm_upload_multipart("/drafts", meta, mime_bytes)
+            else:
+                msg_obj: dict[str, Any] = {"raw": base64.urlsafe_b64encode(mime_bytes).decode("ascii")}
+                if thread_id:
+                    msg_obj["threadId"] = thread_id
+                data = _gm_request("POST", "/drafts", body={"message": msg_obj})
+            if attachments and isinstance(data, dict):
+                data = {
+                    **data,
+                    "attachments": [
+                        {
+                            "filename": a["filename"],
+                            "mime_type": a["mime_type"],
+                            "size_bytes": a["size_bytes"],
+                            "sha256": a["sha256"],
+                        }
+                        for a in attachments
+                    ],
+                }
         elif name == "send_email":
-            raw = _build_raw_mime(str(args["to"]), str(args["subject"]), str(args["body"]))
-            data = _gm_request("POST", "/messages/send", body={"raw": raw})
+            attachments = _normalize_outbound_attachments(args.get("attachments"))
+            thread_id = str(args.get("thread_id") or "").strip()
+            mime_bytes = _build_raw_mime_bytes(
+                str(args.get("to") or ""),
+                str(args.get("subject") or ""),
+                str(args.get("body") or ""),
+                cc=str(args.get("cc") or ""),
+                bcc=str(args.get("bcc") or ""),
+                in_reply_to=str(args.get("in_reply_to") or ""),
+                attachments=attachments,
+            )
+            if len(mime_bytes) > _SIMPLE_RAW_MIME_LIMIT:
+                meta = {"threadId": thread_id} if thread_id else {}
+                data = _gm_upload_multipart("/messages/send", meta, mime_bytes)
+            else:
+                send_body: dict[str, Any] = {"raw": base64.urlsafe_b64encode(mime_bytes).decode("ascii")}
+                if thread_id:
+                    send_body["threadId"] = thread_id
+                data = _gm_request("POST", "/messages/send", body=send_body)
+            if attachments and isinstance(data, dict):
+                data = {
+                    **data,
+                    "attachments": [
+                        {
+                            "filename": a["filename"],
+                            "mime_type": a["mime_type"],
+                            "size_bytes": a["size_bytes"],
+                            "sha256": a["sha256"],
+                        }
+                        for a in attachments
+                    ],
+                }
         else:
             known = [str(t["name"]) for t in TOOLS]
             close = difflib.get_close_matches(name, known, n=3, cutoff=0.5)

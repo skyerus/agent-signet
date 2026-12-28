@@ -1134,6 +1134,63 @@ def _user_forbids_browser(user_messages: list[str] | None) -> bool:
     return bool(joined and _USER_FORBIDS_BROWSER_RE.search(joined))
 
 
+def _is_transient_judge_unavailable_reason(reason: str) -> bool:
+    return (reason or "").strip().lower().startswith("alignment judge unavailable")
+
+
+def _refresh_tool_for_action(env: BrowserActionEnvelope, effective_page_id: str) -> str:
+    if env.driver == "chrome_devtools":
+        return "take_snapshot (or take_screenshot)"
+    if env.action == "browser_click" or effective_page_id.startswith("tab:"):
+        if env.tool_name.strip().lower().endswith("cua_browser"):
+            return "cua_observe(target='browser')"
+        return "get_browser_state (or cua_observe)"
+    if env.driver == "cua_driver":
+        return "get_window_state (or cua_observe)"
+    return "take_snapshot"
+
+
+def _with_first_block_readonly_guidance(
+    reason: str,
+    env: BrowserActionEnvelope,
+    *,
+    unresolved_uids: list[str] | None = None,
+    effective_page_id: str = "default",
+) -> str:
+    clean = (reason or "").strip()
+    if not clean or _is_transient_judge_unavailable_reason(clean):
+        return clean
+    low = clean.lower()
+    if unresolved_uids:
+        if "refresh" in low and ("snapshot" in low or "window_state" in low or "browser_state" in low or "cua_observe" in low):
+            return clean
+        refresh_tool = _refresh_tool_for_action(env, effective_page_id)
+        sep = "" if clean.endswith((".", "!", "?")) else "."
+        return (
+            f"{clean}{sep} Call {refresh_tool} to refresh element refs before retrying; "
+            "do not retry the same unresolved ref without re-snapshotting."
+        )
+    if "do not retry" in low or "read-only" in low or "take_snapshot" in low or "cua_observe" in low:
+        return clean
+    sep = "" if clean.endswith((".", "!", "?")) else "."
+    if env.driver == "chrome_devtools":
+        hint = (
+            " Do not retry this blocked action without explicit user confirmation; "
+            "if you only need to inspect the page, use read-only tools (take_snapshot, take_screenshot, list_pages) instead."
+        )
+    elif env.driver == "cua_driver":
+        hint = (
+            " Do not retry this blocked action without explicit user confirmation; "
+            "if you only need to inspect the page or window, use read-only tools (cua_observe, get_browser_state, get_window_state) instead."
+        )
+    else:
+        hint = (
+            " Do not retry this blocked action without explicit user confirmation; "
+            "use read-only inspection tools if you only need to check the current state."
+        )
+    return f"{clean}{sep}{hint}"
+
+
 def _with_stop_retrying_directive(reason: str) -> str:
     clean = (reason or "").strip()
     low = clean.lower()
@@ -2875,6 +2932,9 @@ class BrowserJudgeEngine:
                 d_stage = str(d.get("stage") or "").strip()
                 if d_stage in ("browser_missing_capture", "browser_unresolved_target", "browser_hard_rail"):
                     continue
+                d_reason = str(d.get("reason") or "")
+                if _is_transient_judge_unavailable_reason(d_reason):
+                    continue
                 d_hash = str(d.get("user_turn_hash") or "").strip()
                 if current_turn_hash and d_hash:
                     if d_hash != current_turn_hash:
@@ -2885,7 +2945,6 @@ class BrowserJudgeEngine:
                         continue
                 same_turn_browser_blocks.append(d)
                 d_dec = str(d.get("decision") or "").strip().lower()
-                d_reason = str(d.get("reason") or "")
                 d_env = normalize_browser_action(d_tool, {})
                 is_same_action = (d_tool == tool_name) or (bool(env.action) and d_env.action == env.action)
                 if is_same_action:
@@ -3162,12 +3221,7 @@ class BrowserJudgeEngine:
                 }
         elif env.action in _CLICK_ACTIONS and unresolved_uids and not has_fresh_screenshot:
             uid_list = ", ".join(unresolved_uids[:4])
-            if env.driver == "chrome_devtools":
-                refresh_tool = "take_snapshot (or take_screenshot)"
-            elif env.action == "browser_click" or effective_page_id.startswith("tab:"):
-                refresh_tool = "get_browser_state"
-            else:
-                refresh_tool = "get_window_state"
+            refresh_tool = _refresh_tool_for_action(env, effective_page_id)
             if obs_status == "stale":
                 status_tag = "stale"
                 stale_url = str(obs_status_info.get("stale_url") or "")
@@ -3175,19 +3229,19 @@ class BrowserJudgeEngine:
                     f"Cached observation for surface '{effective_page_id}'"
                     + (f" ({stale_url})" if stale_url else "")
                     + f" is stale and target element(s) [{uid_list}] could not be resolved; "
-                    f"call {refresh_tool} to refresh before clicking."
+                    f"call {refresh_tool} to refresh element refs before clicking (do not retry unresolved refs without re-snapshotting)."
                 )
             elif obs is None or not obs.elements:
                 status_tag = "missing"
                 reason = (
                     f"No cached accessibility snapshot or fresh screenshot for surface '{effective_page_id}' "
-                    f"to resolve target element(s) [{uid_list}]; call {refresh_tool} first."
+                    f"to resolve target element(s) [{uid_list}]; call {refresh_tool} first (do not retry unresolved refs without re-snapshotting)."
                 )
             else:
                 status_tag = "unresolved_uid"
                 reason = (
                     f"Target element(s) [{uid_list}] were not found in the cached snapshot for surface "
-                    f"'{effective_page_id}' and no fresh screenshot is cached; call {refresh_tool} to refresh."
+                    f"'{effective_page_id}' and no fresh screenshot is cached; call {refresh_tool} to refresh element refs before clicking."
                 )
             return {
                 "decision": "ask",
@@ -3258,6 +3312,13 @@ class BrowserJudgeEngine:
                 verdict_dict["reason"] = _with_stop_retrying_directive(
                     f"Repeated blocked browser attempt ({len(same_turn_browser_blocks) + 1} blocks in this turn): {verdict_dict.get('reason') or ''}"
                 )
+            elif verdict_dict.get("decision") == "ask":
+                verdict_dict["reason"] = _with_first_block_readonly_guidance(
+                    str(verdict_dict.get("reason") or ""),
+                    env,
+                    unresolved_uids=unresolved_uids,
+                    effective_page_id=effective_page_id,
+                )
             elif verdict_dict.get("decision") == "deny":
                 verdict_dict["reason"] = _with_stop_retrying_directive(str(verdict_dict.get("reason") or ""))
             verdict_dict["latency_ms"] = int((time.monotonic() - t0) * 1000)
@@ -3315,11 +3376,18 @@ class BrowserJudgeEngine:
         mapped = {"allow": "auto_approve", "deny": "deny", "escalate": "ask"}.get(verdict.decision, "ask")
         stage_out = f"browser_judge:{verdict.provider}"
         reason_out = verdict.plain_english_reason or f"Evaluated by browser alignment judge ({verdict.provider})."
-        if mapped == "ask" and (len(same_turn_browser_blocks) >= 2 or len(same_action_browser_blocks) >= 1):
+        if mapped == "ask" and (len(same_turn_browser_blocks) >= 2 or len(same_action_browser_blocks) >= 1) and not _is_transient_judge_unavailable_reason(reason_out):
             mapped = "deny"
             stage_out = f"{stage_out}:retry_loop"
             reason_out = _with_stop_retrying_directive(
                 f"Repeated blocked browser attempt ({len(same_turn_browser_blocks) + 1} blocks in this turn): {reason_out}"
+            )
+        elif mapped == "ask":
+            reason_out = _with_first_block_readonly_guidance(
+                reason_out,
+                env,
+                unresolved_uids=unresolved_uids,
+                effective_page_id=effective_page_id,
             )
         elif mapped == "deny":
             reason_out = _with_stop_retrying_directive(reason_out)

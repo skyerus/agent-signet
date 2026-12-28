@@ -339,14 +339,11 @@ def _host_headers_for_profile(path: str, data: bytes) -> dict[str, str]:
     from agent_signet.host_auth import host_headers
 
     cred_name = _resolve_host_key_cred_name()
-    prev = os.environ.get("SIGNET_HOST_KEY_CREDENTIAL")
-    try:
-        if cred_name and not prev:
-            os.environ["SIGNET_HOST_KEY_CREDENTIAL"] = cred_name
-        return host_headers(path, data)
-    finally:
-        if cred_name and not prev:
-            os.environ.pop("SIGNET_HOST_KEY_CREDENTIAL", None)
+    if cred_name and not os.environ.get("SIGNET_HOST_KEY_CREDENTIAL"):
+        # Pass an isolated env copy instead of mutating process-global os.environ so
+        # concurrent multi-profile Hermes gateway turns never cross-sign with another profile's key.
+        return host_headers(path, data, env={**os.environ, "SIGNET_HOST_KEY_CREDENTIAL": cred_name})
+    return host_headers(path, data)
 
 
 def _has_host_signer() -> bool:
