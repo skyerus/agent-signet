@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
+from typing import Mapping
 
 HEADER = "X-Signet-Host"
 MAX_SKEW = 60
@@ -21,7 +22,7 @@ MAX_BODY_READ_SECONDS = 180
 _PROOF = re.compile(r"v1:(\d{10}):([a-f0-9]{32}):([a-f0-9]{64})", re.ASCII)
 _TICKET = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _KEY_CACHE_LOCK = threading.Lock()
-_KEY_CACHE: tuple[str, int, int, bytes] | None = None
+_KEY_CACHE: dict[str, tuple[int, int, bytes]] = {}
 
 
 def _mac(key: bytes, path: str, body: bytes, timestamp: int, nonce: str) -> str:
@@ -38,8 +39,9 @@ def execution_key(code: str, ticket: str) -> str:
     return "call:" + hashlib.sha256(bytes.fromhex(ticket) + code.encode("utf-8")).hexdigest()
 
 
-def _candidate_host_key_cred_names(cred_dir: Path) -> list[str]:
+def _candidate_host_key_cred_names(cred_dir: Path, env: Mapping[str, str] | None = None) -> list[str]:
     """Derive deterministic systemd credential name candidates from token cred or Hermes profile."""
+    src = os.environ if env is None else env
     cands: list[str] = []
 
     def _add(name: str) -> None:
@@ -57,7 +59,7 @@ def _candidate_host_key_cred_names(cred_dir: Path) -> list[str]:
             _add(f"signet-host-key-vps-hermes-{clean}")
             _add(f"signet-host-key-hermes-{clean}")
 
-    tok_cred = (os.environ.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
+    tok_cred = (src.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
     if tok_cred and "/" not in tok_cred and "\\" not in tok_cred and ".." not in tok_cred:
         if tok_cred.startswith("signet-host-key-"):
             _add(tok_cred)
@@ -66,7 +68,7 @@ def _candidate_host_key_cred_names(cred_dir: Path) -> list[str]:
         else:
             _add_slug_variants(tok_cred)
 
-    hermes_home = (os.environ.get("HERMES_HOME") or "").strip()
+    hermes_home = (src.get("HERMES_HOME") or "").strip()
     if hermes_home:
         hp = Path(hermes_home).expanduser()
         slug = hp.name if (hp.parent.name == "profiles" and hp.name) else "main"
@@ -90,15 +92,16 @@ def _candidate_host_key_cred_names(cred_dir: Path) -> list[str]:
     return []
 
 
-def _resolve_host_key_path() -> Path | None:
-    filename = (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
+def _resolve_host_key_path(env: Mapping[str, str] | None = None) -> Path | None:
+    src = os.environ if env is None else env
+    filename = (src.get("SIGNET_HOST_KEY_FILE") or "").strip()
     if filename:
         return Path(filename).expanduser()
-    cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+    cred_dir = (src.get("CREDENTIALS_DIRECTORY") or "").strip()
     if not cred_dir:
         return None
     cdir_path = Path(cred_dir)
-    cred_name = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+    cred_name = (src.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
     if cred_name:
         if "/" in cred_name or "\\" in cred_name or ".." in cred_name:
             raise ValueError("Invalid Signet host key credential name")
@@ -106,47 +109,47 @@ def _resolve_host_key_path() -> Path | None:
         if not cred_path.is_file():
             return None
         return cred_path
-    for cand in _candidate_host_key_cred_names(cdir_path):
+    for cand in _candidate_host_key_cred_names(cdir_path, env=src):
         cred_path = cdir_path / cand
         if cred_path.is_file():
             return cred_path
     return None
 
 
-def _load_host_key() -> bytes | None:
+def _load_host_key(env: Mapping[str, str] | None = None) -> bytes | None:
     """Load the 32-byte host signing key from SIGNET_HOST_KEY_FILE or systemd CREDENTIALS_DIRECTORY (mtime-cached)."""
-    global _KEY_CACHE
-    path = _resolve_host_key_path()
+    path = _resolve_host_key_path(env=env)
     if path is None:
         return None
     path_str = str(path)
     st = path.stat()
     with _KEY_CACHE_LOCK:
-        cached = _KEY_CACHE
-        if cached is not None and cached[0] == path_str and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
-            return cached[3]
+        cached = _KEY_CACHE.get(path_str)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
     raw = path.read_text("ascii").strip()
     key = bytes.fromhex(raw)
     if len(key) != 32:
         raise ValueError("Invalid Signet host key")
     with _KEY_CACHE_LOCK:
-        _KEY_CACHE = (path_str, st.st_mtime_ns, st.st_size, key)
+        _KEY_CACHE[path_str] = (st.st_mtime_ns, st.st_size, key)
     return key
 
 
-def has_host_key() -> bool:
+def has_host_key(env: Mapping[str, str] | None = None) -> bool:
     """Return True if a host signing key path or systemd credential is configured."""
-    if (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip():
+    src = os.environ if env is None else env
+    if (src.get("SIGNET_HOST_KEY_FILE") or "").strip():
         return True
     try:
-        return _resolve_host_key_path() is not None
+        return _resolve_host_key_path(env=src) is not None
     except ValueError:
         return False
 
 
-def host_headers(path: str, body: bytes) -> dict[str, str]:
+def host_headers(path: str, body: bytes, *, env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Sign the exact bytes being sent. No fallback to the agent token."""
-    key = _load_host_key()
+    key = _load_host_key(env=env)
     if key is None:
         return {}
     stamp, nonce = int(time.time()), secrets.token_hex(16)

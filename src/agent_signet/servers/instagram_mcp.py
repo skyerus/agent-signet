@@ -274,8 +274,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "create_media_container",
         "description": (
             "Create an unpublished Instagram media container (REELS, IMAGE, STORIES, CAROUSEL, or VIDEO). "
-            "For standard URL uploads pass video_url/image_url; for direct binary Reel uploads (Facebook Login) "
-            "pass upload_type='resumable' and then call upload_resumable_video."
+            "Instagram Login accounts (graph.instagram.com) require a public HTTPS video_url/image_url; "
+            "direct binary Reel uploads (upload_type='resumable' + upload_resumable_video) are only supported "
+            "on Facebook Login for Business tokens (graph.facebook.com)."
         ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {
@@ -286,7 +287,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Media type: 'REELS', 'IMAGE', 'STORIES', 'CAROUSEL', or 'VIDEO' (default 'REELS' if video_url/resumable else 'IMAGE').",
                 },
-                "video_url": {"type": "string", "description": "Public HTTPS URL of the MP4/MOV video."},
+                "video_url": {"type": "string", "description": "Public HTTPS URL of the MP4/MOV video (required for REELS/VIDEO on Instagram Login graph.instagram.com accounts)."},
                 "image_url": {"type": "string", "description": "Public HTTPS URL of the JPEG image."},
                 "caption": {"type": "string", "description": "Post or Reel caption (preserves paragraph breaks)."},
                 "cover_url": {"type": "string", "description": "Public HTTPS URL of custom Reel cover JPEG."},
@@ -306,7 +307,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "is_carousel_item": {"type": "boolean", "description": "Set true when creating a child container for a carousel."},
                 "alt_text": {"type": "string", "description": "Optional alt text for image posts."},
-                "upload_type": {"type": "string", "description": "Set 'resumable' to initialize a rupload.facebook.com binary upload session."},
+                "upload_type": {"type": "string", "description": "Set 'resumable' (Facebook Login graph.facebook.com tokens only) to initialize a rupload.facebook.com binary upload session."},
                 "trial_params": {
                     "type": "object",
                     "description": "Optional Trial Reels object, e.g. {'graduation_strategy': 'MANUAL' or 'SS_PERFORMANCE'}.",
@@ -347,19 +348,27 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "publish_reel",
         "description": (
-            "End-to-end Instagram Reel publisher: creates the REELS container (via public video_url or local_video_path "
-            "with resumable upload), polls container status until FINISHED, optionally publishes live via media_publish, "
-            "and returns the live media ID and permalink."
+            "End-to-end Instagram Reel publisher: creates the REELS container, polls container status until FINISHED, "
+            "optionally publishes live via media_publish, and returns the live media ID and permalink. "
+            "Requires a public HTTPS `video_url` for all Instagram Login (graph.instagram.com) accounts and remote "
+            "agents; `local_video_path` (resumable upload) works ONLY for Facebook Login (graph.facebook.com) "
+            "accounts when the file exists on the Hub host itself."
         ),
         "annotations": {"readOnlyHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ig_user_id": {"type": "string", "description": "Optional IG user ID (auto-resolved if omitted)."},
-                "video_url": {"type": "string", "description": "Public HTTPS URL to the Reel MP4/MOV."},
+                "video_url": {
+                    "type": "string",
+                    "description": "Public HTTPS URL to the Reel MP4/MOV (required for Instagram Login graph.instagram.com accounts and remote callers).",
+                },
                 "local_video_path": {
                     "type": "string",
-                    "description": "Absolute local MP4/MOV path (uses upload_type='resumable' via rupload.facebook.com).",
+                    "description": (
+                        "Optional absolute MP4/MOV path on the Hub host (Facebook Login graph.facebook.com tokens only; "
+                        "not supported on Instagram Login accounts or remote laptop paths — pass video_url instead)."
+                    ),
                 },
                 "caption": {"type": "string", "description": "Exact Reel caption text."},
                 "cover_url": {"type": "string", "description": "Optional public HTTPS URL for custom cover image."},
@@ -925,6 +934,12 @@ def _create_container(
     upload_type = str(args.get("upload_type") or "").strip().lower()
     if upload_type and upload_type != "resumable":
         raise ValueError("upload_type only supports 'resumable'.")
+    if upload_type == "resumable" and api_base != FACEBOOK_GRAPH_BASE:
+        raise ValueError(
+            "upload_type='resumable' is only supported on Facebook Login for Business tokens (graph.facebook.com). "
+            "This account uses Instagram Login (graph.instagram.com), which requires a public HTTPS 'video_url' "
+            "(for example, stage the video via Supabase Storage signed/public URL or another public HTTPS host)."
+        )
 
     has_video = bool(args.get("video_url")) or upload_type == "resumable"
     raw_media_type = str(args.get("media_type") or ("REELS" if has_video else "IMAGE")).strip().upper()
@@ -1276,7 +1291,25 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             video_url = str(args.get("video_url") or "").strip()
             local_video_path = str(args.get("local_video_path") or "").strip()
             if not video_url and not local_video_path:
-                raise ValueError("Provide either video_url (https://) or local_video_path.")
+                raise ValueError(
+                    "publish_reel requires 'video_url' (a public HTTPS MP4/MOV URL). "
+                    "Only Facebook Login (graph.facebook.com) accounts running on the same host as the file can pass 'local_video_path'."
+                )
+            if local_video_path and not video_url:
+                if api_base != FACEBOOK_GRAPH_BASE:
+                    raise ValueError(
+                        "local_video_path (resumable upload) is only supported on Facebook Login tokens (graph.facebook.com). "
+                        "This account uses Instagram Login (graph.instagram.com), which requires a public HTTPS 'video_url' "
+                        "(stage the video to a public HTTPS URL such as Supabase Storage and pass video_url instead)."
+                    )
+                local_path_obj = Path(local_video_path).expanduser()
+                if not local_path_obj.is_file():
+                    raise FileNotFoundError(
+                        f"local_video_path not found on Agent Signet Hub host: {local_path_obj}. "
+                        "Remote callers cannot pass workstation paths; stage the video to a public HTTPS URL and pass 'video_url' instead."
+                    )
+                if local_path_obj.stat().st_size <= 0:
+                    raise ValueError(f"Local video file is empty: {local_path_obj}")
             container_args = dict(args)
             container_args["media_type"] = "REELS"
             if local_video_path and not video_url:

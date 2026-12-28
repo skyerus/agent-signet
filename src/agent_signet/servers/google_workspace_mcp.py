@@ -136,7 +136,8 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "drive_create_upload_session",
             "description": (
-                "Start a Google Drive resumable upload session for any local file (video, image, PDF, archive, etc.). "
+                "Start a Google Drive resumable upload session for any local file (video, image, PDF, ZIP/archive, etc., "
+                "including large email attachments to share via link). "
                 "Returns a single-file, credential-free `upload_url` so the caller can stream the file directly via "
                 "HTTP PUT (`curl -X PUT -H 'Content-Type: <mime_type>' --upload-file <path> <upload_url>`) without exposing OAuth tokens."
             ),
@@ -177,7 +178,11 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         "drive",
         {
             "name": "drive_share_file",
-            "description": "Share a Google Drive file or folder (e.g. anyone with link or specific email) and return its shareable webViewLink.",
+            "description": (
+                "Share a Google Drive file or folder (e.g. anyone with link or specific email) and return its shareable "
+                "webViewLink and direct webContentLink download/media delivery URL (note: for short-lived Hub-signed "
+                "private downloads without making a file public, use drive_create_download_session)."
+            ),
             "annotations": {"readOnlyHint": False},
             "inputSchema": {
                 "type": "object",

@@ -75,10 +75,11 @@ _GOOGLE_WORKSPACE_EXPORT_SUGGESTIONS: dict[str, tuple[str, ...]] = {
 DRIVE_DOWNLOAD_TOOL_SPEC: dict[str, Any] = {
     "name": DRIVE_DOWNLOAD_TOOL_NAME,
     "description": (
-        "Mint a short-lived, single-file, credential-free download URL for any private or shared "
+        "Mint a short-lived, Hub-signed (presigned), single-file, credential-free download URL for any private or shared "
         "Google Drive binary file (MP4, WebP, PNG, PDF, ZIP, audio, etc.) or exported Google Workspace "
         "document. Streams through the Agent Signet Hub using its Vault OAuth credentials without "
-        "exposing tokens to the caller. Use `curl -sSL '<download_url>' -o <filename>` to download."
+        "exposing tokens to the caller (use `curl -sSL '<download_url>' -o <filename>` to download; "
+        "for public external media delivery URLs use `drive_share_file` or Supabase Storage `storage_create_signed_url`)."
     ),
     "annotations": {"readOnlyHint": True},
     "inputSchema": {
