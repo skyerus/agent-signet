@@ -68,6 +68,7 @@ class _MockSupabaseBackend:
         self.storage_requests: list[dict[str, Any]] = []
         self.uploaded_blobs: dict[str, tuple[str, bytes]] = {}
         self.reject_enriched_features = False
+        self.fail_mcp_500 = False
         self.api_keys_by_ref: dict[str, list[dict[str, Any]]] = {}
         self.reject_keys: set[str] = set()
         self.signed_url_override: str | None = None
@@ -151,10 +152,16 @@ class _MockSupabaseBackend:
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlparse(self.path)
                 raw = self._read_body()
-                data = json.loads(raw.decode("utf-8")) if raw else {}
+                try:
+                    data = json.loads(raw.decode("utf-8")) if raw else {}
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    data = {}
 
                 # Official MCP mock: POST /mcp
                 if parsed.path == "/mcp":
+                    if backend.fail_mcp_500:
+                        self._send(500, {"error": "Upstream MCP temporarily unavailable"})
+                        return
                     qs = urllib.parse.parse_qs(parsed.query)
                     features = [f for item in qs.get("features", []) for f in item.split(",") if f]
                     backend.mcp_requests.append((self.path, str(data.get("method") or "")))
@@ -241,6 +248,28 @@ class _MockSupabaseBackend:
                     backend.storage_requests.append({"method": "POST", "path": parsed.path, "body": data})
                     url_out = backend.signed_url_override or f"/object/sign/{rel}?token=dl_tok_123"
                     self._send(200, {"signedURL": url_out})
+                    return
+
+                # Storage direct object upload: POST /storage/v1/object/{bucket}/{path}
+                if parsed.path.startswith("/storage/v1/object/"):
+                    if not self._check_storage_auth():
+                        return
+                    rel = parsed.path[len("/storage/v1/object/") :]
+                    ctype = self.headers.get("Content-Type") or ""
+                    x_upsert = self.headers.get("x-upsert") or ""
+                    cache_ctrl = self.headers.get("cache-control") or ""
+                    backend.storage_requests.append(
+                        {
+                            "method": "POST",
+                            "path": parsed.path,
+                            "content_type": ctype,
+                            "x_upsert": x_upsert,
+                            "cache_control": cache_ctrl,
+                            "apikey": self.headers.get("apikey") or "",
+                        }
+                    )
+                    backend.uploaded_blobs[rel] = (ctype, raw)
+                    self._send(200, {"Key": rel, "Id": "direct-obj-1"})
                     return
 
                 self._send(404, {"error": f"Not found: {self.path}"})
@@ -468,27 +497,47 @@ class TestSupabaseStorageEndToEnd(unittest.TestCase):
                 "storage_list_buckets",
                 "storage_list_objects",
                 "storage_create_upload_session",
+                "storage_upload_object",
                 "storage_create_signed_url",
+                "storage_get_public_url",
                 "storage_delete_object",
             ):
                 self.assertIn(f"supabase__{inst}__{storage_tool}", tool_names)
 
-        # Verify manifest plain_english_guidance is loaded into PolicyDecision
+        # Verify manifest plain_english_guidance and read/write classification in Signet policy
         grants = [{"integration": "supabase", "instance": "sable-house"}]
-        for ro_tool in ("storage_list_buckets", "storage_list_objects", "storage_create_signed_url", "list_storage_buckets"):
+        for ro_tool in (
+            "storage_list_buckets",
+            "storage_list_objects",
+            "storage_create_signed_url",
+            "storage_get_public_url",
+            "list_storage_buckets",
+        ):
             meta = self.ctx.upstreams.get_tool_metadata("supabase/sable-house", ro_tool)
             dec = evaluate_rbac_and_tier(
                 grants, f"mcp:supabase/sable-house:{ro_tool}", registry=self.ctx.registry, tool_meta=meta
             )
             self.assertEqual(dec.tier, "silent_allow", f"Expected {ro_tool} to fast-pass as read-only")
             self.assertIn("storage_create_upload_session", dec.plain_english_policy)
+            self.assertIn("storage_upload_object", dec.plain_english_policy)
+            self.assertIn("storage_get_public_url", dec.plain_english_policy)
 
-        for rw_tool in ("storage_create_upload_session", "storage_delete_object", "update_storage_config"):
+        for rw_tool in ("storage_create_upload_session", "storage_upload_object", "storage_delete_object", "update_storage_config"):
             meta = self.ctx.upstreams.get_tool_metadata("supabase/sable-house", rw_tool)
             dec = evaluate_rbac_and_tier(
                 grants, f"mcp:supabase/sable-house:{rw_tool}", registry=self.ctx.registry, tool_meta=meta
             )
             self.assertEqual(dec.tier, "alignment_judged", f"Expected {rw_tool} to require alignment judging")
+
+        del_meta = self.ctx.upstreams.get_tool_metadata("supabase/sable-house", "storage_delete_object")
+        del_dec = evaluate_rbac_and_tier(
+            grants,
+            "mcp:supabase/sable-house:storage_delete_object",
+            registry=self.ctx.registry,
+            tool_meta=del_meta,
+            confirm_destructive=True,
+        )
+        self.assertEqual(del_dec.tier, "hard_confirm")
 
     def test_secretless_storage_lifecycle_and_lease_enforcement(self) -> None:
         # 1. Read-only storage_list_buckets works directly without prior /v1/evaluate lease
@@ -664,11 +713,18 @@ class TestSupabaseStorageEndToEnd(unittest.TestCase):
         ro_tool_names = {t["name"] for t in self.ctx.upstreams.list_tools(ro_up, force=True)}
         self.assertIn("storage_list_buckets", ro_tool_names)
         self.assertIn("storage_create_signed_url", ro_tool_names)
+        self.assertIn("storage_get_public_url", ro_tool_names)
         self.assertNotIn("storage_create_upload_session", ro_tool_names)
+        self.assertNotIn("storage_upload_object", ro_tool_names)
         self.assertNotIn("storage_delete_object", ro_tool_names)
         ro_call = self.ctx.upstreams.call_tool(ro_up, "storage_delete_object", {"bucket": "b", "paths": ["x"]})
         self.assertTrue(ro_call.get("isError"))
         self.assertIn("read_only", ro_call["content"][0]["text"])
+        ro_upload = self.ctx.upstreams.call_tool(
+            ro_up, "storage_upload_object", {"bucket": "b", "path": "a.txt", "content": "hi"}
+        )
+        self.assertTrue(ro_upload.get("isError"))
+        self.assertIn("read_only", ro_upload["content"][0]["text"])
 
         # 5. HTTP 400 on enriched `features=` gracefully falls back to the raw configured URL
         self.mock.reject_enriched_features = True
@@ -700,6 +756,173 @@ class TestSupabaseStorageEndToEnd(unittest.TestCase):
         self.assertFalse(res.get("isError"))
         # Direct Vault service_role_key bypasses Management API completely
         self.assertEqual(len(self.mock.mgmt_requests), before_mgmt)
+
+    def test_direct_upload_object_and_public_url_with_validation_and_policy(self) -> None:
+        # 1. Read-only storage_get_public_url needs no lease and no Management API call
+        before_mgmt = len(self.mock.mgmt_requests)
+        res_pub = self._mcp_call(
+            "supabase__sable-house__storage_get_public_url",
+            {"bucket": "public-assets", "path": "/hero/cover 2026.webp", "download": "hero-cover.webp"},
+        )
+        self.assertFalse(res_pub.get("isError"), res_pub)
+        self.assertEqual(len(self.mock.mgmt_requests), before_mgmt)
+        pub_data = json.loads(res_pub["content"][0]["text"])
+        self.assertEqual(pub_data["project_ref"], "zmuxlmkyyluctcxsafdn")
+        self.assertEqual(
+            pub_data["public_url"],
+            f"{self.mock.base_url}/storage/v1/object/public/public-assets/hero/cover%202026.webp?download=hero-cover.webp",
+        )
+
+        # 2. Write tool storage_upload_object requires an alignment lease
+        text_args = {
+            "bucket": "public-assets",
+            "path": "manifests/site.json",
+            "content": '{"ok":true}',
+            "content_type": "application/json",
+            "upsert": True,
+            "cache_control": 3600,
+        }
+        blocked = self._mcp_call("supabase__sable-house__storage_upload_object", text_args)
+        self.assertTrue(blocked.get("isError"))
+        self.assertIn("Lease Required", blocked["content"][0]["text"])
+
+        _, ev_txt = _http_json(
+            f"{self.hub_url}/v1/evaluate",
+            {
+                "tool_name": "mcp:supabase/sable-house:storage_upload_object",
+                "tool_args": text_args,
+                "user_messages": ["Please save and upload manifests/site.json to public-assets bucket in Supabase Storage."],
+            },
+            token=self.agent_token,
+        )
+        self.assertEqual(ev_txt["decision"], "allow")
+
+        res_txt = self._mcp_call("supabase__sable-house__storage_upload_object", text_args)
+        self.assertFalse(res_txt.get("isError"), res_txt)
+        txt_data = json.loads(res_txt["content"][0]["text"])
+        self.assertEqual(txt_data["size_bytes"], len(b'{"ok":true}'))
+        self.assertEqual(txt_data["content_type"], "application/json")
+        self.assertTrue(txt_data["upsert"])
+        self.assertEqual(
+            txt_data["public_url"],
+            f"{self.mock.base_url}/storage/v1/object/public/public-assets/manifests/site.json",
+        )
+        self.assertEqual(
+            self.mock.uploaded_blobs["public-assets/manifests/site.json"],
+            ("application/json", b'{"ok":true}'),
+        )
+        last_req = self.mock.storage_requests[-1]
+        self.assertEqual(last_req["x_upsert"], "true")
+        self.assertEqual(last_req["cache_control"], "max-age=3600")
+
+        # 3. Base64 binary upload works too
+        bin_bytes = b"\x89PNG\r\n\x1a\nfake-png"
+        b64_args = {
+            "bucket": "sable-library-private",
+            "path": "thumbs/frame.png",
+            "content_base64": base64.b64encode(bin_bytes).decode("ascii"),
+            "content_type": "image/png",
+        }
+        _, ev_bin = _http_json(
+            f"{self.hub_url}/v1/evaluate",
+            {
+                "tool_name": "mcp:supabase/sable-house:storage_upload_object",
+                "tool_args": b64_args,
+                "user_messages": ["Please save and upload thumbs/frame.png to sable-library-private."],
+            },
+            token=self.agent_token,
+        )
+        self.assertEqual(ev_bin["decision"], "allow")
+        res_bin = self._mcp_call("supabase__sable-house__storage_upload_object", b64_args)
+        self.assertFalse(res_bin.get("isError"), res_bin)
+        self.assertEqual(
+            self.mock.uploaded_blobs["sable-library-private/thumbs/frame.png"],
+            ("image/png", bin_bytes),
+        )
+
+        # 4. Validation rejects missing/dual content, invalid base64, negative cache_control, and >5 MiB payloads
+        mgr = SupabaseStorageManager()
+        up = self.ctx.store.get_upstream("supabase/sable-house")
+        assert up is not None
+        for bad_args, expected_err in (
+            ({"bucket": "public-assets", "path": "a.txt"}, "exactly one"),
+            ({"bucket": "public-assets", "path": "a.txt", "content": "x", "content_base64": "eA=="}, "exactly one"),
+            ({"bucket": "public-assets", "path": "a.txt", "content_base64": "!!!not-base64!!!"}, "Invalid 'content_base64'"),
+            ({"bucket": "public-assets", "path": "a.txt", "content": "x", "cache_control": -10}, "cache_control"),
+            (
+                {"bucket": "public-assets", "path": "big.bin", "content": "a" * (5 * 1024 * 1024 + 1)},
+                "storage_create_upload_session",
+            ),
+        ):
+            out = mgr.call_tool(
+                up,
+                "storage_upload_object",
+                bad_args,
+                vault_headers={},
+                vault_env={"service_role_key": self.sable_secret},
+            )
+            self.assertTrue(out.get("isError"), f"Expected validation error for {bad_args}")
+            self.assertIn(expected_err, out["content"][0]["text"])
+
+    def test_storage_tools_remain_discoverable_when_upstream_mcp_fails_and_recover_cleanly(self) -> None:
+        # 1. Broken stdio Supabase upstream (e.g. missing mcp-server-supabase binary) still exposes Hub Storage tools
+        self.ctx.store.upsert_upstream(
+            integration_id="supabase",
+            instance_id="broken-stdio",
+            transport="stdio",
+            config={
+                "command": "/nonexistent/mcp-server-supabase",
+                "args": ["--project-ref=zmuxlmkyyluctcxsafdn"],
+                "supabase_url": self.mock.base_url,
+                "management_api_url": f"{self.mock.base_url}/v1",
+            },
+            account_id="supabase-sable-house",
+        )
+        _, resp_stdio = _http_json(
+            f"{self.hub_url}/mcp",
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {"upstream": "supabase/broken-stdio"}},
+            token=self.agent_token,
+        )
+        stdio_names = {t["name"] for t in resp_stdio["result"]["tools"]}
+        for storage_tool in (
+            "storage_list_buckets",
+            "storage_list_objects",
+            "storage_create_upload_session",
+            "storage_upload_object",
+            "storage_create_signed_url",
+            "storage_get_public_url",
+            "storage_delete_object",
+        ):
+            self.assertIn(f"supabase__broken-stdio__{storage_tool}", stdio_names)
+        # Degraded fallback MUST NOT poison SQLite tool_schema_cache
+        self.assertIsNone(self.ctx.store.get_cached_tools("supabase/broken-stdio"))
+
+        # 2. HTTP 500 from remote Supabase MCP also falls back to Hub Storage tools and recovers cleanly
+        self.ctx.upstreams.invalidate_tool_cache("supabase/sable-house")
+        self.mock.fail_mcp_500 = True
+        _, resp_500 = _http_json(
+            f"{self.hub_url}/mcp",
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {"upstream": "supabase/sable-house"}},
+            token=self.agent_token,
+        )
+        degraded_names = {t["name"] for t in resp_500["result"]["tools"]}
+        self.assertIn("supabase__sable-house__storage_create_upload_session", degraded_names)
+        self.assertIn("supabase__sable-house__storage_upload_object", degraded_names)
+        self.assertIn("supabase__sable-house__storage_get_public_url", degraded_names)
+        self.assertNotIn("supabase__sable-house__list_tables", degraded_names)
+        self.assertIsNone(self.ctx.store.get_cached_tools("supabase/sable-house"))
+
+        # Once upstream MCP recovers, official SQL/table tools immediately reappear alongside Storage tools
+        self.mock.fail_mcp_500 = False
+        _, resp_ok = _http_json(
+            f"{self.hub_url}/mcp",
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/list", "params": {"upstream": "supabase/sable-house"}},
+            token=self.agent_token,
+        )
+        recovered_names = {t["name"] for t in resp_ok["result"]["tools"]}
+        self.assertIn("supabase__sable-house__list_tables", recovered_names)
+        self.assertIn("supabase__sable-house__storage_create_upload_session", recovered_names)
+        self.assertIsNotNone(self.ctx.store.get_cached_tools("supabase/sable-house"))
 
 
 if __name__ == "__main__":

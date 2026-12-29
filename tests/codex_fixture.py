@@ -6,37 +6,79 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 
 
-def run_codex(turn: str, code: str, url: str, token: str, key: Path) -> str:
+def run_codex(turn: str, code: str, url: str, token: str, key: Path, *, yield_delay_ms: int = 0) -> str:
     assert url.startswith("http://127.0.0.1:")
     bridge = Path(__file__).resolve().parents[1] / "adapters" / "codemode_bridge.py"
-    return run_mcp(turn, "agent-signet", "signet_execute", {"code": code}, bridge,
-                   {"SIGNET_URL": url, "SIGNET_TOKEN": token, "SIGNET_HOST_KEY_FILE": str(key)})
+    return run_mcp(
+        turn,
+        "agent-signet",
+        "signet_execute",
+        {"code": code},
+        bridge,
+        {"SIGNET_URL": url, "SIGNET_TOKEN": token, "SIGNET_HOST_KEY_FILE": str(key)},
+        yield_delay_ms=yield_delay_ms,
+    )
 
 
-def run_mcp(turn: str, name: str, tool: str, arguments: dict, bridge: Path, env: dict) -> str:
+def run_mcp(
+    turn: str,
+    name: str,
+    tool: str,
+    arguments: dict,
+    bridge: Path,
+    env: dict,
+    *,
+    yield_delay_ms: int = 0,
+) -> str:
     answers = []
+    wait_seq = 0
 
     class Fixture(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
+            nonlocal wait_seq
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            results = [v for v in request["input"] if v["type"] == "custom_tool_call_output"]
+            results = [v for v in request["input"] if v["type"] in ("custom_tool_call_output", "function_call_output")]
             if not results:
                 js = f"text(await tools.mcp__{name.replace('-', '_')}__{tool}({json.dumps(arguments)}))"
+                if yield_delay_ms > 0:
+                    js = (
+                        '// @exec: {"yield_time_ms": 10}\n'
+                        f"await new Promise(r => setTimeout(r, {int(yield_delay_ms)}));\n"
+                        + js
+                    )
                 item = dict(id="ctc_1", type="custom_tool_call", call_id="call_1", name="exec", input=js)
             else:
-                answers.append(json.dumps(results[-1]["output"]))
-                item = dict(
-                    id="msg_1", type="message", role="assistant", content=[dict(type="output_text", text="Done")]
+                last_out = results[-1]["output"]
+                first_txt = (
+                    last_out
+                    if isinstance(last_out, str)
+                    else (last_out[0]["text"] if isinstance(last_out, list) and last_out else "")
                 )
+                running = re.match(r"^Script running with cell ID ([^\n]+)", str(first_txt))
+                if running:
+                    wait_seq += 1
+                    item = dict(
+                        id=f"fc_wait_{wait_seq}",
+                        type="function_call",
+                        call_id=f"call_wait_{wait_seq}",
+                        name="wait",
+                        arguments=json.dumps({"cell_id": running.group(1), "yield_time_ms": 10000}),
+                    )
+                else:
+                    answers.append(json.dumps(last_out))
+                    item = dict(
+                        id="msg_1", type="message", role="assistant", content=[dict(type="output_text", text="Done")]
+                    )
             events = [
                 dict(type="response.created", response=dict(id="r1")),
                 dict(type="response.output_item.added", item=item, output_index=0),
@@ -52,7 +94,13 @@ def run_mcp(turn: str, name: str, tool: str, arguments: dict, bridge: Path, env:
 
     with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Fixture) as server:
         home = Path(tmp).resolve()
-        config = "\n".join(f"{k}={json.dumps(v)}" for k, v in env.items())
+        merged_env = {
+            "PYTHONPATH": str(bridge.parents[1] / "src"),
+            "SIGNET_ALLOW_CODEX_EXEC": "1",
+            **env,
+            "CODEX_HOME": str(home),
+        }
+        config = "\n".join(f"{k}={json.dumps(v)}" for k, v in merged_env.items())
         # No live environment, credentials, hook, or external model. Only the
         # disposable test server is on the fixture's MCP tool allowlist.
         (home / "config.toml").write_text(
@@ -76,7 +124,6 @@ args=[{json.dumps(str(bridge))}]
 approval_mode="approve"
 [mcp_servers.{name}.env]
 {config}
-CODEX_HOME={json.dumps(str(home))}
 """
         )
         threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.02), daemon=True).start()

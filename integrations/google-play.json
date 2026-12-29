@@ -1,0 +1,19 @@
+{
+  "id": "google-play",
+  "display_name": "Google Play Developer API",
+  "protocol": "mcp",
+  "category": "developer",
+  "description": "Google Play Android Publisher v3 API for AAB uploads, release tracks, testers, store listings, subscriptions, base plans, offers, regional price conversion, purchase verification, and reviews.",
+  "auth": {
+    "type": "oauth2",
+    "scopes": [
+      "https://www.googleapis.com/auth/androidpublisher"
+    ]
+  },
+  "default_transport": {
+    "type": "stdio",
+    "command": "python3",
+    "args": ["-m", "agent_signet.servers.google_play_mcp"]
+  },
+  "plain_english_guidance": "Allow read-only Play Console inspection (app details, tracks, bundles, testers, subscriptions, offers, regional price conversion, purchase verification, and reviews) freely. Allow internal/testing uploads, draft releases, and subscription catalog setup when the user explicitly asked to release or configure Google Play billing. Require explicit user confirmation before promoting a release to the production track, deactivating live base plans/offers, or mutating live store listings."
+}

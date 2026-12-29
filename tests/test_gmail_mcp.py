@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import sys
 import unittest
 import urllib.error
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "adapters"))
 
 import codemode_bridge
+from agent_signet.http_pool import PooledHTTPResponse
 from agent_signet.servers import gmail_mcp
 
 
@@ -225,6 +227,238 @@ class CodeModeMcpFirstGuidanceTest(unittest.TestCase):
             empty = bridge.handle_search({"query": "signature", "integration": "google-gmail/sable-house"})
         self.assertIn("adding/expanding the tool in Agent Signet", empty["content"][0]["text"])
         self.assertIn("browser computer use", empty["content"][0]["text"])
+
+
+class GmailQuotaBackoffAndFieldsTest(unittest.TestCase):
+    @staticmethod
+    def _http_error(code: int, body: dict | str, headers: dict | None = None) -> urllib.error.HTTPError:
+        raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body.encode("utf-8")
+        return urllib.error.HTTPError(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/m1",
+            code,
+            "Error",
+            headers or {},
+            io.BytesIO(raw),
+        )
+
+    @staticmethod
+    def _ok_response(payload: dict) -> PooledHTTPResponse:
+        return PooledHTTPResponse(
+            status=200,
+            reason="OK",
+            headers={},  # type: ignore[arg-type]
+            body=json.dumps(payload).encode("utf-8"),
+        )
+
+    def test_fetch_pool_concurrency_capped_at_4(self):
+        self.assertEqual(gmail_mcp._FETCH_POOL._max_workers, 4)
+
+    def test_gm_request_retries_403_quota_errors_until_success(self):
+        quota_errs = [
+            self._http_error(
+                403,
+                {
+                    "error": {
+                        "code": 403,
+                        "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com'.",
+                        "errors": [{"reason": "rateLimitExceeded"}],
+                    }
+                },
+            ),
+            self._http_error(
+                403,
+                {
+                    "error": {
+                        "code": 403,
+                        "message": "User-rate limit exceeded.",
+                        "errors": [{"reason": "userRateLimitExceeded"}],
+                    }
+                },
+            ),
+        ]
+        with (
+            mock.patch.dict(os.environ, {"access_token": "tok-123"}),
+            mock.patch.object(
+                gmail_mcp._HTTP_POOL,
+                "request",
+                side_effect=[*quota_errs, self._ok_response({"id": "m1", "snippet": "ok"})],
+            ) as req_mock,
+            mock.patch.object(gmail_mcp.time, "sleep") as sleep_mock,
+            mock.patch.object(gmail_mcp.random, "uniform", return_value=0.1),
+        ):
+            out = gmail_mcp._gm_request("GET", "/messages/m1")
+        self.assertEqual(out, {"id": "m1", "snippet": "ok"})
+        self.assertEqual(req_mock.call_count, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+        delays = [c.args[0] for c in sleep_mock.call_args_list]
+        self.assertAlmostEqual(delays[0], gmail_mcp._BACKOFF_BASE_SECONDS + 0.1)
+        self.assertAlmostEqual(delays[1], (gmail_mcp._BACKOFF_BASE_SECONDS * 2) + 0.1)
+
+    def test_gm_request_retries_429_and_honors_retry_after(self):
+        err_429 = self._http_error(
+            429,
+            {"error": {"code": 429, "message": "Too Many Requests"}},
+            headers={"Retry-After": "2"},
+        )
+        with (
+            mock.patch.dict(os.environ, {"access_token": "tok-123"}),
+            mock.patch.object(
+                gmail_mcp._HTTP_POOL,
+                "request",
+                side_effect=[err_429, self._ok_response({"id": "m2"})],
+            ) as req_mock,
+            mock.patch.object(gmail_mcp.time, "sleep") as sleep_mock,
+        ):
+            out = gmail_mcp._gm_request("GET", "/messages/m2")
+        self.assertEqual(out, {"id": "m2"})
+        self.assertEqual(req_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(2.0)
+
+    def test_gm_request_caps_retry_after_and_total_wait_budget(self):
+        errs = [
+            self._http_error(
+                429,
+                {"error": {"code": 429, "message": "Too Many Requests"}},
+                headers={"Retry-After": "120"},
+            )
+            for _ in range(6)
+        ]
+        with (
+            mock.patch.dict(os.environ, {"access_token": "tok-123"}),
+            mock.patch.object(gmail_mcp._HTTP_POOL, "request", side_effect=errs),
+            mock.patch.object(gmail_mcp.time, "sleep") as sleep_mock,
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                gmail_mcp._gm_request("GET", "/messages/m3")
+        self.assertEqual(ctx.exception.code, 429)
+        self.assertIn("Too Many Requests", ctx.exception.read().decode("utf-8"))
+        total_slept = sum(c.args[0] for c in sleep_mock.call_args_list)
+        self.assertLessEqual(total_slept, gmail_mcp._BACKOFF_MAX_TOTAL_WAIT_SECONDS)
+        self.assertTrue(all(c.args[0] <= gmail_mcp._BACKOFF_MAX_DELAY_SECONDS for c in sleep_mock.call_args_list))
+
+    def test_gm_request_fails_immediately_on_non_quota_403_and_preserves_body(self):
+        for body in (
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Request had insufficient authentication scopes.",
+                    "details": [{"reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}],
+                }
+            },
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Insufficient Permission",
+                    "errors": [{"reason": "insufficientPermissions"}],
+                }
+            },
+        ):
+            with (
+                mock.patch.dict(os.environ, {"access_token": "tok-123"}),
+                mock.patch.object(
+                    gmail_mcp._HTTP_POOL,
+                    "request",
+                    side_effect=self._http_error(403, body),
+                ) as req_mock,
+                mock.patch.object(gmail_mcp.time, "sleep") as sleep_mock,
+            ):
+                res = gmail_mcp._handle_call("list_send_as", {})
+            self.assertEqual(req_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+            self.assertTrue(res.get("isError"))
+            self.assertIn("gmail.settings.basic", res["content"][0]["text"])
+
+    def test_list_messages_passes_fields_projection_and_preserves_output_shape(self):
+        msg_1 = {
+            "id": "m1",
+            "threadId": "t1",
+            "snippet": "Invoice attached",
+            "labelIds": ["INBOX", "UNREAD"],
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "billing@example.com"},
+                    {"name": "Subject", "value": "Invoice #1042"},
+                    {"name": "Date", "value": "Mon, 21 Dec 2026 08:30:00 +0000"},
+                ],
+                "filename": "",
+                "parts": [
+                    {"filename": ""},
+                    {
+                        "filename": "",
+                        "parts": [
+                            {"filename": "invoice_1042.pdf"},
+                            {"filename": "", "parts": [{"filename": "nested_receipt.png"}]},
+                        ],
+                    },
+                ],
+            },
+        }
+        msg_2 = {
+            "id": "m2",
+            "threadId": "t2",
+            "snippet": "Hello there",
+            "labelIds": ["INBOX"],
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": "alice@example.com"},
+                    {"name": "Subject", "value": "Quick note"},
+                    {"name": "Date", "value": "Mon, 21 Dec 2026 09:00:00 +0000"},
+                ],
+            },
+        }
+
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gm_request(method: str, path: str, query: dict | None = None, body: dict | None = None):
+            calls.append((method, path, query))
+            if path == "/messages":
+                return {"messages": [{"id": "m1"}, {"id": "m2"}]}
+            if path == "/messages/m1":
+                return msg_1
+            if path == "/messages/m2":
+                return msg_2
+            raise AssertionError(f"Unexpected call: {method} {path} {query}")
+
+        with mock.patch.object(gmail_mcp, "_gm_request", side_effect=fake_gm_request):
+            res = gmail_mcp._handle_call("list_messages", {"query": "has:attachment", "max_results": 10})
+
+        self.assertNotIn("isError", res)
+        payload = json.loads(res["content"][0]["text"])
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(
+            payload["messages"][0],
+            {
+                "id": "m1",
+                "thread_id": "t1",
+                "date": "Mon, 21 Dec 2026 08:30:00 +0000",
+                "from": "billing@example.com",
+                "subject": "Invoice #1042",
+                "snippet": "Invoice attached",
+                "labels": ["INBOX", "UNREAD"],
+                "attachments": ["invoice_1042.pdf", "nested_receipt.png"],
+            },
+        )
+        self.assertEqual(
+            payload["messages"][1],
+            {
+                "id": "m2",
+                "thread_id": "t2",
+                "date": "Mon, 21 Dec 2026 09:00:00 +0000",
+                "from": "alice@example.com",
+                "subject": "Quick note",
+                "snippet": "Hello there",
+                "labels": ["INBOX"],
+                "attachments": [],
+            },
+        )
+
+        msg_fetches = [(path, query) for _, path, query in calls if path.startswith("/messages/")]
+        self.assertEqual(len(msg_fetches), 2)
+        for _, query in msg_fetches:
+            assert query is not None
+            self.assertEqual(query.get("format"), "full")
+            self.assertEqual(query.get("fields"), gmail_mcp._LIST_MESSAGE_FIELDS)
+            self.assertIn("payload(headers,filename,parts(", query["fields"])
 
 
 if __name__ == "__main__":

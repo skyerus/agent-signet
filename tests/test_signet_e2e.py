@@ -371,10 +371,10 @@ for line in sys.stdin:
             p = subprocess.run([sys.executable, bridge], input=json.dumps(req) + "\n", text=True, capture_output=True, env=env, check=True)
             return json.loads(p.stdout.strip())
 
-        # 1. tools/list returns ONLY 2 tools (signet_search + signet_execute) with dynamic TOC
+        # 1. tools/list returns ONLY 3 Code Mode tools (signet_search, signet_execute, signet_feedback) with dynamic TOC
         tl = cm_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = tl["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["signet_search", "signet_execute"])
+        self.assertEqual([t["name"] for t in tools], ["signet_search", "signet_execute", "signet_feedback"])
         self.assertIn("demo-mail/personal", tools[0]["description"])
         self.assertNotIn("demo-mail/work", tools[0]["description"])  # Binary RBAC respected in TOC!
 
@@ -808,8 +808,11 @@ for line in sys.stdin:
         # 1. Dashboard HTML & enriched /healthz
         with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
             page = resp.read().decode("utf-8")
-            self.assertIn("Connect New Account to Encrypted Vault", page)
-            self.assertIn("Test Browser Judge", page)
+            self.assertIn("Add account", page)
+            self.assertIn("Test browser judge", page)
+            self.assertIn('onclick="resolveEsc(this, true)">Approve</button>', page)
+            self.assertIn('onclick="resolveEsc(this, false)">Deny</button>', page)
+            self.assertNotIn("Approve once", page)
 
         status, health = http_json(f"{self.base_url}/healthz")
         self.assertEqual(status, 200)

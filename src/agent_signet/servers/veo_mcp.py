@@ -27,6 +27,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from agent_signet.http_pool import HTTPConnectionPool
+
+_HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
+
 BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_MODEL = "veo-3.1-fast-generate-preview"
 CACHE_DIR = Path(tempfile.gettempdir()) / "agent-signet-veo-cache"
@@ -125,10 +129,9 @@ def _api_json(method: str, path: str, body: dict[str, Any] | None = None, timeou
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw.strip() else {"status": resp.status}
+    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=timeout)
+    raw = resp.body.decode("utf-8")
+    return json.loads(raw) if raw.strip() else {"status": resp.status}
 
 
 class _KeyPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):

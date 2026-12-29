@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -12,10 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from .crypto import SecretBox, generate_agent_token, hash_token
-from .policy import make_upstream_id, split_upstream_id
+from .policy import make_upstream_id, split_upstream_id, validate_grants
 
 PEER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 VALID_PEER_TRANSPORTS = frozenset({"none", "http", "peer_rpc", "stdio"})
+_MISSING_SETTING = object()
 
 
 SCHEMA = """
@@ -56,15 +58,63 @@ CREATE TABLE IF NOT EXISTS agents (
     token_hash TEXT NOT NULL UNIQUE,
     grants_json TEXT NOT NULL DEFAULT '[]',
     escalation_mode TEXT NOT NULL DEFAULT 'conversational_deny', -- "conversational_deny" | "harness_ask" | "hub_hold"
+    assurance_tier TEXT NOT NULL DEFAULT 'isolated', -- "unverified" | "standard" | "isolated"
     enforce_lease INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS touchid_keys (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    pubkey_hex TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS owner_touchid_keys (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    pubkey_hex TEXT NOT NULL,
+    credential_id TEXT NOT NULL DEFAULT '',
+    key_type TEXT NOT NULL DEFAULT 'touchid_cli',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cron_mandates (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    instruction TEXT NOT NULL,
+    allowed_tools_json TEXT NOT NULL,
+    max_writes_per_run INTEGER NOT NULL DEFAULT 25,
+    expires_at INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    seal_sig_hex TEXT NOT NULL DEFAULT '',
+    seal_nonce TEXT NOT NULL DEFAULT '',
+    seal_key_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(agent_id, job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cron_mandates_agent ON cron_mandates(agent_id);
+
 CREATE TABLE IF NOT EXISTS host_nonces (
     nonce TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_key_claims (
+    code_hash TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    created_at REAL NOT NULL,
+    consumed_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS escalations (
@@ -145,10 +195,43 @@ CREATE TABLE IF NOT EXISTS peers (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mcp_feedback (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    agent_id TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'other',
+    integration TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT '',
+    issue TEXT NOT NULL,
+    suggestion TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open', -- "open" | "resolved" | "dismissed"
+    resolution_note TEXT NOT NULL DEFAULT '',
+    resolved_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    agent_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    tool_name TEXT NOT NULL DEFAULT '',
+    integration TEXT NOT NULL DEFAULT '',
+    query TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT '',
+    result_count INTEGER NOT NULL DEFAULT 0,
+    error_text TEXT NOT NULL DEFAULT '',
+    latency_ms INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_escalations_status_created ON escalations(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_purchase_mandates_status_created ON purchase_mandates(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_peers_enabled_last_seen ON peers(enabled, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_host_nonces_expires ON host_nonces(expires_at);
+CREATE INDEX IF NOT EXISTS idx_mcp_feedback_status_ts ON mcp_feedback(status, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_telemetry_ts ON mcp_telemetry(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_telemetry_type_ts ON mcp_telemetry(event_type, ts DESC);
 """
 
 
@@ -160,7 +243,14 @@ class SignetStore:
         self._box = secret_box
         self._lock = threading.Lock()
         self._agent_auth_cache: dict[str, dict[str, Any]] = {}
+        self._agent_grants_canon_cache: dict[str, str] = {}
         self._upstream_cache: dict[str, dict[str, Any]] | None = None
+        self._settings_cache: dict[str, Any] = {}
+        self._owner_keys_active_cache: list[dict[str, Any]] | None = None
+        self._account_cache: dict[str, dict[str, Any]] = {}
+        self._recent_nonces: dict[str, int] = {}
+        self._nonce_ops_since_prune: int = 0
+        self._last_nonce_prune: float = 0.0
         self._db_data_version: int | None = None
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -170,8 +260,11 @@ class SignetStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA cache_size=-16000")
+            self._conn.execute("PRAGMA mmap_size=67108864")
             self._conn.executescript(SCHEMA)
             self._migrate_purchase_mandates_locked()
+            self._migrate_agents_locked()
             self._conn.commit()
             ver_row = self._conn.execute("PRAGMA data_version").fetchone()
             self._db_data_version = int(ver_row[0]) if ver_row else None
@@ -187,6 +280,25 @@ class SignetStore:
         if "review_ttl_seconds" not in cols:
             self._conn.execute("ALTER TABLE purchase_mandates ADD COLUMN review_ttl_seconds INTEGER NOT NULL DEFAULT 90")
 
+    def _migrate_agents_locked(self) -> None:
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(agents)").fetchall()}
+        if "assurance_tier" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN assurance_tier TEXT NOT NULL DEFAULT 'isolated'")
+        if "policy_sig_hex" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN policy_sig_hex TEXT NOT NULL DEFAULT ''")
+        if "policy_sig_nonce" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN policy_sig_nonce TEXT NOT NULL DEFAULT ''")
+        if "policy_sig_key_id" not in cols:
+            self._conn.execute("ALTER TABLE agents ADD COLUMN policy_sig_key_id TEXT NOT NULL DEFAULT ''")
+        # Migrate legacy tier names to the canonical unverified / standard / isolated ladder
+        self._conn.execute("UPDATE agents SET assurance_tier = 'standard' WHERE assurance_tier = 'sandboxed_workstation'")
+        self._conn.execute("UPDATE agents SET assurance_tier = 'isolated' WHERE assurance_tier = 'isolated_host'")
+        own_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(owner_touchid_keys)").fetchall()}
+        if "credential_id" not in own_cols:
+            self._conn.execute("ALTER TABLE owner_touchid_keys ADD COLUMN credential_id TEXT NOT NULL DEFAULT ''")
+        if "key_type" not in own_cols:
+            self._conn.execute("ALTER TABLE owner_touchid_keys ADD COLUMN key_type TEXT NOT NULL DEFAULT 'touchid_cli'")
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -194,6 +306,7 @@ class SignetStore:
     # --- Settings (runtime judge config, etc.) ---
 
     def set_setting(self, key: str, value: Any) -> None:
+        encoded = json.dumps(value)
         with self._lock:
             self._conn.execute(
                 """
@@ -201,16 +314,24 @@ class SignetStore:
                 VALUES (?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
                 """,
-                (key, json.dumps(value), time.time()),
+                (key, encoded, time.time()),
             )
             self._conn.commit()
+            self._settings_cache[key] = json.loads(encoded)
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._lock:
+            self._refresh_caches_if_db_changed_locked()
+            if key in self._settings_cache:
+                val = self._settings_cache[key]
+                return default if val is _MISSING_SETTING else val
             row = self._conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
-        if row is None:
-            return default
-        return json.loads(row["value_json"])
+            if row is None:
+                self._settings_cache[key] = _MISSING_SETTING
+                return default
+            parsed = json.loads(row["value_json"])
+            self._settings_cache[key] = parsed
+            return parsed
 
     # --- Accounts (Encrypted Vault) ---
 
@@ -242,14 +363,23 @@ class SignetStore:
                 (account_id, provider, label, auth_type, enc, meta_json, now, now),
             )
             self._conn.commit()
+            self._account_cache.pop(account_id, None)
         return self.get_account(account_id, include_secrets=False)  # type: ignore
 
     def get_account(self, account_id: str, include_secrets: bool = False) -> dict[str, Any] | None:
         with self._lock:
+            self._refresh_caches_if_db_changed_locked()
+            cached = self._account_cache.get(account_id)
+            if cached is not None:
+                if not include_secrets:
+                    return {k: (dict(v) if k == "metadata" else v) for k, v in cached.items() if k != "secrets"}
+                if "secrets" in cached:
+                    out = {k: (dict(v) if k in ("metadata", "secrets") else v) for k, v in cached.items()}
+                    return out
             row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if row is None:
             return None
-        res = {
+        res: dict[str, Any] = {
             "id": row["id"],
             "provider": row["provider"],
             "label": row["label"],
@@ -260,6 +390,14 @@ class SignetStore:
         }
         if include_secrets:
             res["secrets"] = self._box.decrypt_json(row["encrypted_secrets"])
+        with self._lock:
+            prev = self._account_cache.get(account_id)
+            if prev is not None and "secrets" in prev and "secrets" not in res:
+                stored = dict(res)
+                stored["secrets"] = prev["secrets"]
+            else:
+                stored = {k: (dict(v) if k in ("metadata", "secrets") else v) for k, v in res.items()}
+            self._account_cache[account_id] = stored
         return res
 
     def list_accounts(self) -> list[dict[str, Any]]:
@@ -284,6 +422,7 @@ class SignetStore:
         with self._lock:
             cur = self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             self._conn.commit()
+            self._account_cache.pop(account_id, None)
             return cur.rowcount > 0
 
     # --- Upstreams (integration/instance) ---
@@ -328,7 +467,11 @@ class SignetStore:
         version = int(row[0]) if row else None
         if version != self._db_data_version:
             self._agent_auth_cache.clear()
+            self._agent_grants_canon_cache.clear()
             self._upstream_cache = None
+            self._settings_cache.clear()
+            self._owner_keys_active_cache = None
+            self._account_cache.clear()
             self._db_data_version = version
 
     def _load_upstreams_locked(self) -> dict[str, dict[str, Any]]:
@@ -399,6 +542,53 @@ class SignetStore:
                 self._conn.execute("DELETE FROM tool_schema_cache")
             self._conn.commit()
 
+    def get_all_cached_tool_names(self, prefix: str = "") -> dict[str, list[str]]:
+        """Batch-load cached tool names in a single SQL query (eliminates N+1 peer/overview queries)."""
+        with self._lock:
+            if prefix:
+                rows = self._conn.execute(
+                    "SELECT upstream_id, tools_json FROM tool_schema_cache WHERE upstream_id LIKE ?",
+                    (prefix + "%",),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT upstream_id, tools_json FROM tool_schema_cache").fetchall()
+        out: dict[str, list[str]] = {}
+        for r in rows:
+            try:
+                parsed = json.loads(r["tools_json"])
+                if isinstance(parsed, list):
+                    out[str(r["upstream_id"])] = [
+                        str(t.get("name") or "") for t in parsed if isinstance(t, dict) and t.get("name")
+                    ]
+            except Exception:
+                continue
+        return out
+
+    def get_health_counts(self) -> dict[str, int]:
+        """Fast SQL COUNT(*) summary for /healthz without hydrating full tables or parsing JSON."""
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM accounts) AS accounts,
+                    (SELECT COUNT(*) FROM upstreams) AS upstreams,
+                    (SELECT COUNT(*) FROM agents) AS agents,
+                    (SELECT COUNT(*) FROM peers) AS peers,
+                    (SELECT COUNT(*) FROM peers WHERE enabled = 1 AND (ttl_seconds <= 0 OR (last_seen_at IS NOT NULL AND (? - last_seen_at) <= ttl_seconds))) AS peers_online,
+                    (SELECT COUNT(*) FROM escalations WHERE status = 'pending') AS pending_escalations
+                """,
+                (now,),
+            ).fetchone()
+        return {
+            "accounts": int(row["accounts"]),
+            "upstreams": int(row["upstreams"]),
+            "agents": int(row["agents"]),
+            "peers": int(row["peers"]),
+            "peers_online": int(row["peers_online"]),
+            "pending_escalations": int(row["pending_escalations"]),
+        }
+
     @staticmethod
     def _row_to_upstream(row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -415,6 +605,24 @@ class SignetStore:
 
     # --- Agents & Grants ---
 
+    VALID_ASSURANCE_TIERS = ("unverified", "standard", "isolated")
+    ASSURANCE_TIER_ALIASES = {
+        "sandboxed_workstation": "standard",
+        "isolated_host": "isolated",
+    }
+
+    @classmethod
+    def normalize_assurance_tier(cls, assurance_tier: str | None, *, default: str = "isolated") -> str:
+        raw = str(assurance_tier or "").strip().lower()
+        if not raw:
+            return default
+        tier = cls.ASSURANCE_TIER_ALIASES.get(raw, raw)
+        if tier not in cls.VALID_ASSURANCE_TIERS:
+            raise ValueError(
+                f"Invalid assurance_tier '{assurance_tier}'; expected one of {', '.join(cls.VALID_ASSURANCE_TIERS)}"
+            )
+        return tier
+
     def create_agent(
         self,
         agent_id: str,
@@ -424,32 +632,393 @@ class SignetStore:
         escalation_mode: str = "conversational_deny",
         enforce_lease: bool = True,
         explicit_token: str | None = None,
+        assurance_tier: str = "isolated",
     ) -> tuple[dict[str, Any], str]:
+        tier = self.normalize_assurance_tier(assurance_tier, default="isolated")
+        validate_grants(grants)
         now = time.time()
         token = explicit_token or generate_agent_token()
         t_hash = hash_token(token)
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO agents (id, name, description, token_hash, grants_json, escalation_mode, enforce_lease, active, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO agents (id, name, description, token_hash, grants_json, escalation_mode, assurance_tier, enforce_lease, active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     description=excluded.description,
                     token_hash=excluded.token_hash,
                     grants_json=excluded.grants_json,
                     escalation_mode=excluded.escalation_mode,
+                    assurance_tier=excluded.assurance_tier,
                     enforce_lease=excluded.enforce_lease,
                     active=1,
                     updated_at=excluded.updated_at
                 """,
-                (agent_id, name, description, t_hash, json.dumps(grants), escalation_mode, int(enforce_lease), now, now),
+                (agent_id, name, description, t_hash, json.dumps(grants), escalation_mode, tier, int(enforce_lease), now, now),
             )
             self._conn.commit()
             self._agent_auth_cache.clear()
         return self.get_agent(agent_id), token  # type: ignore
 
+    def update_agent_assurance_tier(self, agent_id: str, assurance_tier: str) -> dict[str, Any] | None:
+        raw = str(assurance_tier or "").strip().lower()
+        if not raw:
+            raise ValueError(f"Invalid assurance_tier '{assurance_tier}'; expected one of {', '.join(self.VALID_ASSURANCE_TIERS)}")
+        tier = self.normalize_assurance_tier(raw)
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE agents SET assurance_tier = ?, updated_at = ? WHERE id = ?",
+                (tier, time.time(), agent_id),
+            )
+            self._conn.commit()
+            self._agent_auth_cache.clear()
+            if cur.rowcount == 0:
+                return None
+        return self.get_agent(agent_id)
+
+    def register_touchid_key(self, agent_id: str, pubkey_hex: str, label: str = "") -> dict[str, Any]:
+        clean_hex = pubkey_hex.strip().lower()
+        if len(clean_hex) != 130 or not clean_hex.startswith("04"):
+            raise ValueError("pubkey_hex must be an uncompressed 65-byte P-256 public key (130 hex chars starting with 04).")
+        bytes.fromhex(clean_hex)
+        key_id = "tid_" + uuid.uuid4().hex[:12]
+        now = time.time()
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM agents WHERE id = ? AND active = 1", (agent_id,)).fetchone() is None:
+                raise ValueError("Unknown or inactive agent")
+            self._conn.execute(
+                "INSERT INTO touchid_keys (id, agent_id, label, pubkey_hex, active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+                (key_id, agent_id, label.strip(), clean_hex, now),
+            )
+            self._conn.commit()
+        return {"id": key_id, "agent_id": agent_id, "label": label.strip(), "pubkey_hex": clean_hex, "active": True, "created_at": now}
+
+    def list_touchid_keys(self, agent_id: str = "", *, active_only: bool = True) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if agent_id:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        if active_only:
+            clauses.append("active = 1")
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(f"SELECT * FROM touchid_keys {where} ORDER BY created_at DESC", params).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "agent_id": r["agent_id"],
+                "label": r["label"],
+                "pubkey_hex": r["pubkey_hex"],
+                "active": bool(r["active"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def revoke_touchid_key(self, key_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("UPDATE touchid_keys SET active = 0 WHERE id = ?", (key_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def register_owner_touchid_key(
+        self,
+        pubkey_hex: str,
+        label: str = "",
+        *,
+        credential_id: str = "",
+        key_type: str = "touchid_cli",
+    ) -> dict[str, Any]:
+        clean_hex = pubkey_hex.strip().lower()
+        if len(clean_hex) != 130 or not clean_hex.startswith("04"):
+            raise ValueError("pubkey_hex must be an uncompressed 65-byte P-256 public key (130 hex chars starting with 04).")
+        bytes.fromhex(clean_hex)
+        key_id = "own_" + uuid.uuid4().hex[:12]
+        now = time.time()
+        clean_cred = (credential_id or "").strip()
+        clean_type = (key_type or "touchid_cli").strip() or "touchid_cli"
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO owner_touchid_keys (id, label, pubkey_hex, credential_id, key_type, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (key_id, label.strip(), clean_hex, clean_cred, clean_type, now),
+            )
+            self._conn.commit()
+            self._owner_keys_active_cache = None
+        return {
+            "id": key_id,
+            "label": label.strip(),
+            "pubkey_hex": clean_hex,
+            "credential_id": clean_cred,
+            "key_type": clean_type,
+            "active": True,
+            "created_at": now,
+        }
+
+    def list_owner_touchid_keys(self, *, active_only: bool = True) -> list[dict[str, Any]]:
+        if active_only:
+            with self._lock:
+                self._refresh_caches_if_db_changed_locked()
+                if self._owner_keys_active_cache is not None:
+                    return [dict(k) for k in self._owner_keys_active_cache]
+                rows = self._conn.execute("SELECT * FROM owner_touchid_keys WHERE active = 1 ORDER BY created_at DESC").fetchall()
+                out = self._rows_to_owner_keys(rows)
+                self._owner_keys_active_cache = out
+                return [dict(k) for k in out]
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM owner_touchid_keys ORDER BY created_at DESC").fetchall()
+        return self._rows_to_owner_keys(rows)
+
+    @staticmethod
+    def _rows_to_owner_keys(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rkeys = r.keys()
+            out.append(
+                {
+                    "id": r["id"],
+                    "label": r["label"],
+                    "pubkey_hex": r["pubkey_hex"],
+                    "credential_id": r["credential_id"] if "credential_id" in rkeys and r["credential_id"] else "",
+                    "key_type": r["key_type"] if "key_type" in rkeys and r["key_type"] else "touchid_cli",
+                    "active": bool(r["active"]),
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
+
+    def revoke_owner_touchid_key(self, key_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("UPDATE owner_touchid_keys SET active = 0 WHERE id = ?", (key_id,))
+            self._conn.commit()
+            self._owner_keys_active_cache = None
+            return cur.rowcount > 0
+
+    def seal_agent_policy(self, agent_id: str, sig_hex: str, nonce: str, key_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE agents SET policy_sig_hex = ?, policy_sig_nonce = ?, policy_sig_key_id = ?, updated_at = ? WHERE id = ?",
+                (sig_hex.strip().lower(), nonce.strip(), key_id.strip(), time.time(), agent_id),
+            )
+            self._conn.commit()
+            self._agent_auth_cache.clear()
+            if cur.rowcount == 0:
+                return None
+        return self.get_agent(agent_id)
+
+    # --- Owner-Sealed Standing Cron Mandates ---
+
+    @staticmethod
+    def normalize_cron_allowed_tools(raw_tools: Any) -> list[str]:
+        if isinstance(raw_tools, str):
+            parts = [p.strip() for p in re.split(r"[\n,]+", raw_tools) if p.strip()]
+        elif isinstance(raw_tools, (list, tuple)):
+            parts = [str(p or "").strip() for p in raw_tools if str(p or "").strip()]
+        else:
+            parts = []
+        cleaned = sorted(set(parts))
+        if not cleaned:
+            raise ValueError("allowed_tools must include at least one concrete tool or integration pattern.")
+        for pat in cleaned:
+            low = pat.lower()
+            stripped = low[4:] if low.startswith("mcp:") else low
+            if stripped in ("*", "*:*", "*/*", "*/*:*") or stripped.startswith("*/") or stripped.startswith("*:"):
+                raise ValueError(f"Overly broad wildcard pattern rejected in cron mandate allowed_tools: {pat!r}")
+        return cleaned
+
+    def _cron_mandate_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "agent_id": row["agent_id"],
+            "job_id": row["job_id"],
+            "name": row["name"] or "",
+            "instruction": row["instruction"],
+            "allowed_tools": json.loads(row["allowed_tools_json"] or "[]"),
+            "max_writes_per_run": int(row["max_writes_per_run"]),
+            "expires_at": int(row["expires_at"]) if row["expires_at"] is not None else None,
+            "enabled": bool(row["enabled"]),
+            "seal_sig_hex": row["seal_sig_hex"] or "",
+            "seal_nonce": row["seal_nonce"] or "",
+            "seal_key_id": row["seal_key_id"] or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_cron_mandate(
+        self,
+        agent_id: str,
+        job_id: str,
+        *,
+        name: str = "",
+        instruction: str,
+        allowed_tools: list[str] | str,
+        max_writes_per_run: int = 25,
+        expires_at: int | None = None,
+        enabled: bool = True,
+        seal_sig_hex: str = "",
+        seal_nonce: str = "",
+        seal_key_id: str = "",
+    ) -> dict[str, Any]:
+        aid = str(agent_id or "").strip()
+        jid = str(job_id or "").strip()
+        instr = str(instruction or "").strip()
+        if not aid:
+            raise ValueError("agent_id is required.")
+        if not jid or len(jid) > 128:
+            raise ValueError("job_id is required (max 128 chars).")
+        if not instr or len(instr) > 4000:
+            raise ValueError("instruction is required (max 4000 chars).")
+        tools = self.normalize_cron_allowed_tools(allowed_tools)
+        cap = int(max_writes_per_run)
+        if cap < 1 or cap > 500:
+            raise ValueError("max_writes_per_run must be between 1 and 500.")
+        exp_val = int(expires_at) if expires_at is not None and int(expires_at) > 0 else None
+        now = time.time()
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM agents WHERE id = ?", (aid,)).fetchone() is None:
+                raise ValueError(f"Unknown agent: {aid}")
+            existing = self._conn.execute(
+                "SELECT id FROM cron_mandates WHERE agent_id = ? AND job_id = ?",
+                (aid, jid),
+            ).fetchone()
+            mandate_id = existing["id"] if existing is not None else ("cmnd_" + secrets.token_hex(6))
+            if existing is not None:
+                self._conn.execute(
+                    """
+                    UPDATE cron_mandates
+                    SET name = ?, instruction = ?, allowed_tools_json = ?, max_writes_per_run = ?,
+                        expires_at = ?, enabled = ?, seal_sig_hex = ?, seal_nonce = ?, seal_key_id = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(name or "").strip()[:160],
+                        instr,
+                        json.dumps(tools),
+                        cap,
+                        exp_val,
+                        1 if enabled else 0,
+                        seal_sig_hex.strip().lower(),
+                        seal_nonce.strip(),
+                        seal_key_id.strip(),
+                        now,
+                        mandate_id,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO cron_mandates (
+                        id, agent_id, job_id, name, instruction, allowed_tools_json,
+                        max_writes_per_run, expires_at, enabled, seal_sig_hex, seal_nonce,
+                        seal_key_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mandate_id,
+                        aid,
+                        jid,
+                        str(name or "").strip()[:160],
+                        instr,
+                        json.dumps(tools),
+                        cap,
+                        exp_val,
+                        1 if enabled else 0,
+                        seal_sig_hex.strip().lower(),
+                        seal_nonce.strip(),
+                        seal_key_id.strip(),
+                        now,
+                        now,
+                    ),
+                )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM cron_mandates WHERE id = ?", (mandate_id,)).fetchone()
+            assert row is not None
+            return self._cron_mandate_from_row(row)
+
+    def get_cron_mandate(self, mandate_id_or_job_id: str, *, agent_id: str | None = None) -> dict[str, Any] | None:
+        key = str(mandate_id_or_job_id or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM cron_mandates WHERE id = ?", (key,)).fetchone()
+            if row is None and agent_id:
+                row = self._conn.execute(
+                    "SELECT * FROM cron_mandates WHERE agent_id = ? AND job_id = ?",
+                    (str(agent_id).strip(), key),
+                ).fetchone()
+            if row is None:
+                return None
+            if agent_id and row["agent_id"] != str(agent_id).strip():
+                return None
+            return self._cron_mandate_from_row(row)
+
+    def list_cron_mandates(self, *, agent_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if agent_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM cron_mandates WHERE agent_id = ? ORDER BY updated_at DESC",
+                    (str(agent_id).strip(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM cron_mandates ORDER BY agent_id, updated_at DESC").fetchall()
+            return [self._cron_mandate_from_row(r) for r in rows]
+
+    def delete_cron_mandate(self, mandate_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM cron_mandates WHERE id = ?", (str(mandate_id or "").strip(),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def create_host_key_claim(self, agent_id: str, ttl_seconds: int = 900) -> dict[str, Any]:
+        """Mint a single-use, time-bounded pairing code allowing an authenticated agent to claim its host signing key."""
+        ttl = int(ttl_seconds)
+        if ttl < 60 or ttl > 604800:
+            raise ValueError("ttl_seconds must be between 60 (1 minute) and 604800 (7 days).")
+        now = time.time()
+        expires_at = now + ttl
+        code = "sgp_" + secrets.token_hex(16)
+        c_hash = hash_token(code)
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM agents WHERE id = ? AND active = 1", (agent_id,)).fetchone() is None:
+                raise ValueError("Unknown or inactive agent")
+            self._conn.execute("DELETE FROM host_key_claims WHERE expires_at < ?", (now - 3600,))
+            self._conn.execute(
+                "INSERT INTO host_key_claims (code_hash, agent_id, expires_at, created_at, consumed_at) VALUES (?, ?, ?, ?, NULL)",
+                (c_hash, agent_id, expires_at, now),
+            )
+            self._conn.commit()
+        return {
+            "agent_id": agent_id,
+            "code": code,
+            "expires_at": expires_at,
+            "ttl_seconds": ttl,
+        }
+
+    def consume_host_key_claim(self, agent_id: str, code: str) -> bytes | None:
+        """Atomically consume a valid single-use pairing code for `agent_id` and return its host signing key."""
+        clean = (code or "").strip()
+        if not clean:
+            return None
+        c_hash = hash_token(clean)
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE host_key_claims
+                SET consumed_at = ?
+                WHERE code_hash = ? AND agent_id = ? AND consumed_at IS NULL AND expires_at > ?
+                """,
+                (now, c_hash, agent_id, now),
+            )
+            self._conn.commit()
+            if cur.rowcount != 1:
+                return None
+        return self.host_key_for_agent(agent_id)
+
     def update_agent_grants(self, agent_id: str, grants: list[dict[str, Any]]) -> dict[str, Any] | None:
+        validate_grants(grants)
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE agents SET grants_json = ?, updated_at = ? WHERE id = ?",
@@ -457,9 +1026,62 @@ class SignetStore:
             )
             self._conn.commit()
             self._agent_auth_cache.clear()
+            self._agent_grants_canon_cache.pop(agent_id, None)
             if cur.rowcount == 0:
                 return None
         return self.get_agent(agent_id)
+
+    def bulk_update_agent_grants(
+        self,
+        updates: list[tuple[str, list[dict[str, Any]]]],
+        *,
+        policy_sig_hex: str = "",
+        policy_sig_nonce: str = "",
+        policy_sig_key_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Atomically update grants (and optional owner batch seal) across multiple agents."""
+        if not updates:
+            return []
+        for _, grants in updates:
+            validate_grants(grants)
+        now = time.time()
+        seal = bool(policy_sig_hex.strip() and policy_sig_nonce.strip() and policy_sig_key_id.strip())
+        sig_clean = policy_sig_hex.strip().lower()
+        nonce_clean = policy_sig_nonce.strip()
+        key_clean = policy_sig_key_id.strip()
+        updated_ids: list[str] = []
+        with self._lock:
+            try:
+                for agent_id, grants in updates:
+                    if seal:
+                        cur = self._conn.execute(
+                            """
+                            UPDATE agents
+                            SET grants_json = ?, policy_sig_hex = ?, policy_sig_nonce = ?, policy_sig_key_id = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (json.dumps(grants), sig_clean, nonce_clean, key_clean, now, agent_id),
+                        )
+                    else:
+                        cur = self._conn.execute(
+                            "UPDATE agents SET grants_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(grants), now, agent_id),
+                        )
+                    if cur.rowcount == 0:
+                        raise KeyError(f"Agent not found: {agent_id}")
+                    updated_ids.append(agent_id)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            self._agent_auth_cache.clear()
+            for agent_id in updated_ids:
+                self._agent_grants_canon_cache.pop(agent_id, None)
+            rows = [
+                self._conn.execute("SELECT * FROM agents WHERE id = ?", (aid,)).fetchone()
+                for aid in updated_ids
+            ]
+        return [self._row_to_agent(r) for r in rows if r is not None]
 
     def revoke_agent(self, agent_id: str) -> bool:
         with self._lock:
@@ -502,13 +1124,42 @@ class SignetStore:
 
     def claim_host_nonce(self, nonce: str, expires_at: int) -> bool:
         # Persist the short replay window across restarts and concurrent handlers.
-        with self._lock, self._conn:
-            now = int(time.time())
-            if expires_at < now:
+        now = int(time.time())
+        if expires_at < now:
+            return False
+        with self._lock:
+            # Fast-reject in-memory replay before touching SQLite
+            prev_exp = self._recent_nonces.get(nonce)
+            if prev_exp is not None and prev_exp >= now:
                 return False
-            self._conn.execute("DELETE FROM host_nonces WHERE expires_at < ?", (now,))
-            cur = self._conn.execute("INSERT OR IGNORE INTO host_nonces VALUES (?, ?)", (nonce, expires_at))
-            return cur.rowcount == 1
+            self._nonce_ops_since_prune += 1
+            mono_now = time.monotonic()
+            should_prune = self._nonce_ops_since_prune >= 256 or (mono_now - self._last_nonce_prune) >= 5.0
+            with self._conn:
+                if should_prune:
+                    self._conn.execute("DELETE FROM host_nonces WHERE expires_at < ?", (now,))
+                    self._nonce_ops_since_prune = 0
+                    self._last_nonce_prune = mono_now
+                    if len(self._recent_nonces) > 256:
+                        self._recent_nonces = {k: v for k, v in self._recent_nonces.items() if v >= now}
+                cur = self._conn.execute("INSERT OR IGNORE INTO host_nonces VALUES (?, ?)", (nonce, expires_at))
+                ok = cur.rowcount == 1
+            if ok:
+                self._recent_nonces[nonce] = expires_at
+            return ok
+
+    def cached_agent_grants_canon(self, agent: dict[str, Any]) -> str:
+        """Return canonical JSON for agent grants, cached per data_version + agent_id."""
+        aid = str(agent["id"])
+        with self._lock:
+            self._refresh_caches_if_db_changed_locked()
+            cached = self._agent_grants_canon_cache.get(aid)
+            if cached is not None:
+                return cached
+        canon = json.dumps(agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        with self._lock:
+            self._agent_grants_canon_cache[aid] = canon
+        return canon
 
     def authenticate_agent(self, raw_token: str) -> dict[str, Any] | None:
         if not raw_token:
@@ -524,6 +1175,9 @@ class SignetStore:
                 return None
             agent = self._row_to_agent(row)
             self._agent_auth_cache[t_hash] = agent
+            self._agent_grants_canon_cache[agent["id"]] = json.dumps(
+                agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
             return dict(agent)
 
     def list_agents(self) -> list[dict[str, Any]]:
@@ -533,12 +1187,17 @@ class SignetStore:
 
     @staticmethod
     def _row_to_agent(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "id": row["id"],
             "name": row["name"],
             "description": row["description"],
             "grants": json.loads(row["grants_json"]),
             "escalation_mode": row["escalation_mode"],
+            "assurance_tier": SignetStore.normalize_assurance_tier(row["assurance_tier"] if "assurance_tier" in keys else None),
+            "policy_sig_hex": row["policy_sig_hex"] if "policy_sig_hex" in keys and row["policy_sig_hex"] else "",
+            "policy_sig_nonce": row["policy_sig_nonce"] if "policy_sig_nonce" in keys and row["policy_sig_nonce"] else "",
+            "policy_sig_key_id": row["policy_sig_key_id"] if "policy_sig_key_id" in keys and row["policy_sig_key_id"] else "",
             "enforce_lease": bool(row["enforce_lease"]),
             "active": bool(row["active"]),
             "created_at": row["created_at"],
@@ -1145,3 +1804,215 @@ class SignetStore:
         if deleted:
             self.delete_upstream(make_upstream_id("peer", pid))
         return deleted
+
+    # --- MCP Feedback & Diagnostic Telemetry ---
+
+    def record_feedback(
+        self,
+        *,
+        agent_id: str,
+        issue: str,
+        category: str = "other",
+        integration: str = "",
+        tool: str = "",
+        intent: str = "",
+        suggestion: str = "",
+        max_rows: int = 2000,
+    ) -> dict[str, Any]:
+        from .feedback import normalize_feedback_category, sanitize_text
+
+        clean_issue = sanitize_text(issue, 1000)
+        if not clean_issue:
+            raise ValueError("issue is required")
+        fid = f"fb_{secrets.token_hex(6)}"
+        now = time.time()
+        row = {
+            "id": fid,
+            "ts": now,
+            "agent_id": sanitize_text(agent_id, 120) or "unknown",
+            "category": normalize_feedback_category(category),
+            "integration": sanitize_text(integration, 120),
+            "tool": sanitize_text(tool, 160),
+            "intent": sanitize_text(intent, 400),
+            "issue": clean_issue,
+            "suggestion": sanitize_text(suggestion, 800),
+            "status": "open",
+            "resolution_note": "",
+            "resolved_at": None,
+        }
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO mcp_feedback (
+                    id, ts, agent_id, category, integration, tool, intent, issue, suggestion, status, resolution_note, resolved_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', NULL)
+                """,
+                (
+                    row["id"],
+                    row["ts"],
+                    row["agent_id"],
+                    row["category"],
+                    row["integration"],
+                    row["tool"],
+                    row["intent"],
+                    row["issue"],
+                    row["suggestion"],
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM mcp_feedback
+                WHERE id NOT IN (SELECT id FROM mcp_feedback ORDER BY ts DESC LIMIT ?)
+                """,
+                (max(100, int(max_rows)),),
+            )
+            self._conn.commit()
+        return row
+
+    def list_feedback(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+        since_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 100), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM mcp_feedback {where} ORDER BY ts DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_feedback(self, feedback_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM mcp_feedback WHERE id = ?", (str(feedback_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def count_open_feedback(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM mcp_feedback WHERE status = 'open'").fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def resolve_feedback(
+        self,
+        feedback_id: str,
+        *,
+        status: str = "resolved",
+        resolution_note: str = "",
+    ) -> dict[str, Any] | None:
+        from .feedback import normalize_feedback_status, sanitize_text
+
+        new_status = normalize_feedback_status(status)
+        note = sanitize_text(resolution_note, 500)
+        resolved_at = None if new_status == "open" else time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE mcp_feedback
+                SET status = ?, resolution_note = ?, resolved_at = ?
+                WHERE id = ?
+                """,
+                (new_status, note, resolved_at, str(feedback_id or "")),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM mcp_feedback WHERE id = ?", (str(feedback_id or ""),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_telemetry(
+        self,
+        *,
+        agent_id: str,
+        event_type: str,
+        tool_name: str = "",
+        integration: str = "",
+        query: str = "",
+        intent: str = "",
+        result_count: int = 0,
+        error_text: str = "",
+        latency_ms: int = 0,
+        max_rows: int = 5000,
+    ) -> dict[str, Any]:
+        from .feedback import normalize_telemetry_event, sanitize_text
+
+        now = time.time()
+        etype = normalize_telemetry_event(event_type)
+        aid = sanitize_text(agent_id, 120) or "unknown"
+        tname = sanitize_text(tool_name, 160)
+        integ = sanitize_text(integration, 120)
+        q = sanitize_text(query, 240)
+        it = sanitize_text(intent, 400)
+        err = sanitize_text(error_text, 600)
+        rc = max(0, int(result_count or 0))
+        lat = max(0, int(latency_ms or 0))
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO mcp_telemetry (
+                    ts, agent_id, event_type, tool_name, integration, query, intent, result_count, error_text, latency_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, aid, etype, tname, integ, q, it, rc, err, lat),
+            )
+            row_id = int(cur.lastrowid or 0)
+            if row_id and (row_id % 100 == 0):
+                self._conn.execute(
+                    """
+                    DELETE FROM mcp_telemetry
+                    WHERE id NOT IN (SELECT id FROM mcp_telemetry ORDER BY id DESC LIMIT ?)
+                    """,
+                    (max(500, int(max_rows)),),
+                )
+            self._conn.commit()
+        return {
+            "id": row_id,
+            "ts": now,
+            "agent_id": aid,
+            "event_type": etype,
+            "tool_name": tname,
+            "integration": integ,
+            "query": q,
+            "intent": it,
+            "result_count": rc,
+            "error_text": err,
+            "latency_ms": lat,
+        }
+
+    def list_telemetry(
+        self,
+        *,
+        event_type: str | None = None,
+        limit: int = 200,
+        since_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 200), 1000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type and event_type != "all":
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM mcp_telemetry {where} ORDER BY id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]

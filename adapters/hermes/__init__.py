@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -22,6 +23,92 @@ from typing import Any
 
 _LOCK = threading.Lock()
 _USER_HISTORY: dict[str, deque[str]] = {}
+_PROPOSAL_BY_SESSION: dict[str, str] = {}
+_HTTP_POOL: Any = None
+_RULES_CACHE: tuple[float, list[str]] | None = None
+_RULES_CACHE_TTL = 30.0
+
+_READONLY_CUA_TOOLS = frozenset(
+    {
+        "cua_observe",
+        "list_apps",
+        "list_windows",
+        "get_window_state",
+        "get_accessibility_tree",
+        "verify_state",
+        "parse_visual_regions",
+        "get_desktop_state",
+        "get_screen_size",
+        "get_cursor_position",
+        "zoom",
+        "get_browser_state",
+        "page",
+        "get_guide",
+        "get_config",
+        "health_report",
+        "check_for_update",
+        "get_recording_state",
+        "get_agent_cursor_state",
+        "get_session",
+        "list_sessions",
+        "start_session",
+        "end_session",
+        "debug_window_info",
+        "move_cursor",
+        "scroll",
+        "bring_to_front",
+        "focus_window",
+        "focus",
+        "browser_motion_policy",
+        "set_agent_cursor_enabled",
+        "set_agent_cursor_motion",
+        "set_agent_cursor_theme",
+        "set_agent_cursor_badge",
+    }
+)
+
+
+def _is_readonly_browser_tool(tool_name: str) -> bool:
+    low = (tool_name or "").strip().lower()
+    if low == "cua_observe":
+        return True
+    for prefix in (
+        "mcp_riptide_hermes_browser_",
+        "mcp__riptide_hermes_browser__",
+    ):
+        if low.startswith(prefix):
+            return low[len(prefix) :] == "cua_observe"
+    for prefix in (
+        "mcp_cua_driver_",
+        "mcp__cua_driver__",
+        "mcp_cua-driver_",
+        "mcp__cua-driver__",
+        "mcp_cua_",
+        "mcp__cua__",
+    ):
+        if low.startswith(prefix):
+            return low[len(prefix) :] in _READONLY_CUA_TOOLS
+    return False
+
+
+def _post_hub_json(url: str, data: bytes, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+    global _HTTP_POOL
+    if _HTTP_POOL is None:
+        try:
+            src_dir = str(Path(__file__).resolve().parents[2] / "src")
+            if src_dir not in sys.path:
+                sys.path.insert(0, src_dir)
+            from agent_signet.http_pool import HTTPConnectionPool
+
+            _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
+        except Exception:
+            _HTTP_POOL = False
+    if _HTTP_POOL:
+        resp = _HTTP_POOL.request(url, method="POST", body=data, headers=headers, timeout=timeout)
+        return json.loads(resp.body.decode("utf-8")) if resp.body else {}
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def _env(primary: str, fallback: str, default: str = "") -> str:
@@ -91,7 +178,7 @@ def _resolve_token() -> str:
     except Exception:
         pass
 
-    # Prefer systemd encrypted credentials ($CREDENTIALS_DIRECTORY/signet-<slug> or systemd-creds)
+    # Prefer systemd encrypted credentials ($CREDENTIALS_DIRECTORY/signet-<slug> or vps/hermes variants)
     if token_store_mod is not None:
         seen_slugs: set[str] = set()
         for home_dir in home_candidates:
@@ -99,10 +186,16 @@ def _resolve_token() -> str:
             if slug in seen_slugs:
                 continue
             seen_slugs.add(slug)
-            cred_env = {**os.environ, "SIGNET_TOKEN_CREDENTIAL": f"signet-{slug}"}
-            tok = token_store_mod.resolve_agent_token(cred_env)
-            if tok:
-                return tok
+            for cred_cand in (
+                f"signet-{slug}",
+                f"signet-vps-{slug}",
+                f"signet-vps-hermes-{slug}",
+                f"signet-hermes-{slug}",
+            ):
+                cred_env = {**os.environ, "SIGNET_TOKEN_CREDENTIAL": cred_cand}
+                tok = token_store_mod.resolve_agent_token(cred_env)
+                if tok:
+                    return tok
 
     for home_dir in home_candidates:
         path = home_dir / "signet.token"
@@ -116,11 +209,21 @@ def _resolve_token() -> str:
 def _is_signet_tool(tool_name: str, server_prefix: str) -> bool:
     if not tool_name:
         return False
-    norm_prefix = server_prefix.replace("-", "_")
-    if tool_name.startswith(f"mcp__{server_prefix}__") or tool_name.startswith(f"mcp__{norm_prefix}__"):
+    low = tool_name.strip().lower()
+    srv = (server_prefix or "agent-signet").strip().lower()
+    norm_prefix = srv.replace("-", "_")
+    for prefix in (
+        f"mcp__{srv}__",
+        f"mcp_{srv}_",
+        f"mcp__{norm_prefix}__",
+        f"mcp_{norm_prefix}_",
+    ):
+        if low.startswith(prefix):
+            return True
+    base = low.split("__")[-1].split(":")[-1]
+    if base in ("signet_search", "signet_execute", "signet_feedback"):
         return True
-    base = tool_name.split("__")[-1]
-    if base in ("signet_search", "signet_execute"):
+    if low.endswith(("_signet_search", "_signet_execute", "_signet_feedback")):
         return True
     return False
 
@@ -148,21 +251,140 @@ def _is_browser_tool(tool_name: str) -> bool:
     )
 
 
+def _discover_profile_slugs() -> list[str]:
+    home_candidates: list[Path] = []
+    try:
+        from hermes_cli.config import get_hermes_home  # type: ignore[import-not-found]
+
+        home_candidates.append(Path(get_hermes_home()))
+    except Exception:
+        pass
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        home_candidates.append(Path(env_home))
+    try:
+        home_candidates.append(Path(__file__).parent.parent.parent)
+    except Exception:
+        pass
+    slugs: list[str] = []
+    for hd in home_candidates:
+        s = _profile_slug_from_home(hd)
+        if s and s not in slugs:
+            slugs.append(s)
+    return slugs
+
+
+def _resolve_host_key_cred_name() -> str:
+    explicit = (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+    if explicit:
+        return explicit
+    cred_dir = (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+    if not cred_dir:
+        return ""
+    cpath = Path(cred_dir)
+    candidates: list[str] = []
+
+    def _add_slug_cands(slug: str) -> None:
+        s = slug.strip()
+        if not s:
+            return
+        for cand in (
+            f"signet-host-key-{s}",
+            f"signet-host-key-vps-{s}",
+            f"signet-host-key-vps-hermes-{s}",
+            f"signet-host-key-hermes-{s}",
+        ):
+            if cand not in candidates:
+                candidates.append(cand)
+
+    tok_cred = (os.environ.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
+    if tok_cred and "/" not in tok_cred and "\\" not in tok_cred and ".." not in tok_cred:
+        if tok_cred.startswith("signet-"):
+            _add_slug_cands(tok_cred[len("signet-") :])
+        else:
+            _add_slug_cands(tok_cred)
+
+    for slug in _discover_profile_slugs():
+        _add_slug_cands(slug)
+
+    for cand in candidates:
+        if (cpath / cand).is_file():
+            return cand
+
+    try:
+        mounted = sorted(
+            p.name
+            for p in cpath.iterdir()
+            if p.name.startswith("signet-host-key-") and p.is_file()
+        )
+    except OSError:
+        mounted = []
+    if len(mounted) == 1:
+        return mounted[0]
+    return ""
+
+
+def _extract_session_id(kwargs: dict[str, Any]) -> str:
+    for key in ("session_id", "conversation_id", "chat_id", "thread_id"):
+        val = kwargs.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "default"
+
+
+def _host_headers_for_profile(path: str, data: bytes) -> dict[str, str]:
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from agent_signet.host_auth import host_headers
+
+    cred_name = _resolve_host_key_cred_name()
+    if cred_name and not os.environ.get("SIGNET_HOST_KEY_CREDENTIAL"):
+        # Pass an isolated env copy instead of mutating process-global os.environ so
+        # concurrent multi-profile Hermes gateway turns never cross-sign with another profile's key.
+        return host_headers(path, data, env={**os.environ, "SIGNET_HOST_KEY_CREDENTIAL": cred_name})
+    return host_headers(path, data)
+
+
+def _has_host_signer() -> bool:
+    if (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip():
+        return True
+    return bool(_resolve_host_key_cred_name())
+
+
 def pre_llm_call(**kwargs: Any) -> None:
-    """Capture verified user prompts before each LLM turn (observer only; returns None)."""
-    session_id = str(kwargs.get("session_id") or kwargs.get("conversation_id") or "default")
+    """Capture verified user prompts before each LLM turn and push monotonically to the Hub ledger."""
+    session_id = _extract_session_id(kwargs)
     collected: list[str] = []
 
     history = kwargs.get("conversation_history")
+    if not isinstance(history, list):
+        history = kwargs.get("messages")
+    last_assistant_before_latest_user = ""
+    current_assistant = ""
     if isinstance(history, list):
         for msg in history:
-            if isinstance(msg, dict) and msg.get("role") == "user":
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").lower()
+            if role in ("user", "human"):
+                if current_assistant:
+                    last_assistant_before_latest_user = current_assistant
                 txt = _extract_text(msg.get("content"))
                 if txt:
                     collected.append(txt)
+            elif role == "assistant":
+                txt = _extract_text(msg.get("content"))
+                if txt:
+                    current_assistant = txt[:1600]
 
-    latest = _extract_text(kwargs.get("user_message"))
+    latest_raw = kwargs.get("user_message")
+    if latest_raw is None:
+        latest_raw = kwargs.get("prompt")
+    latest = _extract_text(latest_raw)
     if latest and (not collected or collected[-1] != latest):
+        if current_assistant:
+            last_assistant_before_latest_user = current_assistant
         collected.append(latest)
 
     if not collected:
@@ -173,18 +395,58 @@ def pre_llm_call(**kwargs: Any) -> None:
         buf.clear()
         for item in collected[-12:]:
             buf.append(item)
+        if last_assistant_before_latest_user:
+            _PROPOSAL_BY_SESSION[session_id] = last_assistant_before_latest_user[:1600]
+        else:
+            _PROPOSAL_BY_SESSION.pop(session_id, None)
+
+    if _has_host_signer():
+        try:
+            hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
+            token = _resolve_token()
+            if token:
+                path = "/v1/intent/append"
+                data = json.dumps(
+                    {
+                        "session_id": session_id,
+                        "prompts": collected[-12:],
+                        "source": "gateway",
+                        "harness": "hermes",
+                    },
+                    ensure_ascii=True,
+                ).encode("utf-8")
+                _post_hub_json(
+                    hub_url + path,
+                    data,
+                    {
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                        **_host_headers_for_profile(path, data),
+                    },
+                    timeout=5.0,
+                )
+        except Exception:
+            pass
 
 
 def _load_trusted_user_rules() -> list[str]:
+    global _RULES_CACHE
+    now = time.monotonic()
+    with _LOCK:
+        if _RULES_CACHE is not None and (now - _RULES_CACHE[0]) < _RULES_CACHE_TTL:
+            return list(_RULES_CACHE[1])
     src_dir = str(Path(__file__).resolve().parents[2] / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     try:
         from agent_signet.trusted_rules import load_trusted_user_rules
 
-        return load_trusted_user_rules(harness="hermes")
+        rules = load_trusted_user_rules(harness="hermes")
     except Exception:
-        return []
+        rules = []
+    with _LOCK:
+        _RULES_CACHE = (now, list(rules))
+    return rules
 
 
 def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
@@ -196,11 +458,13 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
     # Hermes passes `args`, while older/custom callers may pass `arguments`
     raw_args = kwargs.get("args") if isinstance(kwargs.get("args"), dict) else kwargs.get("arguments")
     tool_args = raw_args if isinstance(raw_args, dict) else {}
-    session_id = str(kwargs.get("session_id") or kwargs.get("conversation_id") or "default")
+    session_id = _extract_session_id(kwargs)
 
     server_prefix = _env("SIGNET_SERVER", "AGENT_HUB_SERVER", "agent-signet")
     is_browser = _is_browser_tool(tool_name)
     if not is_browser and not _is_signet_tool(tool_name, server_prefix):
+        return None
+    if is_browser and _is_readonly_browser_tool(tool_name):
         return None
 
     hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
@@ -211,13 +475,15 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "message": "Agent Signet token not configured (SIGNET_TOKEN / $HERMES_HOME/signet.token); failing closed.",
         }
 
-    if not os.environ.get("SIGNET_HOST_KEY_FILE") and tool_name.endswith("signet_execute"):
+    has_signer = _has_host_signer()
+    if not has_signer and tool_name.endswith("signet_execute"):
         return None  # No registration. The Hub gates every nested write.
 
     with _LOCK:
-        user_messages = list(_USER_HISTORY.get(session_id) or []) if os.environ.get("SIGNET_HOST_KEY_FILE") else []
+        user_messages = list(_USER_HISTORY.get(session_id) or []) if has_signer else []
+        preceding_proposal = _PROPOSAL_BY_SESSION.get(session_id, "") if has_signer else ""
 
-    trusted_user_rules = _load_trusted_user_rules() if os.environ.get("SIGNET_HOST_KEY_FILE") else []
+    trusted_user_rules = _load_trusted_user_rules() if has_signer else []
 
     if is_browser:
         payload: dict[str, Any] = {
@@ -226,6 +492,8 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "user_messages": user_messages,
             "scope_key": _env("SIGNET_BROWSER_SCOPE", "HERMES_HOME", session_id),
         }
+        if preceding_proposal:
+            payload["preceding_assistant_proposal"] = preceding_proposal
         if trusted_user_rules:
             payload["trusted_user_rules"] = trusted_user_rules
         endpoint = f"{hub_url}/v1/browser/evaluate"
@@ -237,21 +505,27 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
             "conversation_id": session_id,
             "escalation_mode": _env("SIGNET_ESCALATION_MODE", "AGENT_HUB_ESCALATION_MODE", "conversational_deny"),
         }
+        if preceding_proposal:
+            payload["preceding_assistant_proposal"] = preceding_proposal
         if trusted_user_rules:
             payload["trusted_user_rules"] = trusted_user_rules
+        mandate_id = (os.environ.get("SIGNET_MANDATE_ID") or "").strip()
+        if mandate_id:
+            payload["mandate_id"] = mandate_id
         endpoint = f"{hub_url}/v1/evaluate"
 
     try:
-        from agent_signet.host_auth import host_headers
-
         data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            endpoint, data=data, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
-                     **host_headers(endpoint[len(hub_url):], data)},
+        verdict = _post_hub_json(
+            endpoint,
+            data,
+            {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                **_host_headers_for_profile(endpoint[len(hub_url):], data),
+            },
+            timeout=55.0,
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            verdict = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         return {"action": "block", "message": f"Agent Signet alignment check failed closed: {exc}"}
 

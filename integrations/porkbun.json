@@ -3,5 +3,5 @@
   "display_name": "Porkbun DNS & Domains",
   "category": "domains",
   "description": "Porkbun domain management and DNS records.",
-  "policy": "Allow read-only domain and DNS record listing. Require explicit user confirmation with exact domain/record details before creating, editing, or deleting DNS records."
+  "policy": "Allow read-only domain and DNS record listing, as well as validation-only dry_run=true calls (which return wouldSucceed without mutating records or spending credit). Require explicit user confirmation with exact domain/record details before creating, editing, or deleting DNS records or performing other real domain/DNS mutations."
 }

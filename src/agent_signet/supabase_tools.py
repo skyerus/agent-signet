@@ -17,8 +17,12 @@ Provides two capabilities automatically across every connected `supabase/*` upst
    - `storage_create_upload_session` (write/judged) — mints a short-lived signed upload URL
                                      so callers upload local binary files directly via
                                      `curl -X PUT --upload-file` without exposing keys.
+   - `storage_upload_object`         (write/judged) — uploads a small text or base64 object
+                                     directly to a Supabase Storage bucket via Hub credentials.
    - `storage_create_signed_url`     (read-only, short TTL <= 3600s) — mints a short-lived
                                      signed download URL for private bucket objects.
+   - `storage_get_public_url`        (read-only) — constructs the direct public object URL
+                                     for an object in a public Supabase Storage bucket.
    - `storage_delete_object`         (write/judged, destructive)
 
 Security invariants:
@@ -81,6 +85,7 @@ _ALLOWED_SIGNED_URL_MIN_TTL = 10
 _ALLOWED_SIGNED_URL_DEFAULT_TTL = 300
 _ALLOWED_SIGNED_URL_MAX_TTL = 3600
 _DEFAULT_UPLOAD_EXPIRES_IN = 7200
+_MAX_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024
 _MAX_DELETE_PATHS = 1000
 _KEY_CACHE_TTL_SECONDS = 300.0
 _USER_AGENT = "Agent-Signet/0.2"
@@ -174,6 +179,50 @@ SUPABASE_STORAGE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "storage_upload_object",
+        "description": (
+            "Upload a small UTF-8 text or base64-encoded object (<= 5 MiB) directly into a Supabase Storage "
+            "bucket at `path` using the Hub's stored credentials without exposing service_role/secret keys. "
+            "Returns the uploaded object metadata and public bucket URL pattern; for larger binary files "
+            "(video, audio, archives), use `storage_create_upload_session` to mint a signed upload URL."
+        ),
+        "annotations": {"readOnlyHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bucket": {
+                    "type": "string",
+                    "description": "Target Supabase Storage bucket name/ID.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Destination object path inside the bucket (e.g. 'assets/manifest.json').",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "UTF-8 text content to upload (mutually exclusive with content_base64).",
+                },
+                "content_base64": {
+                    "type": "string",
+                    "description": "Base64-encoded binary content to upload (<= 5 MiB decoded; mutually exclusive with content).",
+                },
+                "content_type": {
+                    "type": "string",
+                    "description": "MIME type (default 'text/plain; charset=utf-8' for content, 'application/octet-stream' for content_base64).",
+                },
+                "upsert": {
+                    "type": "boolean",
+                    "description": "If true, overwrite an existing object at `path` (sends x-upsert: true). Default false.",
+                },
+                "cache_control": {
+                    "type": ["integer", "string"],
+                    "description": "Optional cache lifetime in seconds (e.g. 3600) or Cache-Control header value.",
+                },
+            },
+            "required": ["bucket", "path"],
+        },
+    },
+    {
         "name": "storage_create_signed_url",
         "description": (
             "Mint a short-lived, read-only signed download URL for an object in a private or public "
@@ -195,6 +244,33 @@ SUPABASE_STORAGE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "expires_in": {
                     "type": "integer",
                     "description": "Signed URL lifetime in seconds (10-3600, default 300).",
+                },
+                "download": {
+                    "type": ["boolean", "string"],
+                    "description": "Optional: pass true or a custom filename to force Content-Disposition: attachment.",
+                },
+            },
+            "required": ["bucket", "path"],
+        },
+    },
+    {
+        "name": "storage_get_public_url",
+        "description": (
+            "Get the direct public object URL for an object in a public Supabase Storage bucket "
+            "(`/storage/v1/object/public/<bucket>/<path>`), with optional download filename query parameter. "
+            "Read-only helper; for private buckets use `storage_create_signed_url`."
+        ),
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bucket": {
+                    "type": "string",
+                    "description": "Public Supabase Storage bucket name/ID.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Exact object path inside the bucket.",
                 },
                 "download": {
                     "type": ["boolean", "string"],
@@ -730,7 +806,7 @@ class SupabaseStorageManager:
                 )
         return keys
 
-    def _storage_json_request(
+    def _storage_request(
         self,
         *,
         upstream: dict[str, Any],
@@ -740,13 +816,13 @@ class SupabaseStorageManager:
         vault_env: dict[str, str],
         method: str,
         api_path: str,
-        body: Any = None,
+        data_bytes: bytes | None = None,
+        content_type: str | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> Any:
         cfg = upstream.get("config") if isinstance(upstream.get("config"), dict) else {}
         timeout = float(cfg.get("timeout", 30))
         url = f"{supabase_url}/storage/v1{api_path}"
-        data_bytes = json.dumps(body).encode("utf-8") if body is not None else None
 
         keys = self._resolve_storage_keys(upstream, project_ref, vault_headers, vault_env, force_refresh=False)
         tried_refresh = False
@@ -756,8 +832,8 @@ class SupabaseStorageManager:
             last_auth_error: str | None = None
             for api_key in keys:
                 headers = _build_storage_auth_headers(api_key)
-                if data_bytes is not None:
-                    headers["Content-Type"] = "application/json"
+                if content_type:
+                    headers["Content-Type"] = content_type
                 if extra_headers:
                     headers.update(extra_headers)
                 req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
@@ -799,6 +875,33 @@ class SupabaseStorageManager:
             raise RuntimeError(
                 f"Supabase Storage API {method} {api_path} authentication failed: {last_auth_error or 'unauthorized'}"
             )
+
+    def _storage_json_request(
+        self,
+        *,
+        upstream: dict[str, Any],
+        project_ref: str,
+        supabase_url: str,
+        vault_headers: dict[str, str],
+        vault_env: dict[str, str],
+        method: str,
+        api_path: str,
+        body: Any = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Any:
+        data_bytes = json.dumps(body).encode("utf-8") if body is not None else None
+        return self._storage_request(
+            upstream=upstream,
+            project_ref=project_ref,
+            supabase_url=supabase_url,
+            vault_headers=vault_headers,
+            vault_env=vault_env,
+            method=method,
+            api_path=api_path,
+            data_bytes=data_bytes,
+            content_type="application/json" if data_bytes is not None else None,
+            extra_headers=extra_headers,
+        )
 
     def call_tool(
         self,
@@ -958,6 +1061,94 @@ class SupabaseStorageManager:
                         f"--upload-file '/abs/path/to/file' '{upload_url}' "
                         "(no Authorization or apikey header required)."
                     ),
+                }
+
+            elif tool_name == "storage_upload_object":
+                bucket = _validate_bucket(args.get("bucket"))
+                obj_path = _validate_object_path(args.get("path"))
+                has_text = args.get("content") is not None
+                has_b64 = args.get("content_base64") is not None
+                if has_text == has_b64:
+                    raise ValueError("Provide exactly one of 'content' (UTF-8 string) or 'content_base64'.")
+                if has_text:
+                    if not isinstance(args["content"], str):
+                        raise ValueError("'content' must be a string.")
+                    data_bytes = args["content"].encode("utf-8")
+                    default_ct = "text/plain; charset=utf-8"
+                else:
+                    if not isinstance(args["content_base64"], str):
+                        raise ValueError("'content_base64' must be a base64-encoded string.")
+                    try:
+                        data_bytes = base64.b64decode(args["content_base64"], validate=True)
+                    except Exception as exc:
+                        raise ValueError(f"Invalid 'content_base64': {exc}") from None
+                    default_ct = "application/octet-stream"
+                if len(data_bytes) > _MAX_DIRECT_UPLOAD_BYTES:
+                    raise ValueError(
+                        f"Direct upload payload ({len(data_bytes)} bytes) exceeds {_MAX_DIRECT_UPLOAD_BYTES} bytes. "
+                        "Use storage_create_upload_session to stream larger binary files via signed upload URL."
+                    )
+                content_type = str(args.get("content_type") or default_ct).strip()
+                if not content_type or any(ch in content_type for ch in ("\r", "\n", "\x00")):
+                    raise ValueError("Invalid 'content_type'.")
+                upsert = bool(args.get("upsert", False))
+                extra_headers: dict[str, str] = {}
+                if upsert:
+                    extra_headers["x-upsert"] = "true"
+                raw_cc = args.get("cache_control")
+                if raw_cc is not None and raw_cc != "":
+                    if isinstance(raw_cc, bool) or (isinstance(raw_cc, int) and raw_cc < 0):
+                        raise ValueError("Invalid 'cache_control': expected non-negative integer seconds or Cache-Control string.")
+                    cc_str = str(raw_cc).strip()
+                    if any(ch in cc_str for ch in ("\r", "\n", "\x00")):
+                        raise ValueError("Invalid 'cache_control'.")
+                    extra_headers["cache-control"] = f"max-age={cc_str}" if cc_str.isdigit() else cc_str
+                encoded_path = _encode_object_path(obj_path)
+                raw = self._storage_request(
+                    upstream=upstream,
+                    project_ref=project_ref,
+                    supabase_url=supabase_url,
+                    vault_headers=vault_headers,
+                    vault_env=vault_env,
+                    method="POST",
+                    api_path=f"/object/{urllib.parse.quote(bucket, safe='')}/{encoded_path}",
+                    data_bytes=data_bytes,
+                    content_type=content_type,
+                    extra_headers=extra_headers or None,
+                )
+                public_url = f"{supabase_url}/storage/v1/object/public/{urllib.parse.quote(bucket, safe='')}/{encoded_path}"
+                payload = {
+                    "project_ref": project_ref,
+                    "bucket": bucket,
+                    "path": obj_path,
+                    "key": raw.get("Key") if isinstance(raw, dict) and raw.get("Key") else f"{bucket}/{obj_path}",
+                    "id": raw.get("Id") or raw.get("id") if isinstance(raw, dict) else None,
+                    "size_bytes": len(data_bytes),
+                    "content_type": content_type,
+                    "upsert": upsert,
+                    "public_url": public_url,
+                    "note": "public_url is directly accessible only if the bucket is public; use storage_create_signed_url for private buckets.",
+                }
+
+            elif tool_name == "storage_get_public_url":
+                bucket = _validate_bucket(args.get("bucket"))
+                obj_path = _validate_object_path(args.get("path"))
+                encoded_path = _encode_object_path(obj_path)
+                public_url = f"{supabase_url}/storage/v1/object/public/{urllib.parse.quote(bucket, safe='')}/{encoded_path}"
+                download_opt = args.get("download")
+                if download_opt is True:
+                    public_url = f"{public_url}?download="
+                elif isinstance(download_opt, str) and download_opt.strip():
+                    fname = download_opt.strip()
+                    if any(ch in fname for ch in ("\r", "\n", "\x00")):
+                        raise ValueError("Invalid 'download' filename.")
+                    public_url = f"{public_url}?download={urllib.parse.quote(fname, safe='')}"
+                payload = {
+                    "project_ref": project_ref,
+                    "bucket": bucket,
+                    "path": obj_path,
+                    "public_url": public_url,
+                    "note": "Works directly only for public Supabase Storage buckets; use storage_create_signed_url for private buckets.",
                 }
 
             elif tool_name == "storage_create_signed_url":

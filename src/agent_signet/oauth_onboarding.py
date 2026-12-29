@@ -82,6 +82,20 @@ OAUTH_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "use_pkce": True,
         "env_prefix": "GOOGLE",
     },
+    "google-play": {
+        "id": "google-play",
+        "name": "Google Play Developer API",
+        "description": "Upload AABs, manage release tracks, testers, listings, subscriptions, offers, and pricing via Signet's Google Play MCP.",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "default_scopes": (
+            "https://www.googleapis.com/auth/androidpublisher "
+            "https://www.googleapis.com/auth/userinfo.email"
+        ),
+        "token_auth_style": "post",
+        "use_pkce": True,
+        "env_prefix": "GOOGLE",
+    },
     "google-colab": {
         "id": "google-colab",
         "name": "Google Colab",
@@ -128,6 +142,39 @@ OAUTH_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "token_auth_style": "basic",
         "use_pkce": True,
         "env_prefix": "FREEAGENT",
+    },
+    "instagram": {
+        "id": "instagram",
+        "name": "Instagram Graph API",
+        "description": "Publish Reels/posts, read Reel & account Insights, manage comments/replies, and handle DMs via Signet's Instagram MCP.",
+        "authorize_url": "https://www.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1",
+        "token_url": "https://api.instagram.com/oauth/access_token",
+        "default_scopes": (
+            "instagram_business_basic,"
+            "instagram_business_content_publish,"
+            "instagram_business_manage_insights,"
+            "instagram_business_manage_comments,"
+            "instagram_business_manage_messages"
+        ),
+        "token_auth_style": "post",
+        "use_pkce": False,
+        "env_prefix": "INSTAGRAM",
+    },
+    "youtube": {
+        "id": "youtube",
+        "name": "YouTube Data & Analytics API",
+        "description": "Upload and schedule Shorts/videos, inspect channel & video retention analytics, and manage comments via Signet's YouTube MCP.",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account+consent",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "default_scopes": (
+            "https://www.googleapis.com/auth/youtube.upload "
+            "https://www.googleapis.com/auth/youtube.force-ssl "
+            "https://www.googleapis.com/auth/yt-analytics.readonly "
+            "https://www.googleapis.com/auth/userinfo.email"
+        ),
+        "token_auth_style": "post",
+        "use_pkce": True,
+        "env_prefix": "GOOGLE",
     },
 }
 
@@ -226,13 +273,23 @@ def _infer_instance_hint(account_id: str, provider: str, upstreams: list[dict[st
     return hints
 
 
+def _oauth_provider_family(integration_id: str) -> str:
+    integ = str(integration_id or "").strip().lower()
+    if not integ:
+        return ""
+    preset = OAUTH_PROVIDER_PRESETS.get(integ) or {}
+    if integ == "google" or integ.startswith("google-") or str(preset.get("env_prefix") or "").strip().upper() == "GOOGLE":
+        return "google"
+    return integ
+
+
 def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict[str, Any]]:
     """Collect deduplicated reusable OAuth app candidates for an integration or provider family."""
     integ = str(integration_id or "").strip().lower()
     if not integ:
         return []
 
-    family = "google" if integ.startswith("google-") else integ
+    family = _oauth_provider_family(integ)
     candidates: list[dict[str, Any]] = []
     by_client_id: dict[str, dict[str, Any]] = {}
 
@@ -280,7 +337,7 @@ def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict
             if "google" not in keys_to_try:
                 keys_to_try.append("google")
             for k in sorted(saved.keys()):
-                if str(k).startswith("google-") and k not in keys_to_try:
+                if _oauth_provider_family(str(k)) == "google" and k not in keys_to_try:
                     keys_to_try.append(str(k))
         for key in keys_to_try:
             entry = saved.get(key)
@@ -329,7 +386,7 @@ def _collect_oauth_client_candidates(ctx: Any, integration_id: str) -> list[dict
     matching_accounts: list[dict[str, Any]] = []
     for acct in ctx.store.list_accounts():
         prov = str(acct.get("provider") or "").strip().lower()
-        if prov == integ or (family == "google" and (prov == "google" or prov.startswith("google-"))):
+        if prov == integ or (family == "google" and _oauth_provider_family(prov) == "google"):
             matching_accounts.append(acct)
     # Prefer accounts already linked to an upstream of this integration so their labels/hints win deduplication.
     matching_accounts.sort(key=lambda a: 0 if str(a.get("id") or "") in direct_acct_ids else 1)
@@ -639,6 +696,14 @@ def complete_oauth_flow(
             "scope": resolved_scopes,
         }
     )
+    if tok.get("user_id") is not None and str(tok.get("user_id")).strip():
+        secrets_dict["ig_user_id"] = str(tok["user_id"]).strip()
+    if tok.get("token_refresh_style"):
+        secrets_dict["token_refresh_style"] = str(tok["token_refresh_style"]).strip()
+    if tok.get("issued_at") is not None:
+        secrets_dict["issued_at"] = float(tok["issued_at"])
+    elif integ == "instagram":
+        secrets_dict["issued_at"] = time.time()
 
     merged_meta = dict(existing_meta)
     merged_meta["onboarded_via"] = onboarded_via
@@ -731,7 +796,7 @@ def complete_oauth_flow(
     }
 
 
-_TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack"}
+_TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack", "google-play", "instagram"}
 _HIDDEN_CATALOG_IDS = {"demo-mail", "peer"}
 
 
@@ -766,6 +831,10 @@ def _infer_catalog_entry(
 
     if integ_id == "github":
         token_label = "Personal Access Token"
+    elif integ_id == "google-play":
+        token_label = "Service Account JSON"
+    elif integ_id == "instagram":
+        token_label = "Instagram Access Token"
     elif effective_auth_type == "api_key":
         token_label = "API Key"
     elif effective_auth_type == "bearer":
@@ -894,6 +963,9 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
 
     jcfg = ctx.judge.config
     oauth_status = list_oauth_providers_status(ctx)
+    owner_keys_all = ctx.store.list_owner_touchid_keys(active_only=False)
+    owner_keys_active = [k for k in owner_keys_all if k.get("active")]
+    cron_mandates = [ctx.format_cron_mandate_for_admin(m) for m in ctx.store.list_cron_mandates()]
 
     return {
         "ok": True,
@@ -913,6 +985,12 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
         "accounts": oauth_status["accounts"],
         "upstreams": formatted_upstreams,
         "agents": agents,
+        "cron_mandates": cron_mandates,
+        "owner_keys": {
+            "owner_policy_lock_active": bool(owner_keys_active),
+            "passkey_credential_ids": [k["credential_id"] for k in owner_keys_active if k.get("credential_id")],
+            "keys": owner_keys_all,
+        },
         "judge": {
             "judge": jcfg.to_public_dict(),
             "available_providers": detect_providers_fn(),
@@ -989,6 +1067,11 @@ def connect_direct_integration(
             else:
                 secrets_dict.setdefault("token", tok)
                 secrets_dict.setdefault("access_token", tok)
+                if integ == "instagram" and tok.startswith("IG"):
+                    now_ts = time.time()
+                    secrets_dict.setdefault("token_refresh_style", "instagram_long_lived")
+                    secrets_dict.setdefault("issued_at", now_ts)
+                    secrets_dict.setdefault("expires_at", now_ts + 55.0 * 86400.0)
         if not secrets_dict:
             raise ValueError("Provide an API key or access token (or select No Auth).")
         acct_id = f"{integ}-{inst}"

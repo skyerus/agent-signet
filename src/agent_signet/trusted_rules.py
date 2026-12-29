@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,8 @@ DEFAULT_MAX_FILE_CHARS = 16_000
 DEFAULT_MAX_TOTAL_CHARS = 24_000
 _DISABLED_VALUES = frozenset({"0", "false", "off", "no", "none"})
 _RULE_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
+_RULES_CACHE_LOCK = threading.Lock()
+_RULES_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], list[str]]] = {}
 
 
 def _parse_max_chars(env: Mapping[str, str], default: int) -> int:
@@ -290,6 +293,59 @@ def _collect_candidate_paths(
     return candidates
 
 
+def _stat_sig(path: Path) -> tuple[str, int, int, int, int]:
+    try:
+        st = os.stat(path)
+        return (str(path), st.st_mtime_ns, st.st_size, st.st_uid, st.st_mode)
+    except OSError:
+        return (str(path), -1, -1, -1, -1)
+
+
+def _watched_roots(
+    *,
+    harness: str,
+    transcript_path: str,
+    data_dir: Path,
+    home: Path,
+    env: Mapping[str, str],
+    include_harness_defaults: bool,
+) -> list[Path]:
+    roots: list[Path] = []
+    explicit_raw = str(env.get("SIGNET_TRUSTED_RULES_PATHS") or "").strip()
+    if explicit_raw:
+        for part in explicit_raw.split(os.pathsep):
+            entry = part.strip()
+            if entry:
+                roots.append(Path(entry).expanduser())
+    roots.append(data_dir / "trusted_rules.md")
+    roots.append(data_dir / "rules")
+    if not include_harness_defaults:
+        return roots
+    h = (harness or "").strip().lower()
+    want_all = h not in ("antigravity", "codex", "claude", "hermes")
+    if h == "antigravity" or want_all:
+        profile_cfg = _infer_antigravity_profile_config_dir(transcript_path, home)
+        if profile_cfg is not None:
+            roots.append(profile_cfg / "AGENTS.md")
+            roots.append(profile_cfg / "rules")
+        roots.append(home / ".gemini" / "AGENTS.md")
+        roots.append(home / ".gemini" / "config" / "AGENTS.md")
+        roots.append(home / ".gemini" / "config" / "rules")
+    if h == "codex" or want_all:
+        roots.append(home / ".codex" / "AGENTS.md")
+        roots.append(home / ".codex" / "AGENTS.override.md")
+    if h == "claude" or want_all:
+        roots.append(home / ".claude" / "CLAUDE.md")
+        roots.append(home / ".claude" / "rules")
+    if h == "hermes" or want_all:
+        hermes_home = str(env.get("HERMES_HOME") or "").strip()
+        if hermes_home:
+            hpath = Path(hermes_home).expanduser()
+            roots.append(hpath / "AGENTS.md")
+            roots.append(hpath / "rules")
+    return roots
+
+
 def load_trusted_user_rules(
     *,
     harness: str = "",
@@ -304,6 +360,7 @@ def load_trusted_user_rules(
     """
     Discover and read trusted standing user rules from user-owned global config files.
     Never reads from the current working directory or repository working trees.
+    Cached in-memory and invalidated immediately on any file/directory stat, mtime, or mode change.
     """
     eff_env = os.environ if env is None else env
     flag = str(eff_env.get("SIGNET_TRUSTED_RULES") or "").strip().lower()
@@ -318,7 +375,19 @@ def load_trusted_user_rules(
     )
     budget = max_total_chars if max_total_chars is not None else _parse_max_chars(eff_env, DEFAULT_MAX_TOTAL_CHARS)
 
-    candidates = _collect_candidate_paths(
+    cache_key = (
+        (harness or "").strip().lower(),
+        transcript_path,
+        str(resolved_data_dir),
+        str(home),
+        str(eff_env.get("SIGNET_TRUSTED_RULES_PATHS") or "").strip(),
+        str(eff_env.get("HERMES_HOME") or "").strip(),
+        bool(include_harness_defaults),
+        int(max_file_chars),
+        int(budget),
+    )
+
+    roots = _watched_roots(
         harness=harness,
         transcript_path=transcript_path,
         data_dir=resolved_data_dir,
@@ -326,6 +395,33 @@ def load_trusted_user_rules(
         env=eff_env,
         include_harness_defaults=include_harness_defaults,
     )
+    # Build stat signature over watched roots + parent dirs + any files inside watched dirs
+    sig_parts: list[tuple[str, int, int, int, int]] = []
+    candidates: list[Path] = []
+    for root in roots:
+        sig_parts.append(_stat_sig(root))
+        sig_parts.append(_stat_sig(root.parent))
+        if root.is_symlink():
+            try:
+                sig_parts.append(_stat_sig(root.resolve().parent))
+            except OSError:
+                pass
+        expanded = _expand_rule_candidate(root)
+        for child in expanded:
+            if child != root:
+                sig_parts.append(_stat_sig(child))
+                if child.is_symlink():
+                    try:
+                        sig_parts.append(_stat_sig(child.resolve().parent))
+                    except OSError:
+                        pass
+            candidates.append(child)
+    stat_sig = tuple(sig_parts)
+
+    with _RULES_CACHE_LOCK:
+        hit = _RULES_CACHE.get(cache_key)
+        if hit is not None and hit[0] == stat_sig:
+            return list(hit[1])
 
     seen_realpaths: set[Path] = set()
     entries: list[str] = []
@@ -343,7 +439,12 @@ def load_trusted_user_rules(
         label = _display_path(cand, home)
         entries.append(f"[source: {label}]\n{content}")
 
-    return normalize_trusted_rules(entries, max_file_chars=max_file_chars, max_total_chars=budget)
+    normalized = normalize_trusted_rules(entries, max_file_chars=max_file_chars, max_total_chars=budget)
+    with _RULES_CACHE_LOCK:
+        if len(_RULES_CACHE) > 64:
+            _RULES_CACHE.clear()
+        _RULES_CACHE[cache_key] = (stat_sig, list(normalized))
+    return normalized
 
 
 def load_server_trusted_rules(

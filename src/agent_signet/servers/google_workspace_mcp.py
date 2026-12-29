@@ -30,6 +30,10 @@ import urllib.request
 import uuid
 from typing import Any
 
+from agent_signet.http_pool import HTTPConnectionPool
+
+_HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
+
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
 DOCS_API = "https://docs.googleapis.com/v1"
@@ -132,7 +136,8 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "drive_create_upload_session",
             "description": (
-                "Start a Google Drive resumable upload session for any local file (video, image, PDF, archive, etc.). "
+                "Start a Google Drive resumable upload session for any local file (video, image, PDF, ZIP/archive, etc., "
+                "including large email attachments to share via link). "
                 "Returns a single-file, credential-free `upload_url` so the caller can stream the file directly via "
                 "HTTP PUT (`curl -X PUT -H 'Content-Type: <mime_type>' --upload-file <path> <upload_url>`) without exposing OAuth tokens."
             ),
@@ -173,7 +178,11 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         "drive",
         {
             "name": "drive_share_file",
-            "description": "Share a Google Drive file or folder (e.g. anyone with link or specific email) and return its shareable webViewLink.",
+            "description": (
+                "Share a Google Drive file or folder (e.g. anyone with link or specific email) and return its shareable "
+                "webViewLink and direct webContentLink download/media delivery URL (note: for short-lived Hub-signed "
+                "private downloads without making a file public, use drive_create_download_session)."
+            ),
             "annotations": {"readOnlyHint": False},
             "inputSchema": {
                 "type": "object",
@@ -512,10 +521,15 @@ def _google_request(
         data = json.dumps(body).encode("utf-8")
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(clean_url, data=data, headers=headers, method=method.upper())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-        return int(resp.status), resp_headers, resp.read()
+    resp = _HTTP_POOL.request(
+        clean_url,
+        method=method.upper(),
+        headers=headers,
+        body=data,
+        timeout=timeout,
+    )
+    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+    return int(resp.status), resp_headers, resp.body
 
 
 def _google_json(

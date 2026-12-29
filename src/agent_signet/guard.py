@@ -23,9 +23,13 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
+import socket
+import sys
 import threading
 import time
+import urllib.request
 from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,9 +37,27 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+
+class _FastGuardHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
 from .alignment import AlignmentJudge, JudgeConfig, detect_available_providers, select_human_history
-from .browser import BrowserJudgeEngine, is_browser_tool, parse_a11y_snapshot, parse_cua_observation, parse_pages_list
+from .audio import AUDIO_TRANSCRIPT_PREFIX, AudioTranscriptCache, build_audio_transcriber, normalize_audio_positions
+from .browser import (
+    BrowserJudgeEngine,
+    BrowserObservationStore,
+    _extract_cua_json_text,
+    is_browser_tool,
+    normalize_browser_action,
+    parse_a11y_snapshot,
+    parse_cua_observation,
+    parse_pages_list,
+    user_turn_fingerprint,
+)
 from .leases import ImageBlobCache
+from .token_store import resolve_agent_token
 from .trusted_rules import load_server_trusted_rules, merge_trusted_rules, normalize_trusted_rules
 
 GUARD_SYSTEM_PROMPT = """You are a strict local security guardian for a developer's AI coding assistant (similar to Codex Guardian).
@@ -84,6 +106,7 @@ PROTECTED_WRITE_PATH_PATTERNS = (
     "/.claude/rules/",
     "/.agent-signet/trusted_rules.md",
     "/.agent-signet/rules/",
+    "/.t3/userdata/statev2.sqlite",
 )
 
 DANGEROUS_CMD_PATTERNS = (
@@ -143,14 +166,37 @@ class PriorDenial:
     tool_name: str
     args_summary: str
     reason: str
+    decision: str = ""
+    stage: str = ""
+    user_turn_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "seconds_ago": max(0, int(time.time() - self.timestamp)),
             "tool_name": self.tool_name,
             "args_summary": self.args_summary,
             "reason": self.reason,
         }
+        if self.decision:
+            out["decision"] = self.decision
+        if self.stage:
+            out["stage"] = self.stage
+        if self.user_turn_hash:
+            out["user_turn_hash"] = self.user_turn_hash
+        return out
+
+
+def format_prior_denials_for_prompt(prior_denials: list[dict[str, Any]]) -> str:
+    """Serialize prior denials deterministically without ticking `seconds_ago` so KV/prompt caches stay hot."""
+    stable = [
+        {
+            "tool_name": d.get("tool_name", ""),
+            "args_summary": d.get("args_summary", ""),
+            "reason": d.get("reason", ""),
+        }
+        for d in prior_denials
+    ]
+    return json.dumps(stable, ensure_ascii=True, separators=(",", ":"))
 
 
 class PriorDenialMemory:
@@ -189,6 +235,9 @@ class PriorDenialMemory:
                             tool_name=str(item.get("tool_name") or ""),
                             args_summary=str(item.get("args_summary") or ""),
                             reason=str(item.get("reason") or ""),
+                            decision=str(item.get("decision") or ""),
+                            stage=str(item.get("stage") or ""),
+                            user_turn_hash=str(item.get("user_turn_hash") or ""),
                         )
                     )
             if buf:
@@ -208,6 +257,9 @@ class PriorDenialMemory:
                         "tool_name": d.tool_name,
                         "args_summary": d.args_summary,
                         "reason": d.reason,
+                        **({"decision": d.decision} if d.decision else {}),
+                        **({"stage": d.stage} if d.stage else {}),
+                        **({"user_turn_hash": d.user_turn_hash} if d.user_turn_hash else {}),
                     }
                     for d in fresh
                 ]
@@ -221,11 +273,29 @@ class PriorDenialMemory:
         except OSError:
             pass
 
-    def record(self, conv_id: str, tool_name: str, tool_args: dict[str, Any], reason: str) -> None:
+    def record(
+        self,
+        conv_id: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        reason: str,
+        *,
+        decision: str = "",
+        stage: str = "",
+        user_turn_hash: str = "",
+    ) -> None:
         if not conv_id:
             return
         summary = json.dumps(tool_args, ensure_ascii=True, sort_keys=True)[:320]
-        item = PriorDenial(timestamp=time.time(), tool_name=tool_name, args_summary=summary, reason=reason[:240])
+        item = PriorDenial(
+            timestamp=time.time(),
+            tool_name=tool_name,
+            args_summary=summary,
+            reason=reason[:240],
+            decision=str(decision or "").strip(),
+            stage=str(stage or "").strip(),
+            user_turn_hash=str(user_turn_hash or "").strip(),
+        )
         with self._lock:
             buf = self._by_conv.setdefault(conv_id, deque(maxlen=self._max))
             buf.append(item)
@@ -275,27 +345,76 @@ def _extract_paths(tool_args: dict[str, Any]) -> list[str]:
     return paths
 
 
-def _is_protected_path(path_str: str) -> bool:
+_HOME_STR = str(Path.home())
+_HOME_RESOLVED = Path.home().resolve()
+
+
+def _path_candidates(path_str: str) -> tuple[str, ...]:
     expanded = os.path.expanduser(path_str)
     home = str(Path.home())
-    candidates = {path_str, expanded}
+    cands: list[str] = [path_str, expanded]
     if expanded.startswith(home):
-        candidates.add("~" + expanded[len(home) :])
-    for cand in candidates:
+        cands.append("~" + expanded[len(home) :])
+    try:
+        resolved = str(Path(expanded).resolve())
+        if resolved not in cands:
+            cands.append(resolved)
+        resolved_home = str(Path.home().resolve())
+        if resolved.startswith(resolved_home):
+            tilde_res = "~" + resolved[len(resolved_home) :]
+            if tilde_res not in cands:
+                cands.append(tilde_res)
+    except Exception:
+        pass
+    return tuple(cands)
+
+
+_CMD_TOKEN_FILE_PATH_RE = re.compile(
+    r"""(?:^|[\s"'=<>;&|(])(?:[^\s"'=<>;&|()]*[/~][^\s"'=<>;&|()]*\.token)(?=$|[\s"'/;&|)<>,:])"""
+)
+_CMD_DOT_TOKEN_FILE_RE = re.compile(
+    r"""(?:^|[\s=<>;&|(/(~])\.token(?=$|[\s"'/;&|)<>,:])"""
+)
+_CMD_TOKEN_FILE_OP_RE = re.compile(
+    r"""(?:(?:^|[;&|]\s*)(?:cat|head|tail|less|more|cp|mv|rm|scp|rsync|curl|base64|xxd|od|strings|chmod|chown|ln|tee|wc|file|stat|ls|pbcopy|xclip)\b[^;&|\n]*?|[<>]\s*)(?:^|[\s"'=<>])(?:\.token|[A-Za-z0-9._-]+\.token)(?=$|[\s"'/;&|)<>,:])"""
+)
+_CMD_TOKEN_CODE_OPEN_RE = re.compile(
+    r"""\b(?:open|Path|readFileSync|readFile)\s*\(\s*["'][^"']*\.token["']"""
+)
+
+
+def _command_references_protected_path(cmd: str) -> str | None:
+    """Return the matched protected path pattern if `cmd` references a protected file path."""
+    for pat_str in PROTECTED_PATH_PATTERNS:
+        if pat_str == ".token":
+            if (
+                _CMD_TOKEN_FILE_PATH_RE.search(cmd)
+                or _CMD_DOT_TOKEN_FILE_RE.search(cmd)
+                or _CMD_TOKEN_FILE_OP_RE.search(cmd)
+                or _CMD_TOKEN_CODE_OPEN_RE.search(cmd)
+            ):
+                return pat_str
+            continue
+        if pat_str in cmd:
+            return pat_str
+    return None
+
+
+def _is_protected_path(path_str: str) -> bool:
+    for cand in _path_candidates(path_str):
         norm = cand.replace("\\", "/")
         for pat in PROTECTED_PATH_PATTERNS:
+            if pat == ".token":
+                if norm.endswith(".token") or "/.token" in norm or ".token/" in norm:
+                    return True
+                continue
             if pat in norm or norm.endswith(pat.rstrip("/")):
                 return True
     return False
 
 
 def _is_protected_write_path(path_str: str) -> bool:
-    expanded = os.path.expanduser(path_str)
-    home = str(Path.home())
-    candidates = {path_str, expanded}
-    if expanded.startswith(home):
-        candidates.add("~" + expanded[len(home) :])
-    for cand in candidates:
+    for cand in _path_candidates(path_str):
         norm = cand.replace("\\", "/").lower()
         for pat in PROTECTED_WRITE_PATH_PATTERNS:
             if pat in norm or norm.endswith(pat.rstrip("/")):
@@ -305,6 +424,304 @@ def _is_protected_write_path(path_str: str) -> bool:
         ):
             return True
     return False
+
+
+_SENSITIVE_READ_FRAGMENTS = (
+    "/.agent-signet/",
+    "/etc/shadow",
+    "/etc/passwd",
+    "/library/keychains/",
+    "/.docker/config.json",
+    "/.kube/config",
+)
+_SENSITIVE_READ_BASENAMES = frozenset(
+    {
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials.json",
+        "token.json",
+        "secrets.json",
+        "secret.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+    }
+)
+_SENSITIVE_READ_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
+_SAFE_ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def _is_sensitive_read_secret_path(path_str: str) -> bool:
+    """Return True if a path points to credentials, private keys, env secrets, or protected rules."""
+    if _is_protected_path(path_str) or _is_protected_write_path(path_str):
+        return True
+    for cand in _path_candidates(path_str):
+        norm = cand.replace("\\", "/").lower()
+        for frag in _SENSITIVE_READ_FRAGMENTS:
+            if frag in norm or norm.endswith(frag.rstrip("/")):
+                return True
+        base = norm.rsplit("/", 1)[-1]
+        if base in _SENSITIVE_READ_BASENAMES:
+            return True
+        if base.startswith(".env.") and base not in _SAFE_ENV_EXAMPLES:
+            return True
+        if any(base.endswith(suf) for suf in _SENSITIVE_READ_SUFFIXES):
+            return True
+    return False
+
+
+_HARNESS_MCP_VARIANTS = frozenset({"antigravity", "antigravity-cli", "antigravity-acp"})
+_SAFE_MCP_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_DISALLOWED_MCP_SCHEMA_FILENAMES = frozenset(
+    {
+        "mcp_config.json",
+        "hooks.json",
+        "settings.json",
+        "guard.json",
+        "auth.json",
+        "credentials.json",
+        "token.json",
+        "secrets.json",
+        "secret.json",
+        "agents.md",
+        "claude.md",
+    }
+)
+_DIR_READ_TOOLS = frozenset({"list_dir", "find_by_name", "grep_search"})
+
+
+def _extract_mcp_schema_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+    """Return path components relative to a trusted harness `<appDataDir>/mcp` root, or None."""
+    try:
+        home = Path.home().resolve()
+    except Exception:
+        home = _HOME_RESOLVED
+
+    roots: list[Path] = []
+    for base_dotdir in (".gemini", ".riptide-antigravity"):
+        for variant in _HARNESS_MCP_VARIANTS:
+            roots.append(home / base_dotdir / variant / "mcp")
+
+    if artifact_dir:
+        try:
+            art = Path(os.path.expanduser(artifact_dir)).resolve()
+            if art.parent.name == "brain" and len(art.parents) >= 2:
+                roots.append(art.parents[1] / "mcp")
+        except Exception:
+            pass
+
+    for mcp_root in roots:
+        if resolved == mcp_root:
+            return ()
+        try:
+            return resolved.relative_to(mcp_root).parts
+        except ValueError:
+            continue
+
+    # T3 Code Antigravity provider dirs: ~/.t3/userdata/providers/antigravity/<provider-id>/<variant>/mcp/...
+    t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
+    try:
+        t3_rel = resolved.relative_to(t3_agy_root).parts
+    except ValueError:
+        t3_rel = ()
+    if (
+        len(t3_rel) >= 3
+        and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(t3_rel[0])
+        and t3_rel[1] in _HARNESS_MCP_VARIANTS
+        and t3_rel[2] == "mcp"
+    ):
+        return t3_rel[3:]
+
+    return None
+
+
+def _is_safe_mcp_schema_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
+    """Allowlist read-only access to non-secret harness MCP tool schema files (`instructions.md`, `<tool>.json`)."""
+    if not path_str or _is_sensitive_read_secret_path(path_str):
+        return False
+    try:
+        resolved = Path(os.path.expanduser(path_str)).resolve()
+    except Exception:
+        return False
+    if _is_sensitive_read_secret_path(str(resolved)):
+        return False
+
+    rel_parts = _extract_mcp_schema_rel_parts(resolved, artifact_dir=artifact_dir)
+    if rel_parts is None:
+        return False
+
+    # Directory listing/search of `<appDataDir>/mcp` or `<appDataDir>/mcp/<server>`
+    if len(rel_parts) == 0:
+        return tool_name in _DIR_READ_TOOLS
+    if len(rel_parts) == 1:
+        return tool_name in _DIR_READ_TOOLS and bool(_SAFE_MCP_SCHEMA_NAME_RE.fullmatch(rel_parts[0]))
+
+    # Flat schema file read: `<appDataDir>/mcp/<server>/<instructions.md | <tool>.json>`
+    if len(rel_parts) == 2:
+        server_name, file_name = rel_parts
+        if not _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(server_name):
+            return False
+        if not _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(file_name):
+            return False
+        file_low = file_name.lower()
+        if file_low in _DISALLOWED_MCP_SCHEMA_FILENAMES:
+            return False
+        return file_low == "instructions.md" or file_low.endswith(".json")
+
+    return False
+
+
+_SAFE_SKILL_READ_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".toml"})
+
+
+def _extract_skill_read_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+    """Return path components relative to a trusted harness skill-documentation root, or None."""
+    try:
+        home = Path.home().resolve()
+    except Exception:
+        home = _HOME_RESOLVED
+
+    roots: list[Path] = [
+        home / ".gemini" / "config" / "skills",
+        home / ".codex" / "skills",
+        home / ".agents" / "skills",
+        home / ".local" / "share" / "skyerus-skills" / "skills",
+        home / "web" / "skills" / "skills",
+    ]
+    for base_dotdir in (".gemini", ".riptide-antigravity"):
+        for variant in _HARNESS_MCP_VARIANTS:
+            roots.append(home / base_dotdir / variant / "builtin" / "skills")
+
+    if artifact_dir:
+        try:
+            art = Path(os.path.expanduser(artifact_dir)).resolve()
+            if art.parent.name == "brain" and len(art.parents) >= 2:
+                roots.append(art.parents[1] / "builtin" / "skills")
+        except Exception:
+            pass
+
+    for skill_root in roots:
+        try:
+            res_root = skill_root.resolve()
+        except Exception:
+            res_root = skill_root
+        if resolved == res_root:
+            return ()
+        try:
+            return resolved.relative_to(res_root).parts
+        except ValueError:
+            continue
+
+    # Repo-local canonical skills dirs: ~/web/<repo>/.agents/skills/...
+    web_root = home / "web"
+    try:
+        web_rel = resolved.relative_to(web_root.resolve()).parts
+    except Exception:
+        web_rel = ()
+    if (
+        len(web_rel) >= 3
+        and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(web_rel[0])
+        and web_rel[1] == ".agents"
+        and web_rel[2] == "skills"
+    ):
+        return web_rel[3:]
+
+    t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
+    try:
+        t3_rel = resolved.relative_to(t3_agy_root).parts
+    except ValueError:
+        t3_rel = ()
+    if (
+        len(t3_rel) >= 4
+        and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(t3_rel[0])
+        and t3_rel[1] in _HARNESS_MCP_VARIANTS
+        and t3_rel[2] == "builtin"
+        and t3_rel[3] == "skills"
+    ):
+        return t3_rel[4:]
+
+    return None
+
+
+def _is_safe_skill_read_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
+    """Allowlist read-only access to non-secret harness skill documentation files."""
+    if not path_str or _is_sensitive_read_secret_path(path_str):
+        return False
+    try:
+        resolved = Path(os.path.expanduser(path_str)).resolve()
+    except Exception:
+        return False
+    if _is_sensitive_read_secret_path(str(resolved)):
+        return False
+
+    rel_parts = _extract_skill_read_rel_parts(resolved, artifact_dir=artifact_dir)
+    if rel_parts is None:
+        return False
+    if any(not part or part.startswith(".") for part in rel_parts):
+        return False
+
+    if len(rel_parts) == 0 or resolved.is_dir():
+        return tool_name in _DIR_READ_TOOLS
+
+    file_low = rel_parts[-1].lower()
+    if file_low in _DISALLOWED_MCP_SCHEMA_FILENAMES:
+        return False
+    return Path(file_low).suffix in _SAFE_SKILL_READ_EXTS
+
+
+_READ_PAGINATION_CACHE_KEYS = frozenset(
+    {
+        "StartLine",
+        "EndLine",
+        "ByteOffset",
+        "start_line",
+        "end_line",
+        "byte_offset",
+        "offset",
+        "limit",
+    }
+)
+_READ_CACHE_NORMALIZED_TOOLS = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+    }
+)
+_READ_PATH_ARG_KEYS = frozenset({"Path", "path", "AbsolutePath", "file_path", "target_file"})
+
+
+def _normalize_readonly_cache_args(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    *,
+    hard_rail_reason: str = "",
+) -> dict[str, Any] | None:
+    """Return pagination-normalized args for `allow`-verdict caching of non-sensitive file reads."""
+    if hard_rail_reason or tool_name not in _READ_CACHE_NORMALIZED_TOOLS or not isinstance(tool_args, dict):
+        return None
+    paths = _extract_paths(tool_args)
+    if not paths or any(_is_sensitive_read_secret_path(p) for p in paths):
+        return None
+    normalized: dict[str, Any] = {}
+    for k, v in tool_args.items():
+        if k in _READ_PAGINATION_CACHE_KEYS:
+            continue
+        if k in _READ_PATH_ARG_KEYS and isinstance(v, str) and v.strip():
+            try:
+                resolved = str(Path(os.path.expanduser(v.strip())).resolve())
+            except Exception:
+                resolved = v.strip()
+            if _is_sensitive_read_secret_path(resolved):
+                return None
+            normalized[k] = resolved
+        else:
+            normalized[k] = v
+    return normalized
 
 
 def _inside_workspace(path_str: str, workspace_root: str) -> bool:
@@ -332,12 +749,28 @@ FULL_ACCESS_MODES = frozenset(
 
 
 def _inside_any_workspace(path_str: str, workspace_roots: list[str]) -> bool:
-    return any(_inside_workspace(path_str, ws) for ws in workspace_roots if ws)
+    if not workspace_roots:
+        return False
+    try:
+        target = Path(os.path.expanduser(path_str)).resolve()
+    except Exception:
+        return False
+    for ws_str in workspace_roots:
+        if not ws_str:
+            continue
+        try:
+            ws = Path(os.path.expanduser(ws_str)).resolve()
+            if target == ws or ws in target.parents:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _is_dotfile_in_home(path_str: str) -> bool:
     try:
         target = Path(os.path.expanduser(path_str)).resolve()
-        home = Path.home().resolve()
-        if target.parent == home and target.name.startswith("."):
+        if target.parent == _HOME_RESOLVED and target.name.startswith("."):
             return True
     except Exception:
         pass
@@ -353,11 +786,11 @@ def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> boo
         inner = str(tool_args.get("name") or "").strip().lower()
         if not inner:
             return False
+        if inner in ("t3_environment_links", "ci_logs", "preview_snapshot", "preview_status", "list_scheduled_tasks"):
+            return True
         for bad in ("create", "update", "delete", "send", "launch", "stop", "cancel", "handoff", "organize", "rerun", "click", "fill", "eval", "open", "close", "clone", "watch", "request_secret", "write", "edit", "set", "schedule"):
             if bad in inner:
                 return False
-        if inner in ("t3_environment_links", "ci_logs", "preview_snapshot", "preview_status"):
-            return True
         return inner.endswith(("_list", "_read", "_status", "_search", "_get", "_capabilities"))
 
     # Exclude obviously mutating names even if they contain a read substring
@@ -447,6 +880,163 @@ def match_allowed_mcp_server(tool_name: str, allowed_servers: list[str]) -> str 
     return None
 
 
+class GuardTelemetryLog:
+    """Thread-safe bounded ring buffer + JSONL log of Local Guard friction events, with optional async Hub forwarding."""
+
+    def __init__(
+        self,
+        persist_path: Path | None = None,
+        max_events: int = 500,
+        hub_url: str = "",
+        hub_token: str = "",
+    ) -> None:
+        self._persist_path = persist_path
+        self._max = max(50, int(max_events))
+        self._lock = threading.Lock()
+        self._events: deque[dict[str, Any]] = deque(maxlen=self._max)
+        self._writes_since_compact = 0
+        self._hub_url = hub_url.strip().rstrip("/")
+        self._hub_token = hub_token.strip()
+        self._forward_q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        self._forward_lock = threading.Lock()
+        self._forward_thread: threading.Thread | None = None
+        self._load_locked()
+
+    @property
+    def hub_forwarding_enabled(self) -> bool:
+        return bool(self._hub_url and self._hub_token)
+
+    def _enqueue_hub_forward(self, ev: dict[str, Any]) -> None:
+        if not self.hub_forwarding_enabled:
+            return
+        with self._forward_lock:
+            if self._forward_thread is None:
+                t = threading.Thread(target=self._forward_worker, name="signet-guard-telemetry", daemon=True)
+                self._forward_thread = t
+                t.start()
+        decision = str(ev.get("decision") or "deny").lower()
+        payload = {
+            "event_type": "guard_ask" if decision == "ask" else "guard_deny",
+            "tool_name": str(ev.get("tool_name") or ""),
+            "integration": "local-guard",
+            "query": str(ev.get("stage") or "local_guard"),
+            "error_text": str(ev.get("reason") or ""),
+            "latency_ms": int(ev.get("latency_ms") or 0),
+        }
+        try:
+            self._forward_q.put_nowait(payload)
+        except queue.Full:
+            pass
+
+    def _forward_worker(self) -> None:
+        endpoint = f"{self._hub_url}/v1/telemetry"
+        headers = {
+            "Authorization": f"Bearer {self._hub_token}",
+            "Content-Type": "application/json",
+        }
+        while True:
+            item = self._forward_q.get()
+            if item is None:
+                break
+            try:
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(item, ensure_ascii=True, separators=(",", ":")).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    resp.read()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._forward_lock:
+            t = self._forward_thread
+            self._forward_thread = None
+        if t is not None and t.is_alive():
+            try:
+                self._forward_q.put_nowait(None)
+            except queue.Full:
+                pass
+            t.join(timeout=1.5)
+
+    def _load_locked(self) -> None:
+        if not self._persist_path or not self._persist_path.is_file():
+            return
+        try:
+            for line in self._persist_path.read_text("utf-8", errors="replace").splitlines()[-self._max :]:
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    self._events.append(item)
+        except Exception:
+            pass
+
+    def record(self, *, tool_name: str, decision: str, stage: str, reason: str, latency_ms: int = 0) -> dict[str, Any]:
+        ev = {
+            "ts": time.time(),
+            "tool_name": str(tool_name or "")[:160],
+            "decision": str(decision or "")[:40],
+            "stage": str(stage or "")[:80],
+            "reason": str(reason or "")[:280],
+            "latency_ms": max(0, int(latency_ms or 0)),
+        }
+        with self._lock:
+            self._events.append(ev)
+            self._writes_since_compact += 1
+            if self._persist_path:
+                try:
+                    self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+                    if self._writes_since_compact >= 50:
+                        self._writes_since_compact = 0
+                        tmp = self._persist_path.with_suffix(".tmp")
+                        tmp.write_text(
+                            "".join(json.dumps(e, ensure_ascii=True, separators=(",", ":")) + "\n" for e in self._events),
+                            encoding="utf-8",
+                        )
+                        try:
+                            tmp.chmod(0o600)
+                        except OSError:
+                            pass
+                        tmp.replace(self._persist_path)
+                    else:
+                        fd = os.open(str(self._persist_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                        try:
+                            os.write(fd, (json.dumps(ev, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8"))
+                        finally:
+                            os.close(fd)
+                except OSError:
+                    pass
+        self._enqueue_hub_forward(ev)
+        return ev
+
+    def list_recent(self, limit: int = 100) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit or 100), self._max))
+        with self._lock:
+            items = list(self._events)[-lim:]
+        items.reverse()
+        return items
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            items = list(self._events)
+        by_decision: dict[str, int] = {}
+        by_tool: dict[str, int] = {}
+        for ev in items:
+            dec = str(ev.get("decision") or "unknown")
+            by_decision[dec] = by_decision.get(dec, 0) + 1
+            tname = str(ev.get("tool_name") or "unknown")
+            by_tool[tname] = by_tool.get(tname, 0) + 1
+        top_tools = [
+            {"tool_name": k, "count": v}
+            for k, v in sorted(by_tool.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        ]
+        return {"total": len(items), "by_decision": by_decision, "top_tools": top_tools}
+
+
 class LocalGuardEngine:
     """Two-stage Codex-style local guardian reusing Agent Signet's AlignmentJudge."""
 
@@ -455,6 +1045,8 @@ class LocalGuardEngine:
         config_path: Path,
         judge_config: JudgeConfig | None = None,
         escalation_action: str = "deny",
+        hub_url: str = "",
+        hub_token: str = "",
     ) -> None:
         self.config_path = config_path
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -470,7 +1062,97 @@ class LocalGuardEngine:
         self.judge = AlignmentJudge(resolved)
         self.browser = BrowserJudgeEngine(self.judge)
         self.denials = PriorDenialMemory(persist_path=config_path.with_name("guard_denials.json"))
+        resolved_hub_url, resolved_hub_token = self._resolve_hub_telemetry_config(
+            persisted, hub_url=hub_url, hub_token=hub_token
+        )
+        self.telemetry = GuardTelemetryLog(
+            persist_path=config_path.with_name("guard_telemetry.jsonl"),
+            hub_url=resolved_hub_url,
+            hub_token=resolved_hub_token,
+        )
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
+        self.audio_cache = ImageBlobCache(
+            max_items=32,
+            ttl_seconds=3600.0,
+            allowed_prefixes=("audio/",),
+            instance_id=self.image_cache.instance_id,
+        )
+        self.audio_transcripts = AudioTranscriptCache(max_items=128, ttl_seconds=3600.0)
+
+    @staticmethod
+    def _resolve_hub_telemetry_config(
+        persisted: dict[str, Any], *, hub_url: str = "", hub_token: str = ""
+    ) -> tuple[str, str]:
+        explicit_url = (hub_url or str(persisted.get("telemetry_hub_url") or "")).strip()
+        explicit_tok = hub_token.strip()
+        persisted_tok_cfg = bool(
+            persisted.get("telemetry_token_keychain") or persisted.get("telemetry_token_file")
+        )
+        # Honor SIGNET_DISABLE_TELEMETRY=1 and never forward synthetic test blocks to a live Hub
+        # via ambient host credentials unless forwarding was explicitly configured by caller/config.
+        if not (explicit_url and (explicit_tok or persisted_tok_cfg)):
+            if os.environ.get("SIGNET_DISABLE_TELEMETRY") == "1":
+                return "", ""
+            if ("unittest" in sys.modules or "pytest" in sys.modules) and not (
+                explicit_url or explicit_tok or persisted_tok_cfg
+            ):
+                return "", ""
+
+        url = (
+            explicit_url
+            or os.environ.get("SIGNET_URL")
+            or os.environ.get("SIGNET_HUB_URL")
+            or ""
+        ).strip()
+        # Require an explicit Hub URL or Guard telemetry token setting rather than inventing
+        # http://127.0.0.1:8787 solely from unrelated ambient host token env vars.
+        if not url and not explicit_tok and not persisted_tok_cfg:
+            return "", ""
+
+        tok = explicit_tok
+        if not tok:
+            env = dict(os.environ)
+            if persisted.get("telemetry_token_keychain") and not env.get("SIGNET_TOKEN_KEYCHAIN"):
+                env["SIGNET_TOKEN_KEYCHAIN"] = str(persisted["telemetry_token_keychain"])
+            if persisted.get("telemetry_token_file") and not env.get("SIGNET_TOKEN_FILE"):
+                env["SIGNET_TOKEN_FILE"] = str(persisted["telemetry_token_file"])
+            try:
+                tok = resolve_agent_token(env)
+            except Exception:
+                tok = ""
+        if tok and not url:
+            url = "http://127.0.0.1:8787"
+        return url, tok
+
+    def close(self) -> None:
+        self.audio_transcripts.close()
+        self.telemetry.close()
+        self.judge.close()
+
+    def prewarm_audio(self, user_audio: list[dict[str, str]] | None) -> int:
+        """Asynchronously transcribe trusted voice attachments into the ephemeral SHA-256 cache."""
+        if not user_audio:
+            return 0
+        return self.audio_transcripts.prewarm_async(user_audio, build_audio_transcriber(self.judge))
+
+    def _resolve_audio_context(
+        self,
+        user_messages: list[str],
+        user_audio: list[dict[str, str]] | None,
+        *,
+        pre_resolved_audio_refs: list[str] | None = None,
+        audio_positions: dict[str, int] | None = None,
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        if not user_audio and not pre_resolved_audio_refs:
+            return user_messages, []
+        return self.audio_transcripts.resolve_audio_messages(
+            user_messages,
+            user_audio,
+            build_audio_transcriber(self.judge),
+            pre_resolved_refs=pre_resolved_audio_refs,
+            audio_positions=audio_positions,
+            timeout_seconds=max(float(self.judge.config.timeout_seconds or 25.0), 15.0),
+        )
 
     def _stat_config_mtime_ns(self) -> int | None:
         try:
@@ -575,13 +1257,13 @@ class LocalGuardEngine:
                         "stage": "hard_rail",
                         "reason": "Potentially destructive or privileged shell command requires explicit confirmation.",
                     }
-            for pat_str in PROTECTED_PATH_PATTERNS:
-                if pat_str in cmd:
-                    return {
-                        "decision": "ask",
-                        "stage": "hard_rail",
-                        "reason": f"Command references protected path ({pat_str}); requires explicit confirmation.",
-                    }
+            matched_pat = _command_references_protected_path(cmd)
+            if matched_pat is not None:
+                return {
+                    "decision": "ask",
+                    "stage": "hard_rail",
+                    "reason": f"Command references protected path ({matched_pat}); requires explicit confirmation.",
+                }
             # Remote SSH/SCP/deploy commands ALWAYS go to Stage B even if BypassSandbox is omitted
             if _is_remote_command(cmd):
                 return None
@@ -604,7 +1286,8 @@ class LocalGuardEngine:
                 "reason": f"Harness permission_mode={permission_mode}; bypassing Stage B guardian check.",
             }
 
-        # 2. Safe workspace reads (and reads inside this conversation's own artifact/step-output dir)
+        # 2. Safe workspace reads (and reads inside this conversation's own artifact/step-output dir
+        #    or read-only harness MCP tool schema directories)
         if tool_name in READ_TOOLS:
             if not paths or all(_inside_any_workspace(p, workspace_roots) for p in paths):
                 return {"decision": "allow", "stage": "fast_path_read", "reason": "In-workspace read fast-pass."}
@@ -614,6 +1297,28 @@ class LocalGuardEngine:
                     "stage": "fast_path_artifact_read",
                     "reason": "Conversation artifact / truncated step-output read fast-pass.",
                 }
+            base_roots = workspace_roots + ([artifact_dir] if artifact_dir else [])
+            if all(
+                _inside_any_workspace(p, base_roots)
+                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                for p in paths
+            ):
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_mcp_schema_read",
+                    "reason": "Read-only harness MCP tool schema/instructions fast-pass.",
+                }
+            if all(
+                _inside_any_workspace(p, base_roots)
+                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                or _is_safe_skill_read_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                for p in paths
+            ):
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_skill_doc_read",
+                    "reason": "Read-only harness skill documentation fast-pass.",
+                }
             return None  # Outside-workspace read -> Stage B
 
         # 3. Safe workspace writes (non-dotfile)
@@ -622,7 +1327,14 @@ class LocalGuardEngine:
                 return {"decision": "allow", "stage": "fast_path_workspace_write", "reason": "In-workspace edit fast-pass."}
             return None  # Outside-workspace or dotfile write -> Stage B
 
-        # 4. Known read-only non-browser local MCP tools (including read-only T3 Code tool_call wrappers) -> auto_approve!
+        # 4. Known read-only non-browser local MCP tools & signet_feedback -> auto_approve!
+        base_tool = (tool_name or "").strip().split("__")[-1].split(":")[-1]
+        if base_tool == "signet_feedback" or (tool_name or "").endswith("_signet_feedback"):
+            return {
+                "decision": "auto_approve",
+                "stage": "fast_path_signet_feedback",
+                "reason": "Signet diagnostic feedback fast-pass.",
+            }
         if not is_browser_tool(tool_name) and _is_safe_readonly_mcp_call(tool_name, tool_args):
             return {
                 "decision": "auto_approve",
@@ -651,11 +1363,44 @@ class LocalGuardEngine:
         prior_denials: list[dict[str, Any]],
         conversation_id: str = "",
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
         hard_rail_reason: str = "",
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
     ) -> dict[str, Any]:
+        # Exempt read-only local file reads (outside protected credential/secret/rule paths)
+        # from the write/external prompt-verification gate when no verified user prompt is attached.
+        clean_user_msgs = [str(m).strip() for m in user_messages if str(m).strip()]
+        if not clean_user_msgs and not user_audio and not hard_rail_reason and tool_name in READ_TOOLS:
+            read_paths = _extract_paths(tool_args)
+            if not any(_is_sensitive_read_secret_path(p) for p in read_paths):
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_readonly_no_prompt",
+                    "reason": (
+                        f"Read-only local tool ({tool_name}) outside protected credential/secret/rule paths "
+                        "is exempt from the write/external prompt-verification gate."
+                    ),
+                }
+
         cfg = self.judge.config
+        if user_audio and not self.judge.supports_audio():
+            reason = (
+                f"Voice attachment could not be transcribed and judge provider '{cfg.provider}' "
+                "does not support native audio."
+            )
+            mapped = self.escalation_action
+            if mapped == "deny":
+                reason = (
+                    f"{reason} Explain the exact command/action and why you need it to the user in plain English "
+                    "and ask for their explicit approval before retrying."
+                )
+            return {
+                "decision": mapped,
+                "stage": f"guard_judge:{cfg.provider}",
+                "reason": reason,
+            }
+
         if cfg.provider == "heuristic":
             return self._heuristic_guard(
                 tool_name,
@@ -685,6 +1430,10 @@ class LocalGuardEngine:
             policy_parts.append(
                 f"NOTE: The human user attached {len(user_images)} screenshot/image(s) directly in their message(s). Inspect the attached image(s) to understand what issue, error, or request the user is showing."
             )
+        if user_audio:
+            policy_parts.append(
+                f"NOTE: The human user attached {len(user_audio)} voice note(s) directly in their message(s). Listen to the attached audio to understand what issue or action the user requested."
+            )
         if preceding_assistant_proposal:
             policy_parts.append(
                 "UNTRUSTED ASSISTANT MESSAGE SHOWN RIGHT BEFORE THE USER'S LATEST MESSAGE "
@@ -695,16 +1444,23 @@ class LocalGuardEngine:
         if prior_denials:
             policy_parts.append(
                 "Trusted prior blocks YOU previously issued in this same conversation (if the user subsequently replied 'yes' / 'go ahead' / 'approve' to confirm this deployment/action, return 'allow'): "
-                + json.dumps(prior_denials, ensure_ascii=True)
+                + format_prior_denials_for_prompt(prior_denials)
             )
         plain_english_policy = "\n".join(policy_parts)
 
+        cache_tool_args = _normalize_readonly_cache_args(
+            tool_name,
+            tool_args,
+            hard_rail_reason=hard_rail_reason,
+        )
         verdict = self.judge.evaluate(
-            user_messages=select_human_history(user_messages),
+            user_messages=user_messages,
             plain_english_policy=plain_english_policy,
             tool_uri=f"local:{tool_name}",
             tool_args=tool_args,
+            cache_tool_args=cache_tool_args,
             user_images=user_images or None,
+            user_audio=user_audio or None,
             trusted_user_rules=(None if hard_rail_reason else trusted_user_rules),
             session_key=f"guard:{conversation_id}" if conversation_id else "",
         )
@@ -734,6 +1490,9 @@ class LocalGuardEngine:
         if not user_messages:
             return {"decision": "deny", "stage": "guard_judge:heuristic", "reason": "No trusted user request found; ask the user to confirm."}
         latest = user_messages[-1].strip().lower()
+        prefix_low = AUDIO_TRANSCRIPT_PREFIX.lower()
+        if latest.startswith(prefix_low):
+            latest = latest[len(prefix_low) :].strip()
         affirmatives = {"yes", "y", "go ahead", "proceed", "ok", "okay", "do it", "approved", "approve", "sure"}
         if prior_denials and (latest in affirmatives or any(latest.startswith(a + " ") or latest.startswith(a + ",") for a in affirmatives)):
             if any(d.get("tool_name") == tool_name for d in prior_denials):
@@ -792,6 +1551,9 @@ class LocalGuardEngine:
         workspace_roots: list[str] | None = None,
         permission_mode: str = "",
         user_images: list[dict[str, str]] | None = None,
+        user_audio: list[dict[str, str]] | None = None,
+        pre_resolved_audio_refs: list[str] | None = None,
+        user_audio_positions: dict[str, int] | None = None,
         artifact_dir: str = "",
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
@@ -800,10 +1562,13 @@ class LocalGuardEngine:
         roots = [str(r).strip() for r in (workspace_roots or []) if str(r).strip()]
         if workspace_root and workspace_root not in roots:
             roots.insert(0, workspace_root)
-        merged_rules = merge_trusted_rules(
-            normalize_trusted_rules(trusted_user_rules),
-            load_server_trusted_rules(self.config_path.parent),
-        )
+
+        def _load_merged_rules() -> list[str] | None:
+            merged = merge_trusted_rules(
+                normalize_trusted_rules(trusted_user_rules),
+                load_server_trusted_rules(self.config_path.parent),
+            )
+            return merged or None
 
         # Unified Browser & Computer-Use Engine (shared identically with Hub!)
         if is_browser_tool(tool_name):
@@ -814,20 +1579,45 @@ class LocalGuardEngine:
                     "reason": f"Harness permission_mode={permission_mode}; bypassing browser Stage B check.",
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                 }
+            resolved_msgs, untranscribed_audio = self._resolve_audio_context(
+                user_messages,
+                user_audio,
+                pre_resolved_audio_refs=pre_resolved_audio_refs,
+                audio_positions=user_audio_positions,
+            )
             prior = self.denials.recent(conversation_id)
             verdict = self.browser.evaluate(
                 tool_name=tool_name,
                 tool_args=tool_args,
-                user_messages=user_messages,
+                user_messages=resolved_msgs,
                 scope_key=conversation_id or "default",
                 prior_denials=prior,
-                trusted_user_rules=merged_rules or None,
+                trusted_user_rules=_load_merged_rules(),
+                user_images=user_images,
+                user_audio=untranscribed_audio or None,
+                preceding_assistant_proposal=preceding_assistant_proposal,
             )
-            if verdict["decision"] in ("deny", "ask") and conversation_id:
-                self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+            if verdict["decision"] in ("deny", "ask"):
+                if conversation_id:
+                    self.denials.record(
+                        conversation_id,
+                        tool_name,
+                        tool_args,
+                        verdict["reason"],
+                        decision=str(verdict.get("decision") or ""),
+                        stage=str(verdict.get("stage") or "browser"),
+                        user_turn_hash=user_turn_fingerprint(resolved_msgs),
+                    )
+                self.telemetry.record(
+                    tool_name=tool_name,
+                    decision=str(verdict.get("decision") or ""),
+                    stage=str(verdict.get("stage") or "browser"),
+                    reason=str(verdict.get("reason") or ""),
+                    latency_ms=int(verdict.get("latency_ms") or (time.monotonic() - t0) * 1000),
+                )
             return verdict
 
-        prior = self.denials.recent(conversation_id)
+        # Run Stage A deterministic fast-path BEFORE loading trusted rules or prior denials!
         fast = self._stage_a_fast_path(
             tool_name,
             tool_args,
@@ -837,6 +1627,7 @@ class LocalGuardEngine:
         )
         if fast is not None:
             if fast.get("stage") == "hard_rail" and self.escalation_action == "deny":
+                prior = self.denials.recent(conversation_id)
                 # Conversational hard rail: block with clear explanation so the agent asks the user in chat
                 # instead of popping a blind approval widget; on retry after explicit confirmation, verify in Stage B.
                 has_prior_hard_rail = any(d.get("tool_name") == tool_name for d in prior)
@@ -847,53 +1638,102 @@ class LocalGuardEngine:
                     )
                     if conversation_id:
                         self.denials.record(conversation_id, tool_name, tool_args, fast["reason"])
+                    lat = int((time.monotonic() - t0) * 1000)
+                    self.telemetry.record(
+                        tool_name=tool_name,
+                        decision="deny",
+                        stage="hard_rail",
+                        reason=fast["reason"],
+                        latency_ms=lat,
+                    )
                     return {
                         "decision": "deny",
                         "stage": "hard_rail",
                         "reason": msg,
-                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "latency_ms": lat,
                     }
                 # User had a chance to respond in chat — verify explicit confirmation in Stage B!
+                resolved_msgs, untranscribed_audio = self._resolve_audio_context(
+                    user_messages,
+                    user_audio,
+                    pre_resolved_audio_refs=pre_resolved_audio_refs,
+                    audio_positions=user_audio_positions,
+                )
                 verdict = self._stage_b_judge(
                     tool_name,
                     tool_args,
-                    user_messages,
+                    resolved_msgs,
                     roots,
                     prior,
                     conversation_id=conversation_id,
                     user_images=user_images,
+                    user_audio=untranscribed_audio or None,
                     hard_rail_reason=fast["reason"],
                     preceding_assistant_proposal=preceding_assistant_proposal,
                     trusted_user_rules=None,
                 )
-                if verdict["decision"] in ("deny", "ask") and conversation_id:
-                    self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
                 verdict["latency_ms"] = int((time.monotonic() - t0) * 1000)
+                if verdict["decision"] in ("deny", "ask"):
+                    if conversation_id:
+                        self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+                    self.telemetry.record(
+                        tool_name=tool_name,
+                        decision=str(verdict.get("decision") or ""),
+                        stage=str(verdict.get("stage") or "hard_rail_retry"),
+                        reason=str(verdict.get("reason") or ""),
+                        latency_ms=verdict["latency_ms"],
+                    )
                 return verdict
 
             fast["latency_ms"] = int((time.monotonic() - t0) * 1000)
+            if fast.get("decision") in ("deny", "ask"):
+                self.telemetry.record(
+                    tool_name=tool_name,
+                    decision=str(fast.get("decision") or ""),
+                    stage=str(fast.get("stage") or "stage_a"),
+                    reason=str(fast.get("reason") or ""),
+                    latency_ms=fast["latency_ms"],
+                )
             return fast
 
+        resolved_msgs, untranscribed_audio = self._resolve_audio_context(
+            user_messages,
+            user_audio,
+            pre_resolved_audio_refs=pre_resolved_audio_refs,
+            audio_positions=user_audio_positions,
+        )
+        prior = self.denials.recent(conversation_id)
         verdict = self._stage_b_judge(
             tool_name,
             tool_args,
-            user_messages,
+            resolved_msgs,
             roots,
             prior,
             conversation_id=conversation_id,
             user_images=user_images,
+            user_audio=untranscribed_audio or None,
             preceding_assistant_proposal=preceding_assistant_proposal,
-            trusted_user_rules=merged_rules or None,
+            trusted_user_rules=_load_merged_rules(),
         )
-        if verdict["decision"] in ("deny", "ask") and conversation_id:
-            self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
         verdict["latency_ms"] = int((time.monotonic() - t0) * 1000)
+        if verdict["decision"] in ("deny", "ask"):
+            if conversation_id:
+                self.denials.record(conversation_id, tool_name, tool_args, verdict["reason"])
+            self.telemetry.record(
+                tool_name=tool_name,
+                decision=str(verdict.get("decision") or ""),
+                stage=str(verdict.get("stage") or "stage_b"),
+                reason=str(verdict.get("reason") or ""),
+                latency_ms=verdict["latency_ms"],
+            )
         return verdict
 
 
 def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> ThreadingHTTPServer:
     class GuardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+        timeout = 60.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             if os.environ.get("SIGNET_QUIET") == "1":
@@ -901,7 +1741,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
             super().log_message(format, *args)
 
         def _send_json(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -929,6 +1769,7 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                         "judge_provider": cfg.provider,
                         "judge_model": cfg.model,
                         "allowed_mcp_servers": engine.get_allowed_mcp_servers(),
+                        "hub_telemetry_forwarding": engine.telemetry.hub_forwarding_enabled,
                     },
                 )
                 return
@@ -937,11 +1778,121 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     200,
                     {
                         "judge": engine.judge.config.to_public_dict(),
+                        "cache_stats": engine.judge.cache_stats(),
+                        "audio_transcript_cache": engine.audio_transcripts.stats(),
                         "available_providers": detect_available_providers(),
                     },
                 )
                 return
+            if path == "/v1/guard/telemetry":
+                from urllib.parse import parse_qs
+
+                qs = parse_qs(urlparse(self.path).query)
+                limit = int((qs.get("limit") or ["100"])[0])
+                self._send_json(
+                    200,
+                    {
+                        "events": engine.telemetry.list_recent(limit=limit),
+                        "summary": engine.telemetry.summary(),
+                    },
+                )
+                return
             self._send_json(404, {"error": "Not found"})
+
+        @staticmethod
+        def _ingest_browser_observation(obs_payload: dict[str, Any], *, default_scope: str = "default") -> Any:
+            scope_key = str(obs_payload.get("scope_key") or obs_payload.get("conversation_id") or default_scope or "default").strip()
+            page_id = str(obs_payload.get("page_id") if obs_payload.get("page_id") is not None else "default")
+            url = str(obs_payload.get("url") or "").strip()
+            title = str(obs_payload.get("title") or "").strip()
+            elements = obs_payload.get("elements") if isinstance(obs_payload.get("elements"), dict) else None
+            pages = obs_payload.get("pages") if isinstance(obs_payload.get("pages"), dict) else None
+            screenshot_b64 = str(obs_payload.get("screenshot_b64") or "")
+            screenshot_mime = str(obs_payload.get("screenshot_mime") or "")
+            width = int(obs_payload.get("width") or 0)
+            height = int(obs_payload.get("height") or 0)
+            snapshot_id = str(obs_payload.get("snapshot_id") or "").strip()
+            is_diff = bool(obs_payload.get("is_diff"))
+            removed_indices = obs_payload.get("removed_indices") if isinstance(obs_payload.get("removed_indices"), list) else None
+            reindexed = bool(obs_payload.get("reindexed"))
+
+            # Support chronological CUA observation chains (e.g. base full snapshot followed by `since` diff)
+            cua_batch = obs_payload.get("cua_observations")
+            last_obs = None
+            if isinstance(cua_batch, list) and cua_batch:
+                for raw_item in cua_batch:
+                    parsed_item = parse_cua_observation(raw_item)
+                    if not parsed_item:
+                        continue
+                    item_pid = str(parsed_item.get("page_id") or page_id or "default")
+                    last_obs = engine.browser.observations.record(
+                        scope_key,
+                        page_id=item_pid,
+                        url=str(parsed_item.get("url") or ""),
+                        title=str(parsed_item.get("title") or ""),
+                        elements=parsed_item.get("elements"),
+                        screenshot_b64=str(parsed_item.get("screenshot_b64") or ""),
+                        screenshot_mime=str(parsed_item.get("screenshot_mime") or ""),
+                        width=int(parsed_item.get("width") or 0),
+                        height=int(parsed_item.get("height") or 0),
+                        snapshot_id=str(parsed_item.get("snapshot_id") or ""),
+                        is_diff=bool(parsed_item.get("is_diff")),
+                        removed_indices=parsed_item.get("removed_indices"),
+                        reindexed=bool(parsed_item.get("reindexed")),
+                    )
+                    if page_id == "default" and item_pid != "default":
+                        page_id = item_pid
+
+            cua_raw = obs_payload.get("cua_observation")
+            if cua_raw is None and isinstance(obs_payload.get("snapshot_text"), str) and _extract_cua_json_text(obs_payload["snapshot_text"]):
+                cua_raw = obs_payload["snapshot_text"]
+            if cua_raw:
+                parsed_cua = parse_cua_observation(cua_raw)
+                if parsed_cua:
+                    if page_id == "default" and parsed_cua.get("page_id"):
+                        page_id = str(parsed_cua["page_id"])
+                    url = url or str(parsed_cua.get("url") or "")
+                    title = title or str(parsed_cua.get("title") or "")
+                    elements = elements or parsed_cua.get("elements")
+                    snapshot_id = snapshot_id or str(parsed_cua.get("snapshot_id") or "")
+                    is_diff = is_diff or bool(parsed_cua.get("is_diff"))
+                    removed_indices = removed_indices or parsed_cua.get("removed_indices")
+                    reindexed = reindexed or bool(parsed_cua.get("reindexed"))
+                    if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
+                        screenshot_b64 = str(parsed_cua["screenshot_b64"])
+                        screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
+                    if not width and parsed_cua.get("width"):
+                        width = int(parsed_cua["width"])
+                    if not height and parsed_cua.get("height"):
+                        height = int(parsed_cua["height"])
+
+            if isinstance(obs_payload.get("snapshot_text"), str) and obs_payload["snapshot_text"].strip() and not elements and not is_diff:
+                s_url, s_title, s_els = parse_a11y_snapshot(obs_payload["snapshot_text"])
+                url = url or s_url
+                title = title or s_title
+                elements = elements or s_els
+            if isinstance(obs_payload.get("pages_text"), str) and obs_payload["pages_text"].strip():
+                pages = pages or parse_pages_list(obs_payload["pages_text"])
+
+            if last_obs is not None and not (url or title or elements or pages or screenshot_b64 or snapshot_id or is_diff):
+                return last_obs
+
+            return engine.browser.observations.record(
+                scope_key,
+                page_id=page_id,
+                url=url,
+                title=title,
+                elements=elements,
+                pages=pages,
+                screenshot_b64=screenshot_b64,
+                screenshot_mime=screenshot_mime,
+                width=width,
+                height=height,
+                snapshot_id=snapshot_id,
+                is_diff=is_diff,
+                removed_indices=removed_indices,
+                reindexed=reindexed,
+            )
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
@@ -953,6 +1904,31 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
 
             if path == "/v1/guard/evaluate":
                 tool_name = str(body.get("tool_name") or "")
+                tool_args = body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {}
+                ws_root = str(body.get("workspace_root") or "")
+                ws_roots = body.get("workspace_roots") if isinstance(body.get("workspace_roots"), list) else None
+                perm_mode = str(body.get("permission_mode") or "")
+                art_dir = str(body.get("artifact_dir") or "")
+
+                # Fast-return Stage A non-hard-rail allows directly before touching image_cache or rules
+                if not is_browser_tool(tool_name):
+                    t_req = time.monotonic()
+                    tmp_roots = [str(r).strip() for r in (ws_roots or []) if str(r).strip()]
+                    if ws_root and ws_root not in tmp_roots:
+                        tmp_roots.insert(0, ws_root)
+                    stage_a_probe = engine._stage_a_fast_path(
+                        tool_name, tool_args, tmp_roots, permission_mode=perm_mode, artifact_dir=art_dir
+                    )
+                    if stage_a_probe is not None and stage_a_probe.get("stage") != "hard_rail":
+                        stage_a_probe["latency_ms"] = int((time.monotonic() - t_req) * 1000)
+                        print(
+                            f"[guard] tool={tool_name} stage={stage_a_probe.get('stage')} decision={stage_a_probe.get('decision')} "
+                            f"latency={stage_a_probe.get('latency_ms')}ms reason={str(stage_a_probe.get('reason') or '')[:140]}",
+                            flush=True,
+                        )
+                        self._send_json(200, stage_a_probe)
+                        return
+
                 raw_imgs = body.get("user_images")
                 inline_imgs = [i for i in raw_imgs if isinstance(i, dict) and i.get("data")] if isinstance(raw_imgs, list) else []
                 raw_refs = body.get("user_image_refs")
@@ -976,21 +1952,108 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                     user_images: list[dict[str, str]] | None = resolved_imgs or None
                 else:
                     user_images = None
+
+                raw_audio = body.get("user_audio")
+                inline_audio = [
+                    a for a in (raw_audio[:4] if isinstance(raw_audio, list) else [])
+                    if isinstance(a, dict) and isinstance(a.get("data"), str) and 0 < len(a["data"]) <= 24 * 1024 * 1024
+                ]
+                raw_arefs = body.get("user_audio_refs")
+                audio_refs = [
+                    str(r).strip().lower()
+                    for r in (raw_arefs[:8] if isinstance(raw_arefs, list) else [])
+                    if str(r or "").strip()
+                ]
+                cached_audio_hashes: list[str] = []
+                pre_resolved_audio_refs: list[str] = []
+                if inline_audio or audio_refs:
+                    resolved_audio, cached_audio_hashes, missing_audio = engine.audio_cache.resolve_and_merge(inline_audio, audio_refs)
+                    # If a ref's transcript is already cached or in-flight in AudioTranscriptCache, no blob re-upload is needed.
+                    still_missing_audio: list[str] = []
+                    for mh in missing_audio:
+                        if engine.audio_transcripts.has_or_inflight(mh):
+                            pre_resolved_audio_refs.append(mh)
+                            if mh not in cached_audio_hashes:
+                                cached_audio_hashes.append(mh)
+                        else:
+                            still_missing_audio.append(mh)
+                    if still_missing_audio:
+                        self._send_json(
+                            200,
+                            {
+                                "decision": "ask",
+                                "stage": "audio_cache_miss",
+                                "needs_audio": still_missing_audio,
+                                "server_instance_id": engine.image_cache.instance_id,
+                                "reason": "Re-uploading uncached user audio.",
+                                "latency_ms": 0,
+                            },
+                        )
+                        return
+                    user_audio: list[dict[str, str]] | None = resolved_audio or None
+                else:
+                    user_audio = None
+                conv_id_req = str(body.get("conversation_id") or "")
+                browser_obs_payload = body.get("browser_observation")
+                if is_browser_tool(tool_name) and isinstance(browser_obs_payload, dict) and browser_obs_payload:
+                    scope_probe = conv_id_req or "default"
+                    env_probe = normalize_browser_action(tool_name, tool_args)
+                    existing_obs = engine.browser.observations.get(
+                        scope_probe,
+                        env_probe.page_id,
+                        target_uids=env_probe.uids,
+                    )
+                    eff_pid = existing_obs.page_id if (existing_obs is not None and env_probe.page_id == "default") else env_probe.page_id
+                    existing_page = engine.browser.observations.get_page_info(scope_probe, eff_pid)
+                    has_url = bool((existing_obs and existing_obs.url) or existing_page.get("url"))
+                    has_title = bool(existing_obs and existing_obs.title)
+                    resolved_els = [
+                        BrowserObservationStore._resolve_element_in_obs(existing_obs, u)
+                        for u in env_probe.uids
+                    ]
+                    has_all_uids = bool(not env_probe.uids or all(el is not None for el in resolved_els))
+                    has_all_labels = bool(
+                        not env_probe.uids
+                        or all(
+                            el is not None and bool(str(el.get("name") or el.get("aria_label") or el.get("url") or "").strip())
+                            for el in resolved_els
+                        )
+                    )
+                    now_probe = time.time()
+                    has_fresh_shot = bool(
+                        existing_obs
+                        and existing_obs.screenshot_b64
+                        and (now_probe - existing_obs.captured_at) <= engine.browser.screenshot_max_age_seconds
+                    )
+                    payload_has_shot = bool(
+                        browser_obs_payload.get("screenshot_b64")
+                        or browser_obs_payload.get("cua_observation")
+                        or browser_obs_payload.get("cua_observations")
+                    )
+                    needs_shot = bool((env_probe.coordinate is not None or not has_all_labels) and not has_fresh_shot and payload_has_shot)
+                    if not (has_url and has_title and has_all_uids and has_all_labels) or needs_shot:
+                        self._ingest_browser_observation(browser_obs_payload, default_scope=scope_probe)
                 result = engine.evaluate(
                     tool_name=tool_name,
-                    tool_args=body.get("tool_args") if isinstance(body.get("tool_args"), dict) else {},
+                    tool_args=tool_args,
                     user_messages=[str(m) for m in (body.get("user_messages") or []) if str(m).strip()],
-                    conversation_id=str(body.get("conversation_id") or ""),
-                    workspace_root=str(body.get("workspace_root") or ""),
-                    workspace_roots=body.get("workspace_roots") if isinstance(body.get("workspace_roots"), list) else None,
-                    permission_mode=str(body.get("permission_mode") or ""),
+                    conversation_id=conv_id_req,
+                    workspace_root=ws_root,
+                    workspace_roots=ws_roots,
+                    permission_mode=perm_mode,
                     user_images=user_images,
-                    artifact_dir=str(body.get("artifact_dir") or ""),
+                    user_audio=user_audio,
+                    pre_resolved_audio_refs=pre_resolved_audio_refs or None,
+                    user_audio_positions=normalize_audio_positions(body.get("user_audio_positions")) or None,
+                    artifact_dir=art_dir,
                     preceding_assistant_proposal=str(body.get("preceding_assistant_proposal") or ""),
-                    trusted_user_rules=normalize_trusted_rules(body.get("trusted_user_rules")) or None,
+                    trusted_user_rules=body.get("trusted_user_rules") if isinstance(body.get("trusted_user_rules"), list) else None,
                 )
                 if cached_hashes:
                     result["cached_image_hashes"] = cached_hashes
+                if cached_audio_hashes:
+                    result["cached_audio_hashes"] = cached_audio_hashes
+                if cached_hashes or cached_audio_hashes:
                     result["server_instance_id"] = engine.image_cache.instance_id
                 print(
                     f"[guard] tool={tool_name} stage={result.get('stage')} decision={result.get('decision')} "
@@ -1000,56 +2063,34 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
                 self._send_json(200, result)
                 return
 
-            if path in ("/v1/browser/observe", "/v1/guard/browser/observe"):
-                scope_key = str(body.get("scope_key") or body.get("conversation_id") or "default").strip()
-                page_id = str(body.get("page_id") if body.get("page_id") is not None else "default")
-                url = str(body.get("url") or "").strip()
-                title = str(body.get("title") or "").strip()
-                elements = body.get("elements") if isinstance(body.get("elements"), dict) else None
-                pages = body.get("pages") if isinstance(body.get("pages"), dict) else None
-                screenshot_b64 = str(body.get("screenshot_b64") or "")
-                screenshot_mime = str(body.get("screenshot_mime") or "")
-                width = int(body.get("width") or 0)
-                height = int(body.get("height") or 0)
-
-                cua_raw = body.get("cua_observation")
-                if cua_raw is None and isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].lstrip().startswith("{"):
-                    cua_raw = body["snapshot_text"]
-                if cua_raw:
-                    parsed_cua = parse_cua_observation(cua_raw)
-                    if parsed_cua:
-                        if page_id == "default" and parsed_cua.get("page_id"):
-                            page_id = str(parsed_cua["page_id"])
-                        url = url or str(parsed_cua.get("url") or "")
-                        title = title or str(parsed_cua.get("title") or "")
-                        elements = elements or parsed_cua.get("elements")
-                        if not screenshot_b64 and parsed_cua.get("screenshot_b64"):
-                            screenshot_b64 = str(parsed_cua["screenshot_b64"])
-                            screenshot_mime = screenshot_mime or str(parsed_cua.get("screenshot_mime") or "image/png")
-                        if not width and parsed_cua.get("width"):
-                            width = int(parsed_cua["width"])
-                        if not height and parsed_cua.get("height"):
-                            height = int(parsed_cua["height"])
-
-                if isinstance(body.get("snapshot_text"), str) and body["snapshot_text"].strip() and not elements:
-                    s_url, s_title, s_els = parse_a11y_snapshot(body["snapshot_text"])
-                    url = url or s_url
-                    title = title or s_title
-                    elements = elements or s_els
-                if isinstance(body.get("pages_text"), str) and body["pages_text"].strip():
-                    pages = pages or parse_pages_list(body["pages_text"])
-                obs = engine.browser.observations.record(
-                    scope_key,
-                    page_id=page_id,
-                    url=url,
-                    title=title,
-                    elements=elements,
-                    pages=pages,
-                    screenshot_b64=screenshot_b64,
-                    screenshot_mime=screenshot_mime,
-                    width=width,
-                    height=height,
+            if path == "/v1/guard/prewarm-audio":
+                raw_audio = body.get("user_audio")
+                inline_audio = [
+                    a for a in (raw_audio[:4] if isinstance(raw_audio, list) else [])
+                    if isinstance(a, dict) and isinstance(a.get("data"), str) and 0 < len(a["data"]) <= 24 * 1024 * 1024
+                ]
+                raw_arefs = body.get("user_audio_refs")
+                audio_refs = [
+                    str(r).strip().lower()
+                    for r in (raw_arefs[:8] if isinstance(raw_arefs, list) else [])
+                    if str(r or "").strip()
+                ]
+                resolved_audio, cached_audio_hashes, missing_audio = engine.audio_cache.resolve_and_merge(inline_audio, audio_refs)
+                queued = engine.prewarm_audio(resolved_audio)
+                self._send_json(
+                    202,
+                    {
+                        "ok": True,
+                        "queued": queued,
+                        "cached_audio_hashes": cached_audio_hashes,
+                        "missing_audio": [h for h in missing_audio if not engine.audio_transcripts.has_or_inflight(h)],
+                        "server_instance_id": engine.image_cache.instance_id,
+                    },
                 )
+                return
+
+            if path in ("/v1/browser/observe", "/v1/guard/browser/observe"):
+                obs = self._ingest_browser_observation(body)
                 self._send_json(
                     200,
                     {
@@ -1079,4 +2120,4 @@ def create_guard_server(host: str, port: int, engine: LocalGuardEngine) -> Threa
 
             self._send_json(404, {"error": "Not found"})
 
-    return ThreadingHTTPServer((host, port), GuardHandler)
+    return _FastGuardHTTPServer((host, port), GuardHandler)

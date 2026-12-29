@@ -28,7 +28,21 @@ from .token_store import (
 DEFAULT_DATA_DIR = Path(os.environ.get("SIGNET_DATA_DIR", str(Path.home() / ".agent-signet")))
 
 
+def _raise_nofile_limit(target: int = 4096) -> None:
+    """Best-effort raise of soft RLIMIT_NOFILE (macOS launchd defaults to 256 FDs)."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft < desired:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+    except Exception:
+        pass
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    _raise_nofile_limit()
     data_dir = Path(args.data_dir).expanduser()
     explicit_judge = None
     if args.judge_provider:
@@ -149,6 +163,8 @@ def _cmd_peers(args: argparse.Namespace) -> int:
             auth_token = args.auth_token.strip()
         traits = [t.strip() for t in (args.traits or "").split(",") if t.strip()]
         cfg = json.loads(args.config_json) if args.config_json else {}
+        if getattr(args, "timeout", None) is not None:
+            cfg["timeout"] = float(args.timeout)
         meta = json.loads(args.metadata_json) if args.metadata_json else {}
         payload: dict = {
             "id": args.id,
@@ -357,6 +373,7 @@ def _cmd_create_agent(args: argparse.Namespace) -> int:
             description=args.description or "",
             escalation_mode=args.escalation_mode,
             enforce_lease=not args.no_enforce_lease,
+            assurance_tier=args.assurance_tier,
         )
         if args.store_keychain is not None:
             kc_account = args.store_keychain or args.id
@@ -377,6 +394,22 @@ def _cmd_create_agent(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_set_assurance_tier(args: argparse.Namespace) -> int:
+    ctx = SignetContext(Path(args.data_dir).expanduser())
+    try:
+        updated = ctx.store.update_agent_assurance_tier(args.id, args.tier)
+        if not updated:
+            print(json.dumps({"error": f"Agent not found: {args.id}"}, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps({"agent": updated}, indent=2))
+        return 0
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    finally:
+        ctx.close()
+
+
 def _cmd_export_host_key(args: argparse.Namespace) -> int:
     ctx = SignetContext(Path(args.data_dir).expanduser())
     try:
@@ -391,6 +424,365 @@ def _cmd_export_host_key(args: argparse.Namespace) -> int:
         return 1
     finally:
         ctx.close()
+
+
+def _cmd_pair(args: argparse.Namespace) -> int:
+    """Create a single-use, time-bounded pairing code for an agent to claim its host signing key."""
+    ttl_seconds = int(round(float(args.ttl_hours) * 3600))
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = (args.hub_url or "http://127.0.0.1:8787").rstrip("/")
+    claim: dict | None = None
+    try:
+        res = _admin_http(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{urllib.parse.quote(args.id, safe='')}/pair-host-key",
+            {"ttl_seconds": ttl_seconds},
+        )
+        claim = res.get("claim")
+    except Exception:
+        ctx = SignetContext(data_dir)
+        try:
+            claim = ctx.store.create_host_key_claim(args.id, ttl_seconds=ttl_seconds)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+            return 1
+        finally:
+            ctx.close()
+    if not isinstance(claim, dict):
+        print(json.dumps({"error": "Failed to create pairing claim."}, indent=2), file=sys.stderr)
+        return 1
+    code = str(claim["code"])
+    agent_id = str(claim["agent_id"])
+    out = {
+        **claim,
+        "command_posix": (
+            f"python3 -m agent_signet claim-host-key --code {code} --keychain {agent_id} --hub-url {hub_url} --connect"
+        ),
+        "command_windows": (
+            f"python -m agent_signet claim-host-key --code {code} --keychain {agent_id} --hub-url {hub_url} --connect"
+        ),
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _write_private_key_file(path: Path, key_hex: str) -> None:
+    import subprocess
+
+    target = path.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
+    if target.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink at {target}")
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(key_hex.strip() + "\n")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if os.name != "nt":
+        os.chmod(target, 0o600)
+    else:
+        user = os.environ.get("USERNAME") or ""
+        if user:
+            subprocess.run(
+                ["icacls", str(target), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                capture_output=True,
+                check=False,
+            )
+
+
+def _cmd_claim_host_key(args: argparse.Namespace) -> int:
+    """Claim this agent's host signing key using a single-use pairing code and existing agent token."""
+    hub_url = (args.hub_url or os.environ.get("SIGNET_URL") or "http://127.0.0.1:8787").rstrip("/")
+    kc_account = (args.keychain or "").strip()
+    tok_file = ""
+    token = ""
+    if kc_account:
+        token = resolve_agent_token({**os.environ, "SIGNET_TOKEN_KEYCHAIN": kc_account})
+    elif args.token_file:
+        uri_acct = parse_keychain_uri(args.token_file)
+        if uri_acct is not None:
+            kc_account = uri_acct
+            token = resolve_agent_token({**os.environ, "SIGNET_TOKEN_KEYCHAIN": kc_account})
+        else:
+            tok_file = str(Path(args.token_file).expanduser())
+            token = Path(tok_file).read_text("utf-8").strip()
+    else:
+        token = resolve_agent_token()
+    if not token:
+        print("claim-host-key requires an existing agent bearer token (--keychain, --token-file, or SIGNET_TOKEN).", file=sys.stderr)
+        return 1
+
+    payload = json.dumps({"code": args.code.strip()}).encode("utf-8")
+    req = urllib.request.Request(
+        hub_url + "/v1/host-key/claim",
+        data=payload,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        print(f"Host key claim failed ({exc.code}): {detail}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Could not reach Agent Signet Hub at {hub_url}: {exc}", file=sys.stderr)
+        return 1
+
+    agent_id = str(body.get("agent_id") or kc_account or "agent").strip()
+    key_hex = str(body.get("host_key_hex") or "").strip()
+    if not key_hex:
+        print("Hub returned an empty host key.", file=sys.stderr)
+        return 1
+
+    out_path = Path(args.out).expanduser() if args.out else (Path.home() / ".agent-signet" / "host-keys" / f"{agent_id}.key")
+    _write_private_key_file(out_path, key_hex)
+
+    result: dict = {
+        "claimed": True,
+        "agent_id": agent_id,
+        "assurance_tier": body.get("assurance_tier") or "",
+        "host_key_file": str(out_path),
+    }
+    if args.connect:
+        conn_ns = argparse.Namespace(
+            harness=args.harness,
+            token_file=tok_file,
+            keychain=kc_account,
+            hub_url=hub_url,
+            guard_url=args.guard_url,
+            host_key_file=str(out_path),
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+            gemini_dir=[],
+            escalation_mode=args.escalation_mode,
+            direct=False,
+        )
+        rc = _cmd_connect(conn_ns)
+        if rc != 0:
+            return rc
+        result["connected"] = True
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _admin_http_with_owner_touchid(
+    hub_url: str,
+    data_dir: Path,
+    path: str,
+    payload: dict,
+    *,
+    touchid_bin: str = "",
+    touchid_tag: str = "",
+) -> dict:
+    """POST to an admin endpoint; on HTTP 428 `owner_touchid_required`, sign via native Touch ID and retry once."""
+    import subprocess
+
+    token = os.environ.get("SIGNET_ADMIN_TOKEN", "").strip()
+    if not token:
+        token = (data_dir / "admin.token").read_text("utf-8").strip()
+
+    def _do(body_dict: dict) -> tuple[int, dict]:
+        data = json.dumps(body_dict).encode("utf-8")
+        req = urllib.request.Request(
+            hub_url.rstrip("/") + path,
+            data=data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                return exc.code, json.loads(raw)
+            except Exception:
+                return exc.code, {"error": raw}
+
+    status, body = _do(payload)
+    if status == 428 and body.get("decision") == "owner_touchid_required":
+        tbin = (touchid_bin or os.environ.get("SIGNET_TOUCHID_BIN") or str(Path.home() / ".local" / "bin" / "signet-touchid")).strip()
+        ttag = (touchid_tag or os.environ.get("SIGNET_TOUCHID_TAG") or "io.agent-signet.touchid.laptop").strip()
+        if not tbin or not Path(tbin).is_file():
+            raise RuntimeError(f"Owner Touch ID approval required, but signet-touchid binary not found at '{tbin}'.")
+        ch = body.get("challenge") or {}
+        cid = str(ch.get("challenge_id") or "")
+        to_sign = str(ch.get("payload_to_sign") or "")
+        reason = str(ch.get("reason") or body.get("reason") or "Approve Agent Signet admin policy change")
+        from .touchid import resolve_touchid_timeout
+
+        touchid_timeout = resolve_touchid_timeout()
+        try:
+            proc = subprocess.run(
+                [tbin, "sign", "--tag", ttag, "--reason", reason],
+                input=to_sign,
+                text=True,
+                capture_output=True,
+                timeout=touchid_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Owner Touch ID confirmation prompt timed out after {int(touchid_timeout)}s without a tap. "
+                "The approval challenge expired — retry the command when ready to approve via Touch ID."
+            ) from exc
+        if proc.returncode != 0:
+            raise RuntimeError(f"Owner Touch ID approval cancelled or failed: {proc.stderr.strip()}")
+        signed = json.loads(proc.stdout)
+        retry_payload = {
+            **payload,
+            "owner_challenge_id": cid,
+            "owner_signature_hex": str(signed.get("signature_hex") or ""),
+        }
+        status, body = _do(retry_payload)
+    if status >= 400:
+        raise RuntimeError(f"Hub admin error ({status}): {json.dumps(body)}")
+    return body
+
+
+def _cmd_owner_key(args: argparse.Namespace) -> int:
+    import subprocess
+
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = (args.hub_url or "http://127.0.0.1:8787").rstrip("/")
+    if args.owner_cmd == "status":
+        try:
+            res = _admin_http(hub_url, data_dir, "/admin/api/owner-keys")
+            print(json.dumps(res, indent=2))
+            return 0
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                keys = ctx.store.list_owner_touchid_keys(active_only=False)
+                print(json.dumps({"owner_policy_lock_active": any(k["active"] for k in keys), "keys": keys}, indent=2))
+                return 0
+            finally:
+                ctx.close()
+
+    if args.owner_cmd == "enroll":
+        pubkey_hex = (args.pubkey_hex or "").strip()
+        if not pubkey_hex:
+            tbin = (args.touchid_bin or os.environ.get("SIGNET_TOUCHID_BIN") or str(Path.home() / ".local" / "bin" / "signet-touchid")).strip()
+            ttag = (args.touchid_tag or os.environ.get("SIGNET_TOUCHID_TAG") or "io.agent-signet.touchid.laptop").strip()
+            if not Path(tbin).is_file():
+                print(f"Pass --pubkey-hex or install signet-touchid at '{tbin}'.", file=sys.stderr)
+                return 1
+            out = subprocess.check_output([tbin, "init", "--tag", ttag], text=True)
+            pubkey_hex = str(json.loads(out)["pubkey_hex"])
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            "/admin/api/owner-keys",
+            {"pubkey_hex": pubkey_hex, "label": args.label or "Owner Touch ID"},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    return 1
+
+
+def _cmd_admin_policy(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = (args.hub_url or "http://127.0.0.1:8787").rstrip("/")
+    if args.policy_cmd == "list-cron-mandates":
+        token = load_or_create_admin_token(data_dir / "admin.token")
+        qs = f"?agent_id={urllib.parse.quote(args.agent, safe='')}" if getattr(args, "agent", "") else ""
+        req = urllib.request.Request(
+            f"{hub_url}/admin/api/cron-mandates{qs}",
+            headers={"Authorization": f"Bearer {token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.policy_cmd == "set-cron-mandate":
+        aid = urllib.parse.quote(args.agent, safe="")
+        expires_at = None
+        if getattr(args, "expires_in_days", None):
+            expires_at = int(time.time()) + int(args.expires_in_days) * 86400
+        payload: dict[str, Any] = {
+            "job_id": args.job_id,
+            "name": args.name or args.job_id,
+            "instruction": args.instruction,
+            "allowed_tools": list(args.allowed_tool or []),
+            "max_writes_per_run": int(args.max_writes),
+            "enabled": not bool(getattr(args, "disabled", False)),
+        }
+        if expires_at is not None:
+            payload["expires_at"] = expires_at
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/cron-mandates",
+            payload,
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.policy_cmd == "delete-cron-mandate":
+        mid = urllib.parse.quote(args.mandate_id, safe="")
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/cron-mandates/{mid}/delete",
+            {},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    aid = urllib.parse.quote(args.id, safe="")
+    if args.policy_cmd == "seal":
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/seal-policy",
+            {},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+    elif args.policy_cmd == "set-tier":
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/assurance-tier",
+            {"assurance_tier": args.tier},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+    elif args.policy_cmd == "set-grants":
+        res = _admin_http_with_owner_touchid(
+            hub_url,
+            data_dir,
+            f"/admin/api/agents/{aid}/grants",
+            {"grants": json.loads(args.grants_json)},
+            touchid_bin=args.touchid_bin,
+            touchid_tag=args.touchid_tag,
+        )
+    else:
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
 
 
 def _cmd_rotate_token(args: argparse.Namespace) -> int:
@@ -483,21 +875,36 @@ def _cmd_guard(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir).expanduser()
     cfg_path = data_dir / "guard.json"
     if args.guard_cmd == "serve":
+        _raise_nofile_limit()
         explicit_judge = None
         if args.judge_provider:
             explicit_judge = JudgeConfig.from_parts(provider=args.judge_provider, model=args.judge_model or "")
-        engine = LocalGuardEngine(config_path=cfg_path, judge_config=explicit_judge)
+        env = dict(os.environ)
+        if getattr(args, "keychain", ""):
+            env["SIGNET_TOKEN_KEYCHAIN"] = args.keychain
+        elif getattr(args, "token_file", ""):
+            env["SIGNET_TOKEN_FILE"] = args.token_file
+        hub_tok = ""
+        if getattr(args, "keychain", "") or getattr(args, "token_file", ""):
+            hub_tok = resolve_agent_token(env)
+        engine = LocalGuardEngine(
+            config_path=cfg_path,
+            judge_config=explicit_judge,
+            hub_url=getattr(args, "hub_url", "") or "",
+            hub_token=hub_tok,
+        )
         server = create_guard_server(args.host, args.port, engine)
         print(f"Agent Signet Local Guard listening on http://{args.host}:{args.port}", flush=True)
         print(f"Guard config: {cfg_path}", flush=True)
         print(f"Local judge: {engine.judge.config.provider} ({engine.judge.config.model or 'default'})", flush=True)
+        print(f"Hub telemetry forwarding: {'enabled' if engine.telemetry.hub_forwarding_enabled else 'local-only'}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
             server.server_close()
-            engine.judge.close()
+            engine.close()
         return 0
 
     guard_url = args.guard_url.rstrip("/")
@@ -553,6 +960,126 @@ def _cmd_guard(args: argparse.Namespace) -> int:
         print(json.dumps({"config_path": str(cfg_path), "allowed_mcp_servers": servers}, indent=2))
         return 0
 
+    if args.guard_cmd == "telemetry":
+        limit = max(1, min(int(args.limit or 50), 500))
+        try:
+            with urllib.request.urlopen(f"{guard_url}/v1/guard/telemetry?limit={limit}", timeout=10) as resp:
+                print(json.dumps(json.loads(resp.read().decode("utf-8")), indent=2))
+        except Exception:
+            eng = LocalGuardEngine(config_path=cfg_path)
+            print(
+                json.dumps(
+                    {
+                        "events": eng.telemetry.list_recent(limit=limit),
+                        "summary": eng.telemetry.summary(),
+                        "source": str(cfg_path.with_name("guard_telemetry.jsonl")),
+                    },
+                    indent=2,
+                )
+            )
+        return 0
+
+    return 1
+
+
+def _load_local_guard_events(data_dir: Path, guard_url: str, limit: int = 100) -> list[dict[str, Any]]:
+    url = guard_url.rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{url}/v1/guard/telemetry?limit={limit}", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data.get("events"), list):
+                return list(data["events"])
+    except Exception:
+        pass
+    try:
+        eng = LocalGuardEngine(config_path=data_dir / "guard.json")
+        return eng.telemetry.list_recent(limit=limit)
+    except Exception:
+        return []
+
+
+def _cmd_feedback(args: argparse.Namespace) -> int:
+    from .feedback import build_patterns_digest, summarize_telemetry
+
+    data_dir = Path(args.data_dir).expanduser()
+    hub_url = args.hub_url.rstrip("/")
+
+    if args.feedback_cmd == "list":
+        status = args.status or "open"
+        limit = max(1, min(int(args.limit or 50), 500))
+        try:
+            qs = urllib.parse.urlencode({"status": status, "limit": str(limit)})
+            res = _admin_http(hub_url, data_dir, f"/admin/api/feedback?{qs}")
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                items = ctx.store.list_feedback(status=status, limit=limit)
+                recent_tel = ctx.store.list_telemetry(limit=150)
+                print(
+                    json.dumps(
+                        {
+                            "items": items,
+                            "open_count": ctx.store.count_open_feedback(),
+                            "telemetry_summary": summarize_telemetry(recent_tel),
+                            "recent_telemetry": recent_tel[:50],
+                        },
+                        indent=2,
+                    )
+                )
+            finally:
+                ctx.close()
+        return 0
+
+    if args.feedback_cmd == "resolve":
+        payload = {"status": args.status or "resolved", "resolution_note": args.note or ""}
+        fb_id = urllib.parse.quote(str(args.id), safe="")
+        try:
+            res = _admin_http(hub_url, data_dir, f"/admin/api/feedback/{fb_id}/resolve", payload)
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                updated = ctx.store.resolve_feedback(args.id, status=payload["status"], resolution_note=payload["resolution_note"])
+                if updated is None:
+                    print(json.dumps({"error": "Feedback entry not found"}, indent=2), file=sys.stderr)
+                    return 1
+                print(json.dumps({"ok": True, "feedback": updated}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
+    if args.feedback_cmd == "digest":
+        days = max(1, min(int(args.days or 14), 90))
+        use_llm = not bool(args.no_llm)
+        guard_events: list[dict[str, Any]] = []
+        if args.include_guard:
+            guard_events = _load_local_guard_events(data_dir, args.guard_url)
+        payload = {"days": days, "use_llm": use_llm, "guard_events": guard_events}
+        try:
+            res = _admin_http(hub_url, data_dir, "/admin/api/feedback/digest", payload)
+            print(json.dumps(res, indent=2))
+        except Exception:
+            ctx = SignetContext(data_dir)
+            try:
+                since_ts = time.time() - (days * 86400.0)
+                fb_rows = ctx.store.list_feedback(status="all", limit=200, since_ts=since_ts)
+                tel_rows = ctx.store.list_telemetry(limit=500, since_ts=since_ts)
+                audit_rows = [r for r in ctx.store.list_audit(limit=250) if float(r.get("ts") or 0) >= since_ts]
+                digest = build_patterns_digest(
+                    feedback_rows=fb_rows,
+                    telemetry_rows=tel_rows,
+                    audit_rows=audit_rows,
+                    guard_events=guard_events,
+                    judge=ctx.judge,
+                    use_llm=use_llm,
+                    days=days,
+                )
+                print(json.dumps({"digest": digest}, indent=2))
+            finally:
+                ctx.close()
+        return 0
+
     return 1
 
 
@@ -578,6 +1105,7 @@ def _build_pretool_hook_command(
     token_file: str = "",
     server: str = "",
     escalation_mode: str = "",
+    host_key_file: str = "",
     platform_name: str | None = None,
 ) -> str:
     argv = [py_bin, str(hook_script), "--hub-url", hub_url]
@@ -593,7 +1121,96 @@ def _build_pretool_hook_command(
         argv.extend(["--harness", harness])
     if escalation_mode:
         argv.extend(["--escalation-mode", escalation_mode])
+    if host_key_file:
+        argv.extend(["--host-key-file", host_key_file])
     return _format_hook_command(argv, platform_name=platform_name)
+
+
+def _build_intent_hook_command(
+    py_bin: str,
+    intent_script: Path,
+    *,
+    hub_url: str,
+    guard_url: str = "",
+    keychain: str = "",
+    token_file: str = "",
+    host_key_file: str = "",
+    platform_name: str | None = None,
+) -> str:
+    argv = [py_bin, str(intent_script), "--hub-url", hub_url]
+    if guard_url:
+        argv.extend(["--guard-url", guard_url])
+    if keychain:
+        argv.extend(["--keychain", keychain])
+    elif token_file:
+        argv.extend(["--token-file", token_file])
+    if host_key_file:
+        argv.extend(["--host-key-file", host_key_file])
+    return _format_hook_command(argv, platform_name=platform_name)
+
+
+def _other_intent_hooks(hooks_section: dict, event_name: str) -> list:
+    """Replace only Signet's intent_hook.py entries for `event_name`, preserving all other hooks."""
+    others = []
+    for group in hooks_section.get(event_name) or []:
+        if not isinstance(group, dict):
+            others.append(group)
+            continue
+        keep = [
+            hook for hook in group.get("hooks", [])
+            if "intent_hook.py" not in str(hook.get("command", ""))
+        ]
+        if keep:
+            others.append({**group, "hooks": keep})
+    return others
+
+
+def _upsert_codex_signet_mcp_env(config_path: Path, updates: dict[str, str]) -> bool:
+    """Update key=value entries inside `[mcp_servers.agent-signet.env]` in Codex `config.toml`."""
+    clean_updates = {k: v for k, v in updates.items() if v}
+    if not clean_updates or not config_path.is_file():
+        return False
+    lines = config_path.read_text("utf-8").splitlines()
+    sec_header = "[mcp_servers.agent-signet.env]"
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == sec_header:
+            start = idx
+            break
+    if start is None:
+        return False
+    end = len(lines)
+    for idx in range(start + 1, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            end = idx
+            break
+
+    section = lines[start + 1 : end]
+    remaining = dict(clean_updates)
+    new_section: list[str] = []
+    for line in section:
+        stripped = line.strip()
+        matched_key = None
+        for key in list(remaining):
+            if stripped.startswith(f"{key} ") or stripped.startswith(f"{key}="):
+                matched_key = key
+                break
+        if matched_key is not None:
+            val = remaining.pop(matched_key)
+            new_section.append(f"{matched_key} = {json.dumps(val)}")
+        else:
+            new_section.append(line)
+
+    insert_at = len(new_section)
+    while insert_at > 0 and not new_section[insert_at - 1].strip():
+        insert_at -= 1
+    additions = [f"{key} = {json.dumps(val)}" for key, val in remaining.items()]
+    new_section = new_section[:insert_at] + additions + new_section[insert_at:]
+
+    out_lines = lines[: start + 1] + new_section + lines[end:]
+    config_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return True
 
 
 def _build_posttool_hook_command(
@@ -626,6 +1243,73 @@ def _other_pretool_hooks(settings: dict) -> list:
     return others
 
 
+def _cmd_box(args: argparse.Namespace) -> int:
+    import subprocess
+
+    from .box import (
+        HostMcpBridgeServer,
+        HostPromptProxy,
+        HubIntentClient,
+        build_docker_command,
+        is_version_probe,
+        prepare_container_mcp_config,
+        run_proxy_loop,
+    )
+
+    if is_version_probe(args.harness_args):
+        inner_bin = "agy" if args.harness == "antigravity" else "codex"
+        proc = subprocess.run(["docker", "run", "--rm", args.image, inner_bin, "--version"])
+        return int(proc.returncode)
+
+    hub_url = (args.hub_url or os.environ.get("SIGNET_URL") or "http://127.0.0.1:8787").rstrip("/")
+    token = ""
+    if args.keychain:
+        token = resolve_agent_token({**os.environ, "SIGNET_TOKEN_KEYCHAIN": args.keychain})
+    elif args.token_file:
+        token = Path(args.token_file).expanduser().read_text("utf-8").strip()
+    else:
+        token = resolve_agent_token()
+    if not token:
+        print("agent-signet box requires SIGNET_TOKEN, --keychain, or --token-file", file=sys.stderr)
+        return 1
+
+    host_key_file = (args.host_key_file or os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
+    if not host_key_file or not Path(host_key_file).expanduser().is_file():
+        print("agent-signet box requires --host-key-file or SIGNET_HOST_KEY_FILE on the host", file=sys.stderr)
+        return 1
+
+    workspace = Path(args.workspace or os.getcwd()).expanduser().resolve()
+    state_dir = Path(args.state_dir or (Path(args.data_dir).expanduser() / "box-state" / args.harness)).expanduser().resolve()
+    prepare_container_mcp_config(state_dir, args.harness)
+
+    intent_client = HubIntentClient(hub_url=hub_url, token=token, host_key_file=str(Path(host_key_file).expanduser()))
+    proxy = HostPromptProxy(args.harness, intent_client)
+    bridge_srv = HostMcpBridgeServer(
+        hub_url=hub_url,
+        token=token,
+        host_key_file=str(Path(host_key_file).expanduser()),
+        session_id_fn=lambda: proxy.active_session_id,
+        transport="tcp",
+        tcp_bind_host="127.0.0.1",
+        tcp_port=0,
+    )
+    info = bridge_srv.start()
+    try:
+        docker_cmd = build_docker_command(
+            image=args.image,
+            harness=args.harness,
+            workspace=workspace,
+            state_dir=state_dir,
+            mcp_host="host.docker.internal",
+            mcp_port=int(info["port"]),
+            pipe_secret=str(info["pipe_secret"]),
+            extra_args=args.harness_args or [],
+        )
+        return run_proxy_loop(docker_cmd, proxy=proxy, cwd=str(workspace))
+    finally:
+        bridge_srv.stop()
+
+
 def _cmd_connect(args: argparse.Namespace) -> int:
     """Auto-discover and wire Agent Signet (Code Mode MCP + PreToolUse/plugin hooks) into installed harnesses."""
     import shutil
@@ -634,11 +1318,15 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     repo_root = Path(__file__).resolve().parents[2]
     bridge_script = repo_root / "adapters" / ("mcp_stdio_bridge.py" if args.direct else "codemode_bridge.py")
     hook_script = repo_root / "adapters" / "pretool_hook.py"
+    intent_hook_script = repo_root / "adapters" / "intent_hook.py"
     post_hook_script = repo_root / "adapters" / "posttool_hook.py"
     hermes_plugin = repo_root / "adapters" / "hermes"
     py_bin = sys.executable or ("python" if sys.platform == "win32" else "python3")
     hub_url = args.hub_url.rstrip("/")
     guard_url = (args.guard_url or "").rstrip("/")
+    host_key_file = str(Path(args.host_key_file).expanduser()) if getattr(args, "host_key_file", "") else ""
+    touchid_bin = str(Path(args.touchid_bin).expanduser()) if getattr(args, "touchid_bin", "") else ""
+    touchid_tag = (getattr(args, "touchid_tag", "") or "").strip()
     kc_account = (args.keychain or "").strip()
     tok_file = ""
     if not kc_account and args.token_file:
@@ -661,15 +1349,24 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         mcp_path = cfg_dir / "mcp_config.json"
         mcp_cfg = json.loads(mcp_path.read_text("utf-8")) if (mcp_path.is_file() and mcp_path.stat().st_size > 0) else {}
         servers = dict(mcp_cfg.get("mcpServers") or {})
+        existing_env = dict((servers.get("agent-signet") or {}).get("env") or {})
+        mcp_env = {
+            **existing_env,
+            "SIGNET_URL": hub_url,
+            tok_env_key: tok_env_val,
+            "SIGNET_ESCALATION_MODE": args.escalation_mode,
+        }
+        if host_key_file:
+            mcp_env["SIGNET_HOST_KEY_FILE"] = host_key_file
+        if touchid_bin:
+            mcp_env["SIGNET_TOUCHID_BIN"] = touchid_bin
+        if touchid_tag:
+            mcp_env["SIGNET_TOUCHID_TAG"] = touchid_tag
         servers["agent-signet"] = {
             "command": py_bin,
             "args": [str(bridge_script)],
             "disabled": False,
-            "env": {
-                "SIGNET_URL": hub_url,
-                tok_env_key: tok_env_val,
-                "SIGNET_ESCALATION_MODE": args.escalation_mode,
-            },
+            "env": mcp_env,
         }
         mcp_cfg["mcpServers"] = servers
         mcp_path.write_text(json.dumps(mcp_cfg, indent=2) + "\n", encoding="utf-8")
@@ -703,6 +1400,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                                 server="agent-signet",
                                 harness="antigravity",
                                 escalation_mode=args.escalation_mode,
+                                host_key_file=host_key_file,
                             ),
                             "timeout": 45,
                         }
@@ -710,10 +1408,27 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 }
             ]
         }
+        if host_key_file or guard_url:
+            intent_cmd = _build_intent_hook_command(
+                py_bin,
+                intent_hook_script,
+                hub_url=hub_url,
+                guard_url=guard_url,
+                keychain=kc_account if host_key_file else "",
+                token_file=tok_file if host_key_file else "",
+                host_key_file=host_key_file,
+            )
+            hook_entry["PreInvocation"] = [
+                {"type": "command", "command": intent_cmd, "timeout": 10}
+            ]
+            if host_key_file:
+                hook_entry["Stop"] = [
+                    {"type": "command", "command": intent_cmd, "timeout": 10}
+                ]
         if guard_url:
             hook_entry["PostToolUse"] = [
                 {
-                    "matcher": "call_mcp_tool|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*",
+                    "matcher": "call_mcp_tool|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_chrome-devtools_.*|mcp__chrome-devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|mcp_cua-driver_.*|mcp__cua-driver__.*",
                     "hooks": [
                         {
                             "type": "command",
@@ -749,7 +1464,12 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 for child in sorted(t3_agy_root.iterdir()):
                     if child.is_dir() and (child / "config").is_dir():
                         gdirs.append(child)
+        seen_hooks: set[Path] = set()
         for gd in gdirs:
+            resolved_hooks = (gd / "config" / "hooks.json").resolve()
+            if resolved_hooks in seen_hooks:
+                continue
+            seen_hooks.add(resolved_hooks)
             wire_antigravity(gd)
 
     if "codex" in targets and (home / ".codex").is_dir():
@@ -771,6 +1491,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                             server="agent-signet",
                             harness="codex",
                             escalation_mode=args.escalation_mode,
+                            host_key_file=host_key_file,
                         ),
                         "onFailure": "block",
                         "timeout": 45,
@@ -778,8 +1499,33 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                 ],
             }
         ]
+        if host_key_file or guard_url:
+            intent_cmd = _build_intent_hook_command(
+                py_bin,
+                intent_hook_script,
+                hub_url=hub_url,
+                guard_url=guard_url,
+                keychain=kc_account if host_key_file else "",
+                token_file=tok_file if host_key_file else "",
+                host_key_file=host_key_file,
+            )
+            hooks_section["UserPromptSubmit"] = _other_intent_hooks(hooks_section, "UserPromptSubmit") + [
+                {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+            ]
+            if host_key_file:
+                hooks_section["Stop"] = _other_intent_hooks(hooks_section, "Stop") + [
+                    {"hooks": [{"type": "command", "command": intent_cmd, "timeout": 10}]}
+                ]
         hooks_cfg["hooks"] = hooks_section
         hooks_path.write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
+        _upsert_codex_signet_mcp_env(
+            home / ".codex" / "config.toml",
+            {
+                "SIGNET_HOST_KEY_FILE": host_key_file,
+                "SIGNET_TOUCHID_BIN": touchid_bin,
+                "SIGNET_TOUCHID_TAG": touchid_tag,
+            },
+        )
         wired.append(f"codex:{home / '.codex'}")
 
     if "claude" in targets and (home / ".claude").is_dir():
@@ -957,6 +1703,7 @@ def main(argv: list[str] | None = None) -> int:
     p_preg.add_argument("--auth-token-file", default="", help="Read bearer token from file and encrypt in Vault")
     p_preg.add_argument("--auth-token", default="", help="Bearer token to encrypt in Vault")
     p_preg.add_argument("--config-json", default="", help="Optional extra JSON transport config (e.g. stdio command/args)")
+    p_preg.add_argument("--timeout", type=float, default=None, help="Optional per-peer RPC timeout in seconds (stored in config.timeout)")
     p_preg.add_argument("--metadata-json", default="", help="Optional public JSON metadata (projects, tailnet host, notes)")
     p_preg.add_argument("--owner-agent", default="", help="Signet agent ID allowed to send heartbeats for this peer")
     p_preg.add_argument("--ttl", type=int, default=180, help="Heartbeat freshness TTL in seconds (0 = static always-online)")
@@ -1010,14 +1757,89 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--description", default="")
     p_ag.add_argument("--grants-json", required=True)
     p_ag.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
+    p_ag.add_argument(
+        "--assurance-tier",
+        default="isolated",
+        choices=["unverified", "standard", "isolated", "sandboxed_workstation", "isolated_host"],
+        metavar="{unverified,standard,isolated}",
+    )
     p_ag.add_argument("--no-enforce-lease", action="store_true")
     p_ag.add_argument("--store-keychain", nargs="?", const="", default=None, metavar="ACCOUNT", help="Store token in OS Keychain/DPAPI (default account: agent id) instead of printing it")
     p_ag.set_defaults(func=_cmd_create_agent)
+
+    p_tier = sub.add_parser("set-assurance-tier", help="Set an agent's Hub protection tier (unverified | standard | isolated)")
+    p_tier.add_argument("--id", required=True)
+    p_tier.add_argument(
+        "--tier",
+        required=True,
+        choices=["unverified", "standard", "isolated", "sandboxed_workstation", "isolated_host"],
+        metavar="{unverified,standard,isolated}",
+    )
+    p_tier.set_defaults(func=_cmd_set_assurance_tier)
 
     p_host = sub.add_parser("export-host-key", help="Export a signing key for an isolated trusted host only")
     p_host.add_argument("--id", required=True)
     p_host.add_argument("--out", required=True, help="New private file outside agent access")
     p_host.set_defaults(func=_cmd_export_host_key)
+
+    p_pair = sub.add_parser("pair", help="Generate a single-use pairing code so an existing agent can claim its host signing key")
+    p_pair.add_argument("--id", required=True, help="Agent ID (e.g. eric-win)")
+    p_pair.add_argument("--ttl-hours", type=float, default=0.25, help="Expiry in hours (default 0.25 = 15 min; max 168 = 7 days)")
+    p_pair.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_pair.set_defaults(func=_cmd_pair)
+
+    p_claim = sub.add_parser("claim-host-key", help="Claim this workstation's host signing key using a single-use pairing code")
+    p_claim.add_argument("--code", required=True, help="Single-use pairing code from `agent-signet pair`")
+    p_claim.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_claim.add_argument("--keychain", default="", metavar="ACCOUNT", help="Existing OS Keychain/DPAPI account holding this agent's bearer token")
+    p_claim.add_argument("--token-file", default="", help="Path to existing agent bearer token file (or keychain:<account>)")
+    p_claim.add_argument("--out", default="", help="Destination path for host key file (default: ~/.agent-signet/host-keys/<agent-id>.key)")
+    p_claim.add_argument("--connect", action="store_true", help="Automatically wire local harness hooks + MCP config after saving the key")
+    p_claim.add_argument("--harness", default="auto", choices=["auto", "antigravity", "codex", "claude", "hermes"])
+    p_claim.add_argument("--guard-url", default="")
+    p_claim.add_argument("--touchid-bin", default="")
+    p_claim.add_argument("--touchid-tag", default="")
+    p_claim.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
+    p_claim.set_defaults(func=_cmd_claim_host_key)
+
+    p_own = sub.add_parser("owner-key", help="Manage Owner Touch ID keys that lock Hub policy & grants against tampering")
+    p_own.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_own.add_argument("--touchid-bin", default="")
+    p_own.add_argument("--touchid-tag", default="")
+    o_sub = p_own.add_subparsers(dest="owner_cmd", required=True)
+    o_sub.add_parser("status", help="Show enrolled Owner Touch ID keys and policy-lock status")
+    p_oenr = o_sub.add_parser("enroll", help="Enroll an Owner Secure Enclave P-256 public key on the Hub")
+    p_oenr.add_argument("--pubkey-hex", default="", help="Uncompressed P-256 pubkey hex (if omitted, reads from signet-touchid init)")
+    p_oenr.add_argument("--label", default="Owner Touch ID")
+    p_own.set_defaults(func=_cmd_owner_key)
+
+    p_apol = sub.add_parser("admin-policy", help="Perform Touch ID-signed Hub policy mutations (grants, tiers, policy sealing)")
+    p_apol.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_apol.add_argument("--touchid-bin", default="")
+    p_apol.add_argument("--touchid-tag", default="")
+    ap_sub = p_apol.add_subparsers(dest="policy_cmd", required=True)
+    p_aseal = ap_sub.add_parser("seal", help="Cryptographically seal an agent's current policy row with Owner Touch ID")
+    p_aseal.add_argument("--id", required=True)
+    p_atier = ap_sub.add_parser("set-tier", help="Set an agent's protection tier with Owner Touch ID approval + seal")
+    p_atier.add_argument("--id", required=True)
+    p_atier.add_argument("--tier", required=True, choices=["unverified", "standard", "isolated", "sandboxed_workstation", "isolated_host"], metavar="{unverified,standard,isolated}")
+    p_agr = ap_sub.add_parser("set-grants", help="Replace an agent's grants JSON with Owner Touch ID approval + seal")
+    p_agr.add_argument("--id", required=True)
+    p_agr.add_argument("--grants-json", required=True)
+    p_cl = ap_sub.add_parser("list-cron-mandates", help="List Owner-Sealed Standing Cron Mandates")
+    p_cl.add_argument("--agent", default="")
+    p_cs = ap_sub.add_parser("set-cron-mandate", help="Create or update an Owner-Sealed Standing Cron Mandate with Touch ID")
+    p_cs.add_argument("--agent", required=True)
+    p_cs.add_argument("--job-id", required=True)
+    p_cs.add_argument("--name", default="")
+    p_cs.add_argument("--instruction", required=True)
+    p_cs.add_argument("--allowed-tool", action="append", required=True, help="Concrete tool or integration:tool pattern (repeatable)")
+    p_cs.add_argument("--max-writes", type=int, default=25)
+    p_cs.add_argument("--expires-in-days", type=int, default=0)
+    p_cs.add_argument("--disabled", action="store_true")
+    p_cd = ap_sub.add_parser("delete-cron-mandate", help="Revoke an Owner-Sealed Standing Cron Mandate with Touch ID")
+    p_cd.add_argument("--mandate-id", required=True)
+    p_apol.set_defaults(func=_cmd_admin_policy)
 
     p_rot = sub.add_parser("rotate-token", help="Rotate an existing agent's bearer token (revoking the prior token immediately)")
     p_rot.add_argument("--id", required=True)
@@ -1044,6 +1866,9 @@ def main(argv: list[str] | None = None) -> int:
     p_gserve.add_argument("--port", type=int, default=8788)
     p_gserve.add_argument("--judge-provider", default="")
     p_gserve.add_argument("--judge-model", default="")
+    p_gserve.add_argument("--hub-url", default="", help="Optional Signet Hub URL for async Local Guard telemetry forwarding")
+    p_gserve.add_argument("--keychain", default="", help="OS Keychain/DPAPI account name for Hub telemetry forwarding")
+    p_gserve.add_argument("--token-file", default="", help="0600 agent token file for Hub telemetry forwarding")
     g_sub.add_parser("status", help="Check running local guard daemon health")
     g_sub.add_parser("judge-show", help="Show active local guard judge and available providers")
     p_gjset = g_sub.add_parser("judge-set", help="Hot-swap local guard judge provider/model")
@@ -1054,7 +1879,38 @@ def main(argv: list[str] | None = None) -> int:
     p_gmallow.add_argument("server", help="MCP server name (e.g. pique-world)")
     p_gmdis = g_sub.add_parser("disallow-mcp", help="Remove an MCP server from guard.json allowlist")
     p_gmdis.add_argument("server", help="MCP server name to remove")
+    p_gtel = g_sub.add_parser("telemetry", help="Show recent Local Guard blocks/denials telemetry")
+    p_gtel.add_argument("--limit", type=int, default=50)
     p_guard.set_defaults(func=_cmd_guard)
+
+    p_fb = sub.add_parser("feedback", help="Inspect agent-reported MCP feedback and run local Patterns digests")
+    p_fb.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    fb_sub = p_fb.add_subparsers(dest="feedback_cmd", required=True)
+    p_fblist = fb_sub.add_parser("list", help="List agent feedback entries and recent search-miss/error stats")
+    p_fblist.add_argument("--status", default="open", choices=["open", "all", "resolved", "dismissed"])
+    p_fblist.add_argument("--limit", type=int, default=50)
+    p_fbres = fb_sub.add_parser("resolve", help="Mark a feedback entry resolved, dismissed, or open")
+    p_fbres.add_argument("id", help="Feedback ID (e.g. fb_...)")
+    p_fbres.add_argument("--status", default="resolved", choices=["resolved", "dismissed", "open"])
+    p_fbres.add_argument("--note", default="", help="Optional resolution note")
+    p_fbdig = fb_sub.add_parser("digest", help="Cluster feedback, search misses, and errors into actionable MCP fixes")
+    p_fbdig.add_argument("--days", type=int, default=14, help="Lookback window in days (default 14)")
+    p_fbdig.add_argument("--no-llm", action="store_true", help="Use deterministic clustering without calling the judge LLM")
+    p_fbdig.add_argument("--include-guard", action="store_true", help="Merge Local Guard friction events from --guard-url / local file")
+    p_fbdig.add_argument("--guard-url", default="http://127.0.0.1:8788")
+    p_fb.set_defaults(func=_cmd_feedback)
+
+    p_box = sub.add_parser("box", help="Run an isolated dangerous-mode harness container behind the Host Prompt Proxy & MCP Bridge")
+    p_box.add_argument("--harness", required=True, choices=["antigravity", "codex"])
+    p_box.add_argument("--image", default="agent-signet-box:latest")
+    p_box.add_argument("--workspace", default="")
+    p_box.add_argument("--state-dir", default="")
+    p_box.add_argument("--hub-url", default="http://127.0.0.1:8787")
+    p_box.add_argument("--keychain", default="")
+    p_box.add_argument("--token-file", default="")
+    p_box.add_argument("--host-key-file", default="")
+    p_box.add_argument("harness_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to agy acp or codex app-server inside the container")
+    p_box.set_defaults(func=_cmd_box)
 
     p_conn = sub.add_parser("connect", help="Auto-discover and wire Agent Signet MCP + hooks into local harnesses")
     p_conn.add_argument("--harness", default="auto", choices=["auto", "antigravity", "codex", "claude", "hermes"])
@@ -1062,6 +1918,9 @@ def main(argv: list[str] | None = None) -> int:
     p_conn.add_argument("--keychain", default="", metavar="ACCOUNT", help="Read agent token from OS Keychain/DPAPI under ACCOUNT (no plaintext file on disk)")
     p_conn.add_argument("--hub-url", default="http://127.0.0.1:8787")
     p_conn.add_argument("--guard-url", default="", help="Optional Local Guard URL (e.g. http://127.0.0.1:8788)")
+    p_conn.add_argument("--host-key-file", default="", help="Path to 0600 host HMAC signing key file (enables signed intent ledger hooks)")
+    p_conn.add_argument("--touchid-bin", default="", help="Path to native signet-touchid binary for out-of-band hard-confirm approval")
+    p_conn.add_argument("--touchid-tag", default="", help="Secure Enclave key tag passed to signet-touchid (e.g. io.agent-signet.touchid.laptop)")
     p_conn.add_argument("--gemini-dir", action="append", default=[], help="Extra Antigravity --gemini-dir path(s) to wire")
     p_conn.add_argument("--escalation-mode", default="conversational_deny", choices=["conversational_deny", "harness_ask", "hub_hold"])
     p_conn.add_argument("--direct", action="store_true", help="Wire Direct MCP instead of Code Mode (default: Code Mode)")
