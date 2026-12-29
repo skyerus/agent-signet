@@ -575,7 +575,12 @@ def check_doc_hygiene_and_cli_refs(repo_root: Path, *, strict_docs: bool = True)
         # Enforce deploy/ completeness whenever README documents a deployment templates table
         if "Deployment templates" in readme_text:
             for item in sorted(deploy_dir.rglob("*")):
-                if not item.is_file() or item.name.startswith("."):
+                if (
+                    not item.is_file()
+                    or item.name.startswith(".")
+                    or "__pycache__" in item.parts
+                    or item.suffix in (".pyc", ".pyo")
+                ):
                     continue
                 rel_deploy = item.relative_to(repo_root).as_posix()
                 if rel_deploy not in readme_text:
