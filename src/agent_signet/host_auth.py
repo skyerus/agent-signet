@@ -147,13 +147,20 @@ def has_host_key(env: Mapping[str, str] | None = None) -> bool:
         return False
 
 
+def sign_proof(key: bytes, path: str, body: bytes) -> str:
+    """Sign exact request bytes for a scoped path using a 32-byte key."""
+    if len(key) != 32:
+        raise ValueError("Invalid Signet host key")
+    stamp, nonce = int(time.time()), secrets.token_hex(16)
+    return f"v1:{stamp}:{nonce}:{_mac(key, path, body, stamp, nonce)}"
+
+
 def host_headers(path: str, body: bytes, *, env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Sign the exact bytes being sent. No fallback to the agent token."""
     key = _load_host_key(env=env)
     if key is None:
         return {}
-    stamp, nonce = int(time.time()), secrets.token_hex(16)
-    return {HEADER: f"v1:{stamp}:{nonce}:{_mac(key, path, body, stamp, nonce)}"}
+    return {HEADER: sign_proof(key, path, body)}
 
 
 def verify_proof_detailed(

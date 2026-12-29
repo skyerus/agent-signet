@@ -297,11 +297,16 @@ def _extract_codex_turn(
     turn: str,
     item_id: str,
     call_id: str,
-    code: str,
+    code: str = "",
     *,
+    names: tuple[str, ...] | None = None,
+    arguments: dict[str, Any] | None = None,
     allow_exec: bool = False,
     root: Path | None = None,
+    compact_history: bool = True,
 ) -> tuple[list[str], list[dict[str, Any]], str]:
+    expected_names = names if names is not None else ("mcp__agent-signet__signet_execute", "mcp__agent_signet__signet_execute")
+    expected_args = arguments if arguments is not None else {"code": code}
     history: list[tuple[str, list[dict[str, Any]]]] = []
     current_assistant = ""
     last_assistant_before_latest_user = ""
@@ -419,15 +424,15 @@ def _extract_codex_turn(
                     elif (
                         event == "function_call"
                         and data.get("call_id") == call_id
-                        and data.get("name")
-                        in ("mcp__agent-signet__signet_execute", "mcp__agent_signet__signet_execute")
+                        and data.get("name") in expected_names
                         and isinstance(data.get("arguments"), str)
-                        and json.loads(data["arguments"]).get("code") == code
                     ):
-                        pending = data["call_id"]
-                        pending_is_exec = False
-                        pending_cell_id = ""
-                        pending_wait_calls.clear()
+                        actual = json.loads(data["arguments"])
+                        if isinstance(actual, dict) and all(actual.get(k) == v for k, v in expected_args.items()):
+                            pending = data["call_id"]
+                            pending_is_exec = False
+                            pending_cell_id = ""
+                            pending_wait_calls.clear()
                 elif pending_cell_id and event == "function_call" and data.get("name") == "wait":
                     wait_cid = _wait_cell_id(data.get("arguments"))
                     if wait_cid is None:
@@ -457,7 +462,7 @@ def _extract_codex_turn(
                             return [], [], ""
     if not (active == turn and have_prompt and pending and history):
         return [], [], ""
-    if len(history) > _MAX_HISTORY_MESSAGES:
+    if compact_history and len(history) > _MAX_HISTORY_MESSAGES:
         tail_count = _MAX_HISTORY_MESSAGES - _ANCHOR_FIRST_MESSAGES
         compacted = history[:_ANCHOR_FIRST_MESSAGES] + history[-tail_count:]
     else:
@@ -838,6 +843,46 @@ def extract_codex_human_context(
         + (positioned_audios[-max_audio:] if max_audio > 0 else [])
     )
     return messages, media_items, cleaned_proposal
+
+
+def active_call(meta: dict[str, Any], names: tuple[str, ...], arguments: dict[str, str]) -> list[str]:
+    """Resolve a pending call from harness metadata, never from the tool's own arguments."""
+    try:
+        turn_meta = meta["x-codex-turn-metadata"]
+        session, turn = meta["threadId"], turn_meta["turn_id"]
+        item, call = meta["itemId"], meta["callId"]
+        if not all(isinstance(v, str) and 0 < len(v) <= 160 for v in (session, turn, item, call)):
+            return []
+        if (
+            meta["sessionId"] != session
+            or turn_meta["session_id"] != session
+            or turn_meta["thread_id"] != session
+            or turn_meta["thread_source"] != "user"
+        ):
+            return []
+        root = (
+            Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve(strict=True)
+            / "sessions"
+        )
+        path = _rollout(root, session)
+        if path is None:
+            return []
+        allow_exec = os.environ.get("SIGNET_ALLOW_CODEX_EXEC", "").strip() == "1"
+        messages, _, _ = _extract_codex_turn(
+            path,
+            session,
+            turn,
+            item,
+            call,
+            names=names,
+            arguments=arguments,
+            allow_exec=allow_exec,
+            root=root,
+            compact_history=False,
+        )
+        return messages
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return []
 
 
 def codex_registration(

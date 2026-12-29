@@ -245,6 +245,7 @@ SIGNET_SSH_HOST=user@your-server.example.com ./deploy/ssh-tunnel.sh
 
 | File | Purpose |
 |---|---|
+| [Deploying Signet from chat](deploy/release.md) | Independent release controller guide: checks production changes against your conversation, verifies the exact commit, and rolls back a failed startup ([`release.py`](deploy/release.py), [`activate-signet.py`](deploy/activate-signet.py), [`publish_verified.py`](deploy/publish_verified.py)). |
 | [`agent-signet.service`](deploy/agent-signet.service) | Generic `systemd` unit for self-hosting the Hub on `127.0.0.1:8787`. |
 | [`box/Dockerfile`](deploy/box/Dockerfile) | ARM64/x64 container image with `agy` and `codex` CLIs plus zero-secret `box_mcp_shim.py` for `agent-signet box`. |
 | [`install-linux-systemd-creds.sh`](deploy/install-linux-systemd-creds.sh) | Migrates VPS Hermes profile tokens into `systemd-creds` (`LoadCredentialEncrypted=`) and removes plaintext `signet.token` files. |
