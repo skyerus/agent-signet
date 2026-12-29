@@ -1325,6 +1325,76 @@ class CodeModeBridge:
             ]
         }
 
+    def _infer_refresh_upstream_filter(self, tokens: list[str]) -> str:
+        """Infer a single upstream filter from query tokens during unfiltered refresh=True.
+
+        When an agent calls ``signet_search(query="instagram", refresh=True)`` without passing
+        ``integration="instagram"``, refreshing only ``instagram`` and merging with the cached
+        catalog discovers brand-new ``instagram/*`` accounts live while avoiding a 20s+ probe
+        of all 30+ unrelated upstreams.
+        """
+        if not tokens:
+            return ""
+        # Refresh lightweight /v1/catalog TOC so newly registered integrations are recognized.
+        self._toc_cache = None
+        try:
+            self.build_meta_tools()
+        except Exception:
+            pass
+        known_integrations: set[str] = set(SEARCH_INTEGRATION_ALIASES.values())
+        known_scopes: set[str] = set()
+        for scope_key in self._scope_metadata:
+            s_low = str(scope_key or "").strip().lower()
+            if "/" in s_low:
+                known_scopes.add(s_low)
+                known_integrations.add(s_low.split("/", 1)[0])
+        for t in self._cached_tools:
+            integ, inst, _ = self._parse_wire(str(t.get("name") or ""))
+            if integ:
+                integ_low = integ.lower()
+                known_integrations.add(integ_low)
+                if inst:
+                    known_scopes.add(f"{integ_low}/{inst.lower()}")
+        matched: set[str] = set()
+        for tok in tokens:
+            norm = self._normalize_integration_filter(tok)
+            if not norm:
+                continue
+            if "/" in norm:
+                integ_part = norm.split("/", 1)[0]
+                if norm in known_scopes or integ_part in known_integrations:
+                    matched.add(norm)
+            elif norm in known_integrations:
+                matched.add(norm)
+        if len(matched) == 1:
+            return next(iter(matched))
+        return ""
+
+    @classmethod
+    def _scope_matches_filter(cls, wire_name: str, upstream_filter: str) -> bool:
+        integ, inst, _ = cls._parse_wire(wire_name)
+        scope = f"{integ}/{inst}".lower() if integ else ""
+        if "/" in upstream_filter:
+            return scope == upstream_filter
+        return integ.lower() == upstream_filter
+
+    def _refresh_targeted_and_merge(self, target_filter: str) -> list[dict[str, Any]]:
+        fresh_targeted = self.fetch_downstream_tools(force=True, upstream_filter=target_filter)
+        if self._cached_tools and time.monotonic() < self._cache_expires:
+            base_tools = list(self._cached_tools)
+        else:
+            # Pull remaining integrations from the fast Hub SQLite schema cache (no force refresh).
+            base_tools = self.fetch_downstream_tools(force=False, upstream_filter="")
+        kept = [t for t in base_tools if not self._scope_matches_filter(str(t.get("name") or ""), target_filter)]
+        merged = kept + list(fresh_targeted)
+        if merged:
+            exp = time.monotonic() + 120.0
+            self._cached_tools = merged
+            self._cache_expires = exp
+            self._index_tools(merged, exp)
+        self._last_fetch_from_cache = False
+        return merged
+
     def handle_search(self, args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
         query = str(args.get("query") or "").strip().lower()
@@ -1468,7 +1538,11 @@ class CodeModeBridge:
 
         if tool_slots > 0:
             self._last_fetch_from_cache = False
-            downstream = self.fetch_downstream_tools(force=force, upstream_filter=integ_filter)
+            inferred_refresh_filter = self._infer_refresh_upstream_filter(tokens) if (force and not integ_filter) else ""
+            if inferred_refresh_filter:
+                downstream = self._refresh_targeted_and_merge(inferred_refresh_filter)
+            else:
+                downstream = self.fetch_downstream_tools(force=force, upstream_filter=integ_filter)
             used_cache = self._last_fetch_from_cache
             if not downstream and integ_filter and not force:
                 downstream = self.fetch_downstream_tools(force=True, upstream_filter=integ_filter)
@@ -1481,7 +1555,11 @@ class CodeModeBridge:
                         self.build_meta_tools()
                     except Exception:
                         pass
-                downstream = self.fetch_downstream_tools(force=True, upstream_filter=integ_filter)
+                fallback_filter = integ_filter or self._infer_refresh_upstream_filter(tokens)
+                if fallback_filter and not integ_filter:
+                    downstream = self._refresh_targeted_and_merge(fallback_filter)
+                else:
+                    downstream = self.fetch_downstream_tools(force=True, upstream_filter=integ_filter)
                 tiers, scope_meta, total_tools = _collect_matches(downstream)
 
         selected_tool_lines: list[str] = []

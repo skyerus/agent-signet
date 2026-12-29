@@ -786,11 +786,11 @@ def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> boo
         inner = str(tool_args.get("name") or "").strip().lower()
         if not inner:
             return False
+        if inner in ("t3_environment_links", "ci_logs", "preview_snapshot", "preview_status", "list_scheduled_tasks"):
+            return True
         for bad in ("create", "update", "delete", "send", "launch", "stop", "cancel", "handoff", "organize", "rerun", "click", "fill", "eval", "open", "close", "clone", "watch", "request_secret", "write", "edit", "set", "schedule"):
             if bad in inner:
                 return False
-        if inner in ("t3_environment_links", "ci_logs", "preview_snapshot", "preview_status"):
-            return True
         return inner.endswith(("_list", "_read", "_status", "_search", "_get", "_capabilities"))
 
     # Exclude obviously mutating names even if they contain a read substring

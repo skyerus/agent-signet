@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
+import socket
 import subprocess
 import threading
 import time
@@ -32,6 +34,8 @@ from .supabase_tools import (
 
 PEER_RPC_DEFAULT_TIMEOUT = 60.0
 PEER_RPC_LIST_TOOLS_TIMEOUT = 15.0
+HTTP_LIST_TOOLS_TIMEOUT = 10.0
+STDIO_LIST_TOOLS_TIMEOUT = 10.0
 PEER_RPC_LONG_RUNNING_DEFAULT_TIMEOUT = 210.0  # 180s peer turn default + 30s startup headroom
 PEER_RPC_TIMEOUT_HEADROOM = 30.0
 PEER_RPC_MIN_TIMEOUT = 0.1
@@ -127,21 +131,25 @@ def resolve_peer_rpc_timeout(
 
 @dataclass
 class _StdioEntry:
-    proc: subprocess.Popen[str]
+    proc: subprocess.Popen[bytes]
     proc_lock: threading.Lock
     env_sig: str
     last_used_at: float = field(default_factory=time.monotonic)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=40))
+    stdout_buf: bytearray = field(default_factory=bytearray)
 
 
-def _drain_stderr_loop(proc: subprocess.Popen[str], tail: deque[str]) -> None:
+def _drain_stderr_loop(proc: subprocess.Popen[bytes], tail: deque[str]) -> None:
     """Continuously drain child stderr so chatty MCP servers can never deadlock on a full pipe buffer."""
     stream = proc.stderr
     if stream is None:
         return
     try:
-        for line in stream:
-            cleaned = line.rstrip("\r\n")
+        for raw_line in stream:
+            if isinstance(raw_line, bytes):
+                cleaned = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            else:
+                cleaned = str(raw_line).rstrip("\r\n")
             if cleaned:
                 tail.append(cleaned[:300])
     except Exception:
@@ -558,13 +566,17 @@ class UpstreamManager:
             if transport == "builtin_demo":
                 tools = self._get_demo(uid).list_tools()
             elif transport == "http":
-                tools = list((self._http_rpc(upstream, "tools/list", {})).get("tools") or [])
+                tools = list(
+                    (self._http_rpc(upstream, "tools/list", {}, timeout_override=timeout_override)).get("tools") or []
+                )
             elif transport == "peer_rpc":
                 tools = list(
                     (self._peer_rpc(upstream, "tools/list", {}, timeout_override=timeout_override)).get("tools") or []
                 )
             elif transport == "stdio":
-                tools = list((self._stdio_rpc(upstream, "tools/list", {})).get("tools") or [])
+                tools = list(
+                    (self._stdio_rpc(upstream, "tools/list", {}, timeout_override=timeout_override)).get("tools") or []
+                )
             else:
                 raise ValueError(f"Unsupported upstream transport: {transport}")
         except Exception as exc:
@@ -914,6 +926,14 @@ class UpstreamManager:
                 pass
         return sid
 
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            return True
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return True
+        return False
+
     def _http_rpc_url(
         self,
         session_key: str,
@@ -922,13 +942,17 @@ class UpstreamManager:
         method: str,
         params: dict[str, Any],
         timeout: float,
+        *,
+        retry_on_timeout: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
             sid = self._http_sessions.get(session_key, "")
         if not sid:
             try:
                 sid = self._ensure_http_session(session_key, url, headers, timeout)
-            except Exception:
+            except Exception as exc:
+                if not retry_on_timeout and self._is_timeout_error(exc):
+                    raise
                 sid = ""
 
         call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
@@ -939,14 +963,23 @@ class UpstreamManager:
                 with self._lock:
                     self._http_sessions[session_key] = new_sid
             return result
-        except Exception:
+        except Exception as exc:
+            if not retry_on_timeout and self._is_timeout_error(exc):
+                raise
             # Session may have expired on the remote MCP server; re-initialize once and retry
             sid = self._ensure_http_session(session_key, url, headers, timeout)
             call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
             result, _ = self._http_post_raw(url, call_headers, body, timeout)
             return result
 
-    def _http_rpc(self, upstream: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _http_rpc(
+        self,
+        upstream: dict[str, Any],
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
         uid = upstream["id"]
         cfg = upstream["config"]
         raw_url = str(cfg["url"])
@@ -956,6 +989,12 @@ class UpstreamManager:
             else raw_url
         )
         timeout = float(cfg.get("timeout", 30))
+        retry_on_timeout = True
+        if timeout_override is not None:
+            timeout = max(0.1, min(timeout, float(timeout_override)))
+            retry_on_timeout = False
+        elif method == "tools/list":
+            retry_on_timeout = False
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -966,12 +1005,28 @@ class UpstreamManager:
         headers.update(vault_headers)
 
         try:
-            return self._http_rpc_url(f"{uid}|{target_url}", target_url, headers, method, params, timeout)
+            return self._http_rpc_url(
+                f"{uid}|{target_url}",
+                target_url,
+                headers,
+                method,
+                params,
+                timeout,
+                retry_on_timeout=retry_on_timeout,
+            )
         except urllib.error.HTTPError as exc:
             if target_url != raw_url and exc.code == 400:
                 with self._lock:
                     self._http_sessions.pop(f"{uid}|{target_url}", None)
-                return self._http_rpc_url(f"{uid}|{raw_url}", raw_url, headers, method, params, timeout)
+                return self._http_rpc_url(
+                    f"{uid}|{raw_url}",
+                    raw_url,
+                    headers,
+                    method,
+                    params,
+                    timeout,
+                    retry_on_timeout=retry_on_timeout,
+                )
             raise
 
     def _materialize_secret_files(self, uid: str, cfg: dict[str, Any], vault_env: dict[str, str]) -> dict[str, str]:
@@ -1002,11 +1057,23 @@ class UpstreamManager:
             out_env[str(env_name)] = str(fpath)
         return out_env
 
-    def _stdio_rpc(self, upstream: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _stdio_rpc(
+        self,
+        upstream: dict[str, Any],
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
         uid = upstream["id"]
         cfg = upstream["config"]
         _, vault_env = self._resolve_account_auth(upstream.get("account_id"))
         env_sig = vault_env.get("access_token") or vault_env.get("token") or str(len(vault_env))
+        effective_timeout = (
+            max(0.1, float(timeout_override))
+            if timeout_override is not None
+            else (_parse_positive_timeout(cfg.get("timeout")) if cfg.get("timeout") is not None else None)
+        )
 
         # Per-upstream lock allows distinct stdio servers to boot & initialize concurrently
         up_lock = self._get_upstream_lock(uid)
@@ -1032,9 +1099,8 @@ class UpstreamManager:
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
                     env=env,
-                    bufsize=1,
+                    bufsize=0,
                 )
                 stderr_tail: deque[str] = deque(maxlen=40)
                 threading.Thread(
@@ -1050,18 +1116,23 @@ class UpstreamManager:
                     last_used_at=time.monotonic(),
                     stderr_tail=stderr_tail,
                 )
-                self._send_stdio_locked(
-                    entry,
-                    "initialize",
-                    {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": {"name": "agent-signet", "version": "0.1.0"},
-                    },
-                )
-                assert proc.stdin is not None
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-                proc.stdin.flush()
+                try:
+                    self._send_stdio_locked(
+                        entry,
+                        "initialize",
+                        {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "agent-signet", "version": "0.1.0"},
+                        },
+                        timeout=effective_timeout,
+                    )
+                    assert proc.stdin is not None
+                    proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                except Exception:
+                    self._terminate_proc(proc)
+                    raise
                 with self._lock:
                     self._stdio_procs[uid] = entry
 
@@ -1069,18 +1140,67 @@ class UpstreamManager:
         with entry.proc_lock:
             entry.last_used_at = time.monotonic()
             try:
-                return self._send_stdio_locked(entry, method, params)
+                return self._send_stdio_locked(entry, method, params, timeout=effective_timeout)
+            except TimeoutError:
+                with self._lock:
+                    if self._stdio_procs.get(uid) is entry:
+                        self._stdio_procs.pop(uid, None)
+                self._terminate_proc(entry.proc)
+                raise
             finally:
                 entry.last_used_at = time.monotonic()
 
-    def _send_stdio_locked(self, entry: _StdioEntry, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _read_stdio_line_locked(self, entry: _StdioEntry, deadline: float | None) -> str:
+        proc = entry.proc
+        assert proc.stdout is not None
+        buf = entry.stdout_buf
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                raw = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return raw.decode("utf-8", errors="replace")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Upstream stdio MCP read timed out")
+                fd = proc.stdout.fileno()
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    raise TimeoutError("Upstream stdio MCP read timed out")
+                chunk = os.read(fd, 65536)
+            else:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                if buf:
+                    raw = bytes(buf)
+                    buf.clear()
+                    return raw.decode("utf-8", errors="replace")
+                return ""
+            buf.extend(chunk)
+
+    def _send_stdio_locked(
+        self,
+        entry: _StdioEntry,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         proc = entry.proc
         assert proc.stdin is not None and proc.stdout is not None
         req_id = self._next_id()
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n")
+        payload = (json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n").encode("utf-8")
+        proc.stdin.write(payload)
         proc.stdin.flush()
+        deadline = (time.monotonic() + timeout) if (timeout is not None and timeout > 0) else None
         while True:
-            line = proc.stdout.readline()
+            try:
+                line = self._read_stdio_line_locked(entry, deadline)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"Upstream stdio MCP '{method}' timed out after {timeout:.1f}s"
+                ) from exc
             if not line:
                 err = " | ".join(entry.stderr_tail)
                 raise RuntimeError(f"Upstream stdio MCP exited unexpectedly: {err[:300]}")
