@@ -279,7 +279,7 @@ class SignetContext:
         self._policy_sig_cache: dict[tuple[Any, ...], bool] = {}
         self._host_key_lock = threading.Lock()
         self._host_key_cache: dict[str, bytes] = {}
-        self._tools_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="signet-tools")
+        self._tools_pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="signet-tools")
         self.oauth_flows = OAuthFlowStore()
         self.feedback_limiter = AgentRateLimiter(max_events=30, window_seconds=60.0)
         self.telemetry_limiter = AgentRateLimiter(max_events=180, window_seconds=60.0)
@@ -3145,9 +3145,22 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     if allowed_up:
                         granted_upstreams.append(up)
 
+                multi_refresh_timeout: float | None = None
+                if force_refresh and len(granted_upstreams) > 1:
+                    raw_timeout = os.environ.get("SIGNET_TOOLS_LIST_REFRESH_TIMEOUT", "").strip()
+                    try:
+                        parsed_timeout = float(raw_timeout) if raw_timeout else 10.0
+                    except ValueError:
+                        parsed_timeout = 10.0
+                    multi_refresh_timeout = max(0.5, parsed_timeout)
+
                 def _fetch(up_item: dict[str, Any]) -> list[dict[str, Any]]:
                     try:
-                        tools = ctx.upstreams.list_tools(up_item, force=force_refresh)
+                        tools = ctx.upstreams.list_tools(
+                            up_item,
+                            force=force_refresh,
+                            timeout_override=multi_refresh_timeout,
+                        )
                     except Exception:
                         return []
                     return filter_tools_for_agent(
