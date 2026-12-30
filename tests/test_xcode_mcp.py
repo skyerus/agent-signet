@@ -72,11 +72,25 @@ class TestXcodeMcpSeatbelt(unittest.TestCase):
                 self.assertEqual(r_env.returncode, 0)
                 self.assertEqual(r_env.stdout, "|")
 
-                r_net = run_in_seatbelt(
-                    [sys.executable, "-c", "import socket; socket.create_connection(('127.0.0.1', 8788), 1)"],
-                    timeout=10,
-                )
+                import socket
+
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen(1)
+                    port = listener.getsockname()[1]
+                    r_net = run_in_seatbelt(
+                        [sys.executable, "-c", f"import socket; socket.create_connection(('127.0.0.1', {port}), 2)"],
+                        cwd=Path(tmp),
+                        timeout=10,
+                    )
+                finally:
+                    listener.close()
                 self.assertNotEqual(r_net.returncode, 0)
+                self.assertTrue(
+                    "PermissionError" in r_net.stderr or "Operation not permitted" in r_net.stderr,
+                    f"Expected Seatbelt network denial (not ConnectionRefusedError), got stderr: {r_net.stderr!r}",
+                )
 
     def test_stdio_mcp_protocol_lists_tools(self):
         env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}

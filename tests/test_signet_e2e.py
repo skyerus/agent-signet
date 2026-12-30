@@ -2170,10 +2170,10 @@ for line in sys.stdin:
 
             def slow_ok_post(path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
                 if path == "/mcp" and payload.get("method") == "tools/call":
-                    time.sleep(0.55)
+                    time.sleep(0.15)
                 return real_post(path, payload, timeout=timeout)
 
-            with patch.object(codemode_bridge, "DEFAULT_EXEC_TIMEOUT", 0.3), patch.object(bridge, "_post", side_effect=slow_ok_post):
+            with patch.object(codemode_bridge, "DEFAULT_EXEC_TIMEOUT", 0.08), patch.object(bridge, "_post", side_effect=slow_ok_post):
                 out = bridge.handle_execute({"code": "res = signet.call('demo-mail/personal:list_messages')\nprint('ok', len(res.get('messages', [])))"})
                 self.assertFalse(out.get("isError"), f"Slow upstream call should not trip local exec timeout: {out}")
                 self.assertIn("ok ", out["content"][0]["text"])

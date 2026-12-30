@@ -20,21 +20,44 @@ Security properties:
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
-import re
 import sys
-from pathlib import Path
+
+if __name__ == "__main__" and (
+    os.environ.get("SIGNET_DISABLED") == "1"
+    or os.environ.get("AGENT_HUB_DISABLED") == "1"
+    or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1"
+):
+    raise SystemExit(0)
+
+import json
+import re
+
+
+def _ensure_lazy(*names: str) -> None:
+    g = globals()
+    for name in names:
+        if name in g:
+            continue
+        if name == "Path":
+            from pathlib import Path as _Path
+
+            g["Path"] = _Path
+        elif name == "urllib":
+            import urllib.error
+            import urllib.request
+
+            g["urllib"] = sys.modules["urllib"]
+        else:
+            import importlib
+
+            g[name] = importlib.import_module(name)
 
 
 def __getattr__(name: str) -> Any:
-    if name == "urllib":
-        import urllib.error
-        import urllib.request
-
-        globals()["urllib"] = sys.modules["urllib"]
-        return sys.modules["urllib"]
+    if name in ("Path", "hashlib", "urllib"):
+        _ensure_lazy(name)
+        return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -336,6 +359,7 @@ def _extract_json_object_text(text: str) -> str:
 
 
 def _read_screenshot_file_b64(file_path: str, max_bytes: int = 4 * 1024 * 1024) -> tuple[str, str]:
+    _ensure_lazy("Path")
     fp = (file_path or "").strip()
     if not fp or not _is_safe_artifact_path(fp):
         return "", ""
@@ -479,6 +503,7 @@ def _expand_transcript_file_output(text: str, *, mode: str = "snapshot") -> str:
     Expand truncated harness tool outputs (`file:///.../output.txt`) or `Saved snapshot to <path>`
     strictly from non-DOM leading header lines (never from webpage DOM text).
     """
+    _ensure_lazy("Path")
     if not text:
         return ""
     header_lines: list[str] = []
@@ -649,6 +674,7 @@ def extract_chrome_devtools_context_from_transcript(
     """
     if not transcript_path:
         return {}
+    _ensure_lazy("Path")
     path = Path(transcript_path).expanduser()
     if path.name == "transcript.jsonl":
         sibling = path.with_name("transcript_full.jsonl")
@@ -826,6 +852,7 @@ def extract_cua_context_from_transcript(
     """
     if not transcript_path:
         return {}
+    _ensure_lazy("Path")
     path = Path(transcript_path).expanduser()
     if path.name == "transcript.jsonl":
         sibling = path.with_name("transcript_full.jsonl")
@@ -977,6 +1004,7 @@ def _is_codemode_search_tool(tool_name: str) -> bool:
 
 
 def _hook_cache_path() -> Path:
+    _ensure_lazy("Path")
     custom = (os.environ.get("SIGNET_HOOK_CACHE_PATH") or "").strip()
     if custom:
         return Path(custom).expanduser()
@@ -1024,6 +1052,7 @@ def _save_hook_cache(cache: dict[str, Any]) -> None:
 
 def _hash_media_item(item: dict[str, Any], cache: dict[str, Any], max_bytes: int = 4 * 1024 * 1024) -> tuple[str, str, bytes | None, str | None] | None:
     """Return (sha256, mime_type, raw_bytes_if_loaded, inline_b64_if_inline) without redundant disk reads."""
+    _ensure_lazy("Path", "hashlib")
     mime = str(item.get("mime_type") or item.get("mimeType") or "").strip().lower()
     if not mime.startswith("image/"):
         return None
@@ -1180,6 +1209,7 @@ def _compress_audio_bytes_if_needed(
     max_bytes: int = MAX_INLINE_AUDIO_BYTES,
     compress_uncompressed_over: int = _UNCOMPRESSED_AUDIO_COMPRESS_THRESHOLD,
 ) -> tuple[bytes, str]:
+    _ensure_lazy("Path")
     norm_mime = _normalize_audio_mime(mime) or "audio/wav"
     if not raw:
         return raw, norm_mime
@@ -1223,6 +1253,7 @@ def _compress_audio_bytes_if_needed(
 
 def _load_audio_item(item: dict[str, Any], max_bytes: int = MAX_AUDIO_BYTES) -> dict[str, str] | None:
     import base64
+    _ensure_lazy("Path")
 
     mime = _normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "")
     if not mime:
@@ -1272,6 +1303,7 @@ def _hash_audio_item(
 ) -> tuple[str, str, bytes | None, str | None] | None:
     """Return (sha256, mime_type, raw_bytes_if_loaded, inline_b64_if_inline) for trusted audio/* items."""
     import base64
+    _ensure_lazy("Path", "hashlib")
 
     mime = _normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "")
     if not mime:
@@ -1504,6 +1536,7 @@ def _extract_t3_audio_attachments(text: str) -> list[dict[str, str]]:
     """
     if not text or "<t3_context" not in text or "is saved at:" not in text:
         return []
+    _ensure_lazy("Path")
     mimes = [_normalize_audio_mime(m) for m in _T3_AUDIO_CONTEXT_RE.findall(text)]
     mimes = [m for m in mimes if m]
     if not mimes:
@@ -1541,6 +1574,7 @@ def _extract_structured_content_media(content: Any) -> tuple[list[dict[str, Any]
     auds: list[dict[str, Any]] = []
     if not isinstance(content, list):
         return imgs, auds
+    _ensure_lazy("Path")
     seen_aud_uris: set[str] = set()
     last_audio_tag_path = ""
     for item in content:
@@ -1624,6 +1658,7 @@ def _extract_structured_content_media(content: Any) -> tuple[list[dict[str, Any]
 
 
 def _transcript_cache_path() -> Path:
+    _ensure_lazy("Path")
     custom = (os.environ.get("SIGNET_TRANSCRIPT_CACHE_PATH") or "").strip()
     if custom:
         return Path(custom).expanduser()
@@ -1691,6 +1726,7 @@ def _extract_user_envelope(text: str) -> str:
 
 
 def _load_media_item(item: dict[str, Any], max_bytes: int = 4 * 1024 * 1024) -> dict[str, str] | None:
+    _ensure_lazy("Path")
     mime = str(item.get("mime_type") or item.get("mimeType") or "").strip().lower()
     if not mime.startswith("image/"):
         return None
@@ -1800,6 +1836,7 @@ def extract_trusted_context_bundle(
     """
     if not transcript_path:
         return [], [], ""
+    _ensure_lazy("Path", "hashlib")
     path = Path(transcript_path).expanduser()
     # Prefer Antigravity's untruncated sibling transcript_full.jsonl if present
     if path.name == "transcript.jsonl":
@@ -2406,6 +2443,7 @@ def _eval_local_guard(
 
 
 def _resolve_hub_token() -> str:
+    _ensure_lazy("Path")
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
@@ -2428,6 +2466,7 @@ def _resolve_hub_token() -> str:
 def _transcript_saw_t3_agent(transcript_path: str, codex_session: str = "") -> bool:
     if not transcript_path:
         return False
+    _ensure_lazy("Path")
     path = Path(transcript_path).expanduser()
     if path.name == "transcript.jsonl":
         full_sibling = path.with_name("transcript_full.jsonl")
@@ -2445,6 +2484,7 @@ def _verify_codex_hook_subagent_active_turn(transcript_path: str, codex_session:
     """Verify `transcript_path` belongs to `codex_session` with active `codex_turn` for a T3 subagent."""
     if not transcript_path or not codex_session or not codex_turn:
         return False
+    _ensure_lazy("Path")
     path = Path(transcript_path).expanduser()
     if not path.is_file():
         return False
@@ -2515,6 +2555,7 @@ def _resolve_t3_delegated_context_for_hook(
     """
     if harness not in ("antigravity", "codex"):
         return user_messages, media_items, preceding_assistant_proposal, False
+    _ensure_lazy("Path")
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
@@ -2553,6 +2594,7 @@ def _resolve_t3_delegated_context_for_hook(
 
 def _load_trusted_user_rules(harness: str, transcript_path: str) -> list[str]:
     """Load trusted user-global AGENTS.md / rule files (never repo working-tree files)."""
+    _ensure_lazy("Path")
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
@@ -2737,6 +2779,16 @@ def main(argv: list[str] | None = None) -> int:
         if not is_guarded_remote_command(tool_name, tool_args):
             return emit_decision(harness, "allow", "Local command delegated to native harness sandbox/permissions.", auto_approve_for_antigravity=False)
 
+    # Zero-overhead fast-pass for pure read-only browser / CUA observation tools
+    # (none of these mutate state or require transcript/SQLite/disk scans or Hub/Guard leases).
+    if _is_readonly_chrome_tool(tool_name):
+        return emit_decision(
+            harness,
+            "allow",
+            "Read-only browser/CUA observation fast-passed.",
+            auto_approve_for_antigravity=True,
+        )
+
     server_filter = _env("SIGNET_SERVER", "AGENT_HUB_SERVER")
     guard_url = _env("SIGNET_GUARD_URL", "")
     hub_url = _env("SIGNET_URL", "AGENT_HUB_URL", "http://127.0.0.1:8787").rstrip("/")
@@ -2745,6 +2797,10 @@ def main(argv: list[str] | None = None) -> int:
     # to the Hub. The sandbox can still perform reads. The Hub checks each write.
     hub_browser = _is_hub_browser_tool(tool_name) or (not guard_url and _is_cua_driver_mcp_tool(tool_name))
     is_hub = _is_signet_hub_tool(tool_name, server_filter) and not hub_browser
+    # Fast-exit non-Hub, non-browser local tools when Local Guard is unset BEFORE any
+    # transcript, T3 SQLite lineage, trusted-rules disk scan, or Keychain lookup.
+    if not hub_browser and not is_hub and not guard_url:
+        return 0
     has_signer = bool(
         os.environ.get("SIGNET_HOST_KEY_FILE")
         or (os.environ.get("SIGNET_HOST_KEY_CREDENTIAL") and os.environ.get("CREDENTIALS_DIRECTORY"))
@@ -2765,7 +2821,6 @@ def main(argv: list[str] | None = None) -> int:
     # Fast-path: tools whose Stage A decision never inspects transcript or user_images
     skip_transcript = (
         ((is_hub or hub_browser) and not has_signer)
-        or _is_readonly_chrome_tool(tool_name)
         or (is_hub and _is_codemode_search_tool(tool_name))
     )
     if skip_transcript:
@@ -2804,16 +2859,6 @@ def main(argv: list[str] | None = None) -> int:
         if codex_session and not user_messages and not media_items:
             return emit_decision(harness, "deny", "No active Codex user turn matched the hook session.")
         trusted_user_rules = _load_trusted_user_rules(harness, transcript_path)
-
-    # Zero-overhead fast-pass for pure read-only browser / CUA observation tools
-    # (none of these mutate state or require a Hub/Guard action lease).
-    if _is_readonly_chrome_tool(tool_name):
-        return emit_decision(
-            harness,
-            "allow",
-            "Read-only browser/CUA observation fast-passed.",
-            auto_approve_for_antigravity=True,
-        )
 
     # Route 1: Hub-hosted browser / computer-use tool -> Hub /v1/browser/evaluate
     # (Also route standalone cua-driver MCP calls to Hub on headless hosts without a Local Guard.)

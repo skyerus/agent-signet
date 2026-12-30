@@ -159,7 +159,7 @@ class TestAgyJudgeResilience(unittest.TestCase):
         mock_run.assert_not_called()
 
     def test_warm_worker_lock_timeout_fails_fast_without_cold_cli_stampede(self) -> None:
-        judge = AlignmentJudge(JudgeConfig(provider="agy-cli", model="gemini-4-hydrogen-low", timeout_seconds=1.0))
+        judge = AlignmentJudge(JudgeConfig(provider="agy-cli", model="gemini-4-hydrogen-low", timeout_seconds=0.05))
         self.addCleanup(judge.close)
         # Simulate another call holding the warm ACP worker lock across a burst
         judge._agy_worker._lock.acquire()
@@ -210,7 +210,7 @@ class TestAgyJudgeResilience(unittest.TestCase):
         self.assertIsNone(worker._proc)
 
     def test_cold_cli_semaphore_prevents_unbounded_concurrent_spawns(self) -> None:
-        judge = AlignmentJudge(JudgeConfig(provider="agy-cli", model="gemini-4-hydrogen-low", timeout_seconds=1.0))
+        judge = AlignmentJudge(JudgeConfig(provider="agy-cli", model="gemini-4-hydrogen-low", timeout_seconds=0.05))
         self.addCleanup(judge.close)
         # Exhaust both cold-CLI slots
         self.assertTrue(judge._cold_cli_sem.acquire(blocking=False))
