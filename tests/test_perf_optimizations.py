@@ -420,6 +420,66 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertEqual(call_count[0], 6)
         judge.close()
 
+    def test_a3_006_hooks_defer_heavy_imports_and_skip_scans_on_fast_exit(self) -> None:
+        import subprocess
+
+        probe_code = (
+            "import importlib.util, io, json, sys\n"
+            "script, payload = sys.argv[1], sys.argv[2]\n"
+            "spec = importlib.util.spec_from_file_location('hook_probe', script)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "if hasattr(mod, 'extract_trusted_context_bundle'):\n"
+            "    def _boom(*a, **kw): raise AssertionError('transcript scan should be skipped on fast-exit')\n"
+            "    mod.extract_trusted_context_bundle = _boom\n"
+            "sys.stdin = io.StringIO(payload)\n"
+            "sys.stdout = io.StringIO()\n"
+            "rc = mod.main([])\n"
+            "heavy = [m for m in ('urllib.request', 'ssl', 'http.client', 'argparse', 'subprocess', 'hashlib', 'pathlib') if m in sys.modules]\n"
+            "sys.__stdout__.write(json.dumps({'rc': rc, 'heavy': heavy}))\n"
+        )
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("SIGNET_", "AGENT_HUB_", "CREDENTIALS_DIRECTORY"))
+        }
+        clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        cases = [
+            (ROOT / "adapters" / "pretool_hook.py", {"SIGNET_DISABLED": "1"}, "{}"),
+            (
+                ROOT / "adapters" / "pretool_hook.py",
+                {},
+                json.dumps({"tool_name": "read_file", "tool_input": {"Path": "/tmp/a.txt"}, "transcript_path": "/tmp/fake.jsonl"}),
+            ),
+            (
+                ROOT / "adapters" / "pretool_hook.py",
+                {},
+                json.dumps({"tool_name": "mcp__chrome_devtools__list_pages", "tool_input": {}, "transcript_path": "/tmp/fake.jsonl"}),
+            ),
+            (
+                ROOT / "adapters" / "posttool_hook.py",
+                {},
+                json.dumps({"tool_name": "read_file", "tool_input": {}, "tool_response": ""}),
+            ),
+            (
+                ROOT / "adapters" / "intent_hook.py",
+                {},
+                json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}),
+            ),
+        ]
+        for script_path, extra_env, payload in cases:
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_code, str(script_path), payload],
+                env={**clean_env, **extra_env},
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["rc"], 0, f"{script_path} failed: {res}")
+            self.assertEqual(res["heavy"], [], f"{script_path} eagerly imported heavy modules on fast-exit: {res['heavy']}")
+
 
 if __name__ == "__main__":
     unittest.main()

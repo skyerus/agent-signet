@@ -17,19 +17,31 @@ Security properties:
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time
 
 
-def __getattr__(name: str) -> Any:
-    if name == "urllib":
-        import urllib.error
-        import urllib.request
+def _ensure_lazy(*names: str) -> None:
+    g = globals()
+    for name in names:
+        if name in g:
+            continue
+        if name == "urllib":
+            import urllib.error
+            import urllib.request
 
-        globals()["urllib"] = sys.modules["urllib"]
-        return sys.modules["urllib"]
+            g["urllib"] = sys.modules["urllib"]
+        else:
+            import importlib
+
+            g[name] = importlib.import_module(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("json", "urllib"):
+        _ensure_lazy(name)
+        return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -65,6 +77,7 @@ def _resolve_hub_token() -> str:
 
 
 def _post_signed(hub_url: str, path: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
+    _ensure_lazy("json", "urllib")
     import urllib.request
 
     _ensure_src_path()
@@ -116,6 +129,7 @@ def _read_codex_session_source(transcript_path: str, session_id: str) -> tuple[s
     expanded = os.path.expanduser(transcript_path)
     if not os.path.isfile(expanded):
         return "", ""
+    _ensure_lazy("json")
     try:
         with open(expanded, "r", encoding="utf-8", errors="replace") as f:
             first = json.loads(f.readline())
@@ -199,6 +213,7 @@ def _prewarm_local_guard_audio(guard_url: str, audio_items: list[dict[str, Any]]
                 return {"ok": True, "skipped": "already_prewarmed", "cached_audio_hashes": aud_refs}
 
     def _send(auds: list[dict[str, str]], arefs: list[str]) -> dict[str, Any]:
+        _ensure_lazy("json", "urllib")
         import urllib.request
 
         body: dict[str, Any] = {}
@@ -477,15 +492,26 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("SIGNET_DISABLED") == "1" or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1":
         print("{}")
         return 0
-    _ensure_src_path()
-    from agent_signet.host_auth import has_host_key as _has_host_key
-
-    has_host_key = _has_host_key()
     guard_url = _env("SIGNET_GUARD_URL")
+    has_signer_hint = bool(
+        (os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
+        or (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+    )
+    if not has_signer_hint and not guard_url:
+        print("{}")
+        return 0
+    if has_signer_hint:
+        _ensure_src_path()
+        from agent_signet.host_auth import has_host_key as _has_host_key
+
+        has_host_key = _has_host_key()
+    else:
+        has_host_key = False
     if not has_host_key and not guard_url:
         print("{}")
         return 0
 
+    _ensure_lazy("json")
     raw = sys.stdin.read().strip()
     if not raw:
         print("{}")

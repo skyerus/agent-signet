@@ -51,11 +51,61 @@ class PublisherTest(unittest.TestCase):
                 return publisher.verified(sha)
 
         self.assertTrue(check(run, jobs))
+        # Real ci.yml runs include additional jobs (e.g. agent-guidance); all jobs must succeed on sha
+        three_jobs = jobs + [dict(name="agent-guidance", head_sha=sha, conclusion="success")]
+        self.assertTrue(check(run, three_jobs))
+        self.assertFalse(check(run, jobs + [dict(name="agent-guidance", head_sha=sha, conclusion="failure")]))
+        self.assertFalse(check(run, jobs + [dict(name="agent-guidance", head_sha=sha, conclusion="skipped")]))
         for change in (dict(event="pull_request"), dict(head_sha="a" * 40), dict(conclusion="failure")):
             self.assertFalse(check(run | change, jobs))
         self.assertFalse(check(run, jobs[:1]))
         self.assertFalse(check(run, [jobs[0], dict(jobs[1], conclusion="skipped")]))
         self.assertFalse(check(run, [jobs[0], dict(jobs[1], head_sha="a" * 40)]))
+
+    def test_publish_does_not_delete_verified_ref_before_verification_succeeds(self):
+        spec = importlib.util.spec_from_file_location("publisher_preserve", ROOT / "deploy/publish_verified.py")
+        publisher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(publisher)
+        good_sha = "1" * 40
+        new_sha = "2" * 40
+        git_calls: list[tuple[str, ...]] = []
+
+        def fake_run(cmd, **_kwargs):
+            # cmd = ["/usr/bin/git", "--git-dir", str(repo), *args]
+            args = tuple(cmd[3:])
+            git_calls.append(args)
+            if args[:2] == ("rev-parse", "refs/heads/main"):
+                return subprocess.CompletedProcess(cmd, 0, stdout=new_sha + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td)
+            with (
+                patch.object(publisher.subprocess, "run", side_effect=fake_run),
+                patch.object(publisher, "verified", return_value=False),
+            ):
+                with self.assertRaises(SystemExit):
+                    publisher.publish(repo_dir)
+            # Must never delete refs/signet/verified before verification succeeds
+            self.assertFalse(
+                any(args[:2] == ("update-ref", "-d") for args in git_calls),
+                f"publish() deleted refs/signet/verified before verification: {git_calls}",
+            )
+            self.assertFalse(
+                any(args[:2] == ("update-ref", "refs/signet/verified") for args in git_calls),
+                f"publish() mutated refs/signet/verified on failed verification: {git_calls}",
+            )
+
+            # When verified succeeds, update-ref advances atomically to new_sha
+            git_calls.clear()
+            with (
+                patch.object(publisher.subprocess, "run", side_effect=fake_run),
+                patch.object(publisher, "verified", return_value=True),
+            ):
+                publisher.publish(repo_dir)
+            self.assertIn(("update-ref", "refs/signet/verified", new_sha), git_calls)
+            self.assertNotIn(("update-ref", "-d", "refs/signet/verified"), git_calls)
+            self.assertNotEqual(good_sha, new_sha)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX release host")

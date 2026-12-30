@@ -130,6 +130,23 @@ class TestDigest20261224Fixes(unittest.TestCase):
                     self.assertEqual(res.get("decision"), "deny")
                     self.assertIn("reused_nonce", res.get("reason", ""))
 
+            # 3) Verify SQLite audit_log actually persisted both specific host-proof failure reasons
+            audit_rows = ctx.store.list_audit(limit=50)
+            unverified_rows = [
+                r
+                for r in audit_rows
+                if r.get("tier") == "unverified_intent" and r.get("decision") == "deny"
+            ]
+            reasons = [str(r.get("reason") or "") for r in unverified_rows]
+            self.assertTrue(
+                any("invalid_signature" in reason for reason in reasons),
+                f"Expected invalid_signature audit row in SQLite audit_log, got: {audit_rows}",
+            )
+            self.assertTrue(
+                any("reused_nonce" in reason for reason in reasons),
+                f"Expected reused_nonce audit row in SQLite audit_log, got: {audit_rows}",
+            )
+
     def test_intent_hook_post_signed_scales_timeout_and_mints_fresh_proof_on_expiry_retry(self) -> None:
         intent_hook = _load_module("signet_intent_hook_digest24_test", "adapters/intent_hook.py")
         seen_proofs: list[str] = []

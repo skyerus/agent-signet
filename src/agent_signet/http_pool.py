@@ -46,6 +46,22 @@ class _PoolEntry:
         self.last_used = last_used
 
 
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "apikey",
+        "x-signet-host",
+        "x-goog-api-key",
+        "xi-api-key",
+        "host",
+    }
+)
+_REDIRECT_BODY_HEADERS = frozenset({"content-length", "content-type", "transfer-encoding"})
+
+
 class HTTPConnectionPool:
     """Thread-safe per-(scheme, host, port) HTTP/1.1 keep-alive connection pool."""
 
@@ -53,11 +69,15 @@ class HTTPConnectionPool:
         self,
         *,
         max_per_host: int = 8,
+        max_hosts: int = 64,
         idle_ttl_seconds: float = 45.0,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._max_per_host = max(1, int(max_per_host))
+        self._max_hosts = max(1, int(max_hosts))
         self._idle_ttl = max(1.0, float(idle_ttl_seconds))
+        self._sweep_interval = min(self._idle_ttl, 30.0)
+        self._last_sweep = 0.0
         self._ssl_ctx = ssl_context
         self._ssl_lock = threading.Lock()
         self._lock = threading.Lock()
@@ -90,12 +110,54 @@ class HTTPConnectionPool:
         except Exception:
             pass
 
+    def _sweep_idle_locked(self, now: float, *, force: bool = False) -> list[http.client.HTTPConnection]:
+        """Collect expired/dead connections across ALL host pools and cap total distinct hosts."""
+        if not force and (now - self._last_sweep) < self._sweep_interval and len(self._pools) <= self._max_hosts:
+            return []
+        self._last_sweep = now
+        stale: list[http.client.HTTPConnection] = []
+        empty_keys: list[tuple[str, str, int]] = []
+        for pool_key, q in self._pools.items():
+            kept: deque[_PoolEntry] = deque()
+            while q:
+                entry = q.popleft()
+                if (now - entry.last_used) <= self._idle_ttl and entry.conn.sock is not None:
+                    kept.append(entry)
+                else:
+                    stale.append(entry.conn)
+            if kept:
+                q.extend(kept)
+            else:
+                empty_keys.append(pool_key)
+        for pool_key in empty_keys:
+            self._pools.pop(pool_key, None)
+        while len(self._pools) > self._max_hosts:
+            oldest_key = min(
+                self._pools,
+                key=lambda pk: self._pools[pk][-1].last_used if self._pools[pk] else 0.0,
+            )
+            old_q = self._pools.pop(oldest_key, None)
+            if old_q:
+                while old_q:
+                    stale.append(old_q.popleft().conn)
+        return stale
+
+    def sweep_idle(self, *, now: float | None = None) -> int:
+        """Close and remove expired idle sockets across all cached hosts. Returns count closed."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            stale = self._sweep_idle_locked(ts, force=True)
+        for conn in stale:
+            self._close_quietly(conn)
+        return len(stale)
+
     def _acquire(self, key: tuple[str, str, int], timeout: float) -> tuple[http.client.HTTPConnection, bool]:
         """Return (connection, is_reused)."""
         now = time.monotonic()
         stale: list[http.client.HTTPConnection] = []
         chosen: http.client.HTTPConnection | None = None
         with self._lock:
+            stale.extend(self._sweep_idle_locked(now))
             q = self._pools.get(key)
             if q:
                 while q:
@@ -123,17 +185,19 @@ class HTTPConnectionPool:
         if conn.sock is None:
             self._close_quietly(conn)
             return
-        evicted: http.client.HTTPConnection | None = None
+        now = time.monotonic()
+        to_close: list[http.client.HTTPConnection] = []
         with self._lock:
             q = self._pools.get(key)
             if q is None:
                 q = deque()
                 self._pools[key] = q
-            q.append(_PoolEntry(conn, time.monotonic()))
+            q.append(_PoolEntry(conn, now))
             while len(q) > self._max_per_host:
-                evicted = q.popleft().conn
-        if evicted is not None:
-            self._close_quietly(evicted)
+                to_close.append(q.popleft().conn)
+            to_close.extend(self._sweep_idle_locked(now))
+        for stale_conn in to_close:
+            self._close_quietly(stale_conn)
 
     def request(
         self,
@@ -189,18 +253,25 @@ class HTTPConnectionPool:
                 if loc:
                     next_url = urllib.parse.urljoin(current_url, loc)
                     next_parsed = urllib.parse.urlsplit(next_url)
-                    # Never leak Authorization/Cookie headers cross-origin on redirect
-                    if (
-                        (next_parsed.scheme or "").lower() != scheme
-                        or (next_parsed.hostname or "").lower() != host.lower()
-                        or (next_parsed.port or (443 if next_parsed.scheme == "https" else 80)) != port
-                    ):
+                    # Never leak auth / API-key / Signet / Host headers cross-origin on redirect
+                    next_scheme = (next_parsed.scheme or "").lower()
+                    next_host = (next_parsed.hostname or "").lower()
+                    next_port = next_parsed.port or (443 if next_scheme == "https" else 80)
+                    if next_scheme != scheme or next_host != host.lower() or next_port != port:
                         headers = {
-                            k: v for k, v in (headers or {}).items() if k.lower() not in ("authorization", "cookie")
+                            k: v
+                            for k, v in (headers or {}).items()
+                            if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS
                         }
                     if resp.status == 303 or (resp.status in (301, 302) and current_method == "POST"):
                         current_method = "GET"
                         current_body = None
+                        if headers:
+                            headers = {
+                                k: v
+                                for k, v in headers.items()
+                                if k.lower() not in _REDIRECT_BODY_HEADERS
+                            }
                     current_url = next_url
                     redirects_left -= 1
                     continue
@@ -235,14 +306,17 @@ class HTTPConnectionPool:
         body: bytes | None,
         timeout: float,
     ) -> PooledHTTPResponse:
+        is_non_idempotent = method.upper() in ("POST", "PATCH", "DELETE")
         for attempt in range(2):
             conn, reused = self._acquire(key, timeout)
+            response_started = False
             try:
                 if conn.sock is None:
                     conn.connect()
                     self._configure_socket(conn, timeout)
                 conn.request(method, target, body=body, headers=headers)
                 http_resp = conn.getresponse()
+                response_started = True
                 data = http_resp.read()
                 status = http_resp.status
                 reason = http_resp.reason
@@ -256,16 +330,22 @@ class HTTPConnectionPool:
             except TimeoutError:
                 self._close_quietly(conn)
                 raise
+            except (BrokenPipeError, http.client.RemoteDisconnected):
+                self._close_quietly(conn)
+                # Stale keep-alive socket closed before response began -> safe single retry
+                if reused and attempt == 0 and not response_started:
+                    continue
+                raise
             except (
                 http.client.HTTPException,
-                BrokenPipeError,
                 ConnectionResetError,
                 ConnectionAbortedError,
                 OSError,
             ):
                 self._close_quietly(conn)
-                # Only retry transparently when a reused keep-alive connection went stale!
-                if reused and attempt == 0:
+                # Never retry non-idempotent methods (POST/PATCH/DELETE) on arbitrary post-write
+                # HTTPException / ConnectionResetError / OSError where the server may have executed.
+                if reused and attempt == 0 and not is_non_idempotent:
                     continue
                 raise
         raise RuntimeError("HTTP connection pool exhausted retry attempts")

@@ -72,9 +72,11 @@ def _verify_visual_checkout_match(
     action_args: dict[str, Any],
 ) -> tuple[bool, str, dict[str, Any]]:
     """Fail-closed visual similarity check when exact capture_sha256 differs due to minor animations."""
-    if grounded_origin and live_url:
+    if grounded_origin:
         live_origin = extract_origin(live_url)
-        if live_origin and live_origin != grounded_origin:
+        if not live_origin:
+            return False, "Live checkout origin is missing or non-HTTP(S); re-approval is required.", {}
+        if live_origin != grounded_origin:
             return False, "Live checkout origin changed since approval; re-approval is required.", {}
 
     try:
@@ -289,9 +291,40 @@ def build_cart_mandate(
     return mandate, digest
 
 
+# Standard ASN.1 DER SubjectPublicKeyInfo header for uncompressed NIST P-256 (secp256r1 / prime256v1)
+# SEQUENCE (89) { SEQUENCE (19) { OID 1.2.840.10045.2.1, OID 1.2.840.10045.3.1.7 }, BIT STRING (66, 0 unused) }
+_P256_SPKI_DER_PREFIX = bytes.fromhex(
+    "3059301306072a8648ce3d020106082a8648ce3d030107034200"
+)
+
+
+def _encode_der_int(val: int) -> bytes:
+    if val <= 0:
+        raise ValueError("ECDSA signature integer must be positive")
+    raw = val.to_bytes((val.bit_length() + 7) // 8, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return bytes([0x02, len(raw)]) + raw
+
+
+def _encode_der_ecdsa_sig(r: int, s: int) -> bytes:
+    body = _encode_der_int(r) + _encode_der_int(s)
+    return bytes([0x30, len(body)]) + body
+
+
+def _extract_p256_x963_point(raw_pub: bytes) -> bytes:
+    if len(raw_pub) == 65 and raw_pub[0] == 0x04:
+        return raw_pub
+    if len(raw_pub) == len(_P256_SPKI_DER_PREFIX) + 65 and raw_pub.startswith(_P256_SPKI_DER_PREFIX):
+        point = raw_pub[len(_P256_SPKI_DER_PREFIX) :]
+        if point[0] == 0x04:
+            return point
+    raise ValueError("Public key must be an uncompressed ECDSA P-256 (SECP256R1) X9.63 or SPKI DER key")
+
+
 def verify_p256_signature(message: bytes, signature_b64: str, public_key_b64: str) -> str:
     """
-    Verify an ECDSA P-256 SHA-256 signature over `message`.
+    Verify an ECDSA P-256 SHA-256 signature over `message` (zero-dependency pure-Python fallback).
 
     Accepts:
       - Public key: raw 65-byte uncompressed X9.63 point (iOS SecKey/CryptoKit native) OR X.509 SPKI DER.
@@ -299,14 +332,7 @@ def verify_p256_signature(message: bytes, signature_b64: str, public_key_b64: st
 
     Returns SHA-256 hex fingerprint of the decoded public key bytes.
     """
-    try:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import ec
-        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-        from cryptography.hazmat.primitives.serialization import load_der_public_key
-    except Exception as exc:
-        raise RuntimeError(f"P-256 signature verification requires 'cryptography': {exc}") from exc
+    from .touchid import _parse_pubkey_point, verify_p256_ecdsa_sha256
 
     if not isinstance(signature_b64, str) or not signature_b64.strip():
         raise ValueError("Missing signature_b64")
@@ -319,31 +345,20 @@ def verify_p256_signature(message: bytes, signature_b64: str, public_key_b64: st
     except Exception as exc:
         raise ValueError(f"Invalid base64 encoding: {exc}") from exc
 
-    if len(raw_pub) == 65 and raw_pub[0] == 0x04:
-        try:
-            public_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw_pub)
-        except Exception as exc:
-            raise ValueError(f"Invalid X9.63 P-256 public key: {exc}") from exc
-    else:
-        try:
-            loaded = load_der_public_key(raw_pub)
-        except Exception as exc:
-            raise ValueError(f"Invalid SPKI public key: {exc}") from exc
-        if not isinstance(loaded, ec.EllipticCurvePublicKey) or not isinstance(loaded.curve, ec.SECP256R1):
-            raise ValueError("Public key must be an ECDSA P-256 (SECP256R1) key")
-        public_key = loaded
+    x963_pub = _extract_p256_x963_point(raw_pub)
+    pubkey_hex = x963_pub.hex()
+    if _parse_pubkey_point(pubkey_hex) is None:
+        raise ValueError("Invalid X9.63 P-256 public key point")
 
     if len(raw_sig) == 64:
         r = int.from_bytes(raw_sig[:32], "big")
         s = int.from_bytes(raw_sig[32:], "big")
-        der_sig = encode_dss_signature(r, s)
+        der_sig = _encode_der_ecdsa_sig(r, s)
     else:
         der_sig = raw_sig
 
-    try:
-        public_key.verify(der_sig, message, ec.ECDSA(hashes.SHA256()))
-    except InvalidSignature as exc:
-        raise ValueError("Purchase approval signature verification failed") from exc
+    if not verify_p256_ecdsa_sha256(pubkey_hex, message, der_sig.hex()):
+        raise ValueError("Purchase approval signature verification failed")
 
     return hashlib.sha256(raw_pub).hexdigest()
 
@@ -606,6 +621,15 @@ class PurchaseMandateManager:
             return False, f"Purchase mandate is '{record['status']}', not approved.", None
         if time.time() > float(record["expires_at"]):
             return False, "Approved purchase mandate has expired.", None
+
+        grounded_origin = str(record["mandate"].get("grounded_origin") or "")
+        if grounded_origin and live_observation is not None:
+            live_url = str(getattr(live_observation, "url", "") or "")
+            live_origin = extract_origin(live_url)
+            if not live_origin:
+                return False, "Live checkout origin is missing or non-HTTP(S); re-approval is required.", None
+            if live_origin != grounded_origin:
+                return False, "Live checkout origin changed since approval; re-approval is required.", None
 
         match_mode = "exact"
         visual_metrics: dict[str, Any] = {}

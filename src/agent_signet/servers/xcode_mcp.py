@@ -12,14 +12,20 @@ loopback services (`127.0.0.1`).
 from __future__ import annotations
 
 import base64
-import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from agent_signet.servers._stdio_common import scrub_secrets, serve_mcp_stdio, validate_header_value
+
+_SIMULATOR_UDID_RE = re.compile(
+    r"^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})$"
+)
 
 SENSITIVE_HOME_SUBPATHS = (
     ".ssh",
@@ -114,6 +120,47 @@ def _validate_workspace_path(raw_path: str) -> Path:
     return resolved
 
 
+def _validate_udid(raw_udid: Any, *, allow_booted: bool = False, label: str = "udid") -> str:
+    s = validate_header_value(raw_udid, label)
+    if s.startswith("-"):
+        raise ValueError(f"Invalid {label}: leading '-' flags are not allowed.")
+    if allow_booted and s == "booted":
+        return "booted"
+    if not _SIMULATOR_UDID_RE.fullmatch(s):
+        allowed_desc = "a simulator/device UDID or 'booted'" if allow_booted else "a simulator/device UDID"
+        raise ValueError(f"Invalid {label} {s!r}: expected {allowed_desc}.")
+    return s
+
+
+def _validate_project_subpath(
+    proj_dir: Path,
+    raw_subpath: Any,
+    *,
+    label: str,
+    expected_suffix: str,
+) -> str:
+    s = validate_header_value(raw_subpath, label)
+    if s.startswith("-"):
+        raise ValueError(f"Invalid {label}: leading '-' flags are not allowed.")
+    p = Path(s)
+    if ".." in p.parts:
+        raise ValueError(f"Invalid {label}: path traversal ('..') is not allowed.")
+    candidate = (proj_dir / p).resolve(strict=False)
+    proj_resolved = proj_dir.resolve()
+    if candidate != proj_resolved and proj_resolved not in candidate.parents:
+        raise PermissionError(f"Invalid {label}: '{s}' escapes project_dir '{proj_resolved}'.")
+    if candidate.suffix.lower() != expected_suffix:
+        raise ValueError(f"Invalid {label}: expected a '{expected_suffix}' bundle inside project_dir.")
+    return str(candidate)
+
+
+def _validate_cli_arg(raw: Any, label: str) -> str:
+    s = validate_header_value(raw, label)
+    if s.startswith("-"):
+        raise ValueError(f"Invalid {label}: leading '-' flags are not allowed.")
+    return s
+
+
 def run_in_seatbelt(
     cmd: list[str],
     *,
@@ -173,7 +220,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "xcode_build",
         "description": "Run native bare-metal `xcodebuild` inside a macOS Seatbelt profile that blocks host credentials and loopback.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -225,22 +272,33 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         if name == "xcode_build":
             proj_dir = _validate_workspace_path(str(args.get("project_dir") or ""))
-            scheme = str(args.get("scheme") or "").strip()
-            if not scheme:
-                raise ValueError("scheme is required.")
+            scheme = _validate_cli_arg(args.get("scheme"), "scheme")
             action = str(args.get("action") or "build").strip()
             if action not in ("build", "build-for-testing", "test"):
                 raise ValueError(f"Unsupported action '{action}'; expected build, build-for-testing, or test.")
             cmd = ["xcodebuild"]
             if args.get("workspace"):
-                cmd.extend(["-workspace", str(args["workspace"])])
+                ws_path = _validate_project_subpath(
+                    proj_dir, args["workspace"], label="workspace", expected_suffix=".xcworkspace"
+                )
+                cmd.extend(["-workspace", ws_path])
             elif args.get("project"):
-                cmd.extend(["-project", str(args["project"])])
+                proj_path = _validate_project_subpath(
+                    proj_dir, args["project"], label="project", expected_suffix=".xcodeproj"
+                )
+                cmd.extend(["-project", proj_path])
             cmd.extend(["-scheme", scheme])
             if args.get("configuration"):
-                cmd.extend(["-configuration", str(args["configuration"])])
-            udid = str(args.get("simulator_udid") or "").strip()
-            dest = str(args.get("destination") or (f"platform=iOS Simulator,id={udid}" if udid else "")).strip()
+                cmd.extend(["-configuration", _validate_cli_arg(args["configuration"], "configuration")])
+            raw_udid = str(args.get("simulator_udid") or "").strip()
+            udid = _validate_udid(raw_udid, allow_booted=False, label="simulator_udid") if raw_udid else ""
+            raw_dest = str(args.get("destination") or "").strip()
+            if raw_dest:
+                dest = _validate_cli_arg(raw_dest, "destination")
+            elif udid:
+                dest = f"platform=iOS Simulator,id={udid}"
+            else:
+                dest = ""
             if dest:
                 cmd.extend(["-destination", dest])
             if action == "test":
@@ -249,7 +307,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if udid:
                 cmd = _wrap_single_simulator(udid, cmd)
             r = run_in_seatbelt(cmd, cwd=proj_dir, timeout=600)
-            combined = (r.stdout + "\n" + r.stderr).strip()
+            combined = scrub_secrets((r.stdout + "\n" + r.stderr).strip())
             if len(combined) > 32_000:
                 combined = combined[-32_000:]
             return {
@@ -258,7 +316,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
 
         if name == "sim_screenshot":
-            udid = str(args.get("udid") or "booted").strip()
+            udid = _validate_udid(args.get("udid") or "booted", allow_booted=True, label="udid")
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 out_path = tf.name
             try:
@@ -267,7 +325,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     cmd = _wrap_single_simulator(udid, cmd)
                 r = run_in_seatbelt(cmd, timeout=30)
                 if r.returncode != 0:
-                    return {"isError": True, "content": [{"type": "text", "text": (r.stderr or r.stdout).strip()}]}
+                    return {
+                        "isError": True,
+                        "content": [{"type": "text", "text": scrub_secrets((r.stderr or r.stdout).strip())}],
+                    }
                 raw = Path(out_path).read_bytes()
                 return {
                     "content": [
@@ -282,48 +343,16 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
     except Exception as exc:
-        return {"isError": True, "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}]}
+        return {"isError": True, "content": [{"type": "text", "text": scrub_secrets(f"{type(exc).__name__}: {exc}")}]}
 
 
 def serve_stdio() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception:
-            continue
-        rpc_id = req.get("id")
-        method = str(req.get("method") or "")
-        params = req.get("params") if isinstance(req.get("params"), dict) else {}
-        if "id" not in req or rpc_id is None or method.startswith("notifications/"):
-            continue
-        if method == "initialize":
-            resp: dict[str, Any] = {
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "result": {
-                    "protocolVersion": str(params.get("protocolVersion") or "2025-06-18"),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "agent-signet-xcode-local", "version": "0.1.0"},
-                },
-            }
-        elif method == "ping":
-            resp = {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
-        elif method == "tools/list":
-            resp = {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": TOOLS}}
-        elif method == "tools/call":
-            result = _handle_tool_call(
-                str(params.get("name") or ""),
-                params.get("arguments") if isinstance(params.get("arguments"), dict) else {},
-            )
-            resp = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
-        else:
-            resp = {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
-        sys.stdout.write(json.dumps(resp, ensure_ascii=True) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="agent-signet-xcode-local",
+        server_version="0.1.0",
+        tools=TOOLS,
+        call_handler=_handle_tool_call,
+    )
 
 
 if __name__ == "__main__":

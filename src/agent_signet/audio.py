@@ -637,12 +637,10 @@ class AudioTranscriptCache:
             pass
 
     def _prune_locked(self, now: float) -> None:
-        while self._entries:
-            first_k, (exp, _) = next(iter(self._entries.items()))
-            if exp <= now:
-                self._entries.pop(first_k, None)
-            else:
-                break
+        # `move_to_end` updates LRU order without extending fixed TTL, so scan all entries.
+        dead = [k for k, (exp, _) in self._entries.items() if exp <= now]
+        for k in dead:
+            self._entries.pop(k, None)
 
     def get(self, sha256: str) -> str | None:
         key = str(sha256 or "").strip().lower()

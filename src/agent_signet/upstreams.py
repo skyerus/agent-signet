@@ -8,6 +8,7 @@ import re
 import select
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -40,6 +41,11 @@ PEER_RPC_LONG_RUNNING_DEFAULT_TIMEOUT = 210.0  # 180s peer turn default + 30s st
 PEER_RPC_TIMEOUT_HEADROOM = 30.0
 PEER_RPC_MIN_TIMEOUT = 0.1
 PEER_RPC_MAX_TIMEOUT = 660.0
+UPSTREAM_POLL_TIMEOUT_MAX = 330.0
+UPSTREAM_POLL_TIMEOUT_HEADROOM = 30.0
+UPSTREAM_POLL_DEFAULT_TOOLS: dict[tuple[str, str], tuple[float, float]] = {
+    ("instagram", "publish_reel"): (180.0, 120.0),
+}
 PEER_RPC_LONG_RUNNING_TOOLS = frozenset(
     {
         "riptide_send_message",
@@ -101,11 +107,13 @@ def resolve_peer_rpc_timeout(
     is_async_nowait = tool_args.get("wait") is False
 
     arg_timeout: float | None = None
+    arg_is_poll = False
     if method == "tools/call" and not is_async_nowait:
-        for key in ("timeout_seconds", "wait_timeout_seconds", "timeout"):
+        for key in ("timeout_seconds", "wait_timeout_seconds", "poll_timeout_seconds", "timeout"):
             parsed = _parse_positive_timeout(tool_args.get(key))
             if parsed is not None:
                 arg_timeout = parsed
+                arg_is_poll = key == "poll_timeout_seconds"
                 break
 
     if cfg_timeout is not None:
@@ -117,6 +125,8 @@ def resolve_peer_rpc_timeout(
 
     if arg_timeout is not None:
         with_headroom = arg_timeout + PEER_RPC_TIMEOUT_HEADROOM
+        if arg_is_poll:
+            with_headroom = min(with_headroom, UPSTREAM_POLL_TIMEOUT_MAX)
         if cfg_timeout is not None:
             effective = max(base, with_headroom)
         elif tool_name in PEER_RPC_LONG_RUNNING_TOOLS:
@@ -127,6 +137,58 @@ def resolve_peer_rpc_timeout(
         effective = base
 
     return max(PEER_RPC_MIN_TIMEOUT, min(effective, PEER_RPC_MAX_TIMEOUT))
+
+
+def resolve_upstream_call_timeout(
+    cfg: dict[str, Any] | None,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    integration_id: str = "",
+    default_timeout: float | None = None,
+    timeout_override: float | None = None,
+) -> float | None:
+    """
+    Compute upstream RPC timeout for HTTP/stdio tools, honoring `poll_timeout_seconds`
+    and long-running polling tools (such as `instagram:publish_reel`) bounded safely up to 330s.
+    """
+    cfg_map = cfg if isinstance(cfg, dict) else {}
+    base = _parse_positive_timeout(cfg_map.get("timeout"))
+    if base is None:
+        base = _parse_positive_timeout(cfg_map.get("timeout_seconds"))
+    if base is None:
+        base = default_timeout
+
+    if timeout_override is not None:
+        ov = max(0.1, float(timeout_override))
+        return max(0.1, min(base, ov)) if base is not None else ov
+
+    if method != "tools/call":
+        return base
+
+    p = params if isinstance(params, dict) else {}
+    tool_name = str(p.get("name") or "").strip()
+    tool_args = p.get("arguments") if isinstance(p.get("arguments"), dict) else {}
+    if tool_args.get("wait") is False:
+        return base
+
+    integ = str(integration_id or "").strip().lower()
+    tlow = tool_name.lower()
+    poll_val = _parse_positive_timeout(tool_args.get("poll_timeout_seconds"))
+    poll_target: float | None = None
+
+    if (integ, tlow) in UPSTREAM_POLL_DEFAULT_TOOLS:
+        default_poll, headroom = UPSTREAM_POLL_DEFAULT_TOOLS[(integ, tlow)]
+        eff_poll = poll_val if poll_val is not None else default_poll
+        poll_target = min(eff_poll + headroom, UPSTREAM_POLL_TIMEOUT_MAX)
+    elif poll_val is not None:
+        poll_target = min(poll_val + UPSTREAM_POLL_TIMEOUT_HEADROOM, UPSTREAM_POLL_TIMEOUT_MAX)
+
+    if poll_target is None:
+        return base
+    if base is None:
+        return poll_target
+    return max(base, poll_target)
 
 
 @dataclass
@@ -232,6 +294,45 @@ class BuiltinDemoUpstream:
         return {"isError": True, "content": [{"type": "text", "text": f"Unknown demo tool: {name}"}]}
 
 
+_STDIO_BASE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "TZ",
+        "TERM",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "VIRTUAL_ENV",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+    }
+)
+_STDIO_BASE_ENV_PREFIXES = ("LC_", "PYTHON", "NODE_", "SSL_CERT_")
+
+
+def _build_stdio_base_env() -> dict[str, str]:
+    """Build a minimal allowlisted subprocess env so Hub secrets never leak to stdio MCP children."""
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _STDIO_BASE_ENV_KEYS or k.startswith(_STDIO_BASE_ENV_PREFIXES):
+            env[k] = v
+    return env
+
+
 class UpstreamManager:
     """Manages upstream MCP servers & injects decrypted Vault credentials strictly inside Agent Signet."""
 
@@ -248,6 +349,7 @@ class UpstreamManager:
         self._demo_instances: dict[str, BuiltinDemoUpstream] = {}
         self._stdio_procs: dict[str, _StdioEntry] = {}
         self._upstream_locks: dict[str, threading.Lock] = {}
+        self._account_refresh_locks: dict[str, threading.Lock] = {}
         self._http_sessions: dict[str, str] = {}
         self._tool_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._supabase_storage = SupabaseStorageManager()
@@ -277,6 +379,26 @@ class UpstreamManager:
                 lk = threading.Lock()
                 self._upstream_locks[uid] = lk
             return lk
+
+    def _get_account_refresh_lock(self, account_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._account_refresh_locks.get(account_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._account_refresh_locks[account_id] = lk
+            return lk
+
+    def _log_refresh_failure(self, account_id: str, provider: str, kind: str, exc: Exception) -> None:
+        msg = str(exc) or exc.__class__.__name__
+        msg = re.sub(r"(?i)(access_token|refresh_token|client_secret|authorization)=([^&\s]+)", r"\1=[REDACTED]", msg)
+        msg = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[REDACTED]", msg)
+        detail = f"{kind} refresh failed for account '{account_id}' ({provider or 'unknown'}): {msg[:240]}"
+        try:
+            self._store.record_audit("hub", "oauth_refresh_error", f"account:{account_id}", "error", detail, "upstreams", 0)
+        except Exception:
+            pass
+        if os.environ.get("SIGNET_QUIET") != "1":
+            print(f"[signet-upstreams] {detail}", file=sys.stderr, flush=True)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[str]) -> None:
@@ -368,16 +490,33 @@ class UpstreamManager:
                     token_url = self._discover_token_url(issuer)
                     if token_url:
                         secrets_data["token_url"] = token_url
-            if refresh_token and token_url and (not expires_at or time.time() >= (expires_at - 60)):
-                try:
-                    self._refresh_oauth2(acct, secrets_data)
-                except Exception:
-                    pass
-            elif self._should_refresh_instagram_token(acct, secrets_data):
-                try:
-                    self._refresh_instagram_long_lived(acct, secrets_data)
-                except Exception:
-                    pass
+            needs_oauth_refresh = bool(refresh_token and token_url and (not expires_at or time.time() >= (expires_at - 60)))
+            needs_ig_refresh = (not needs_oauth_refresh) and self._should_refresh_instagram_token(acct, secrets_data)
+            if needs_oauth_refresh or needs_ig_refresh:
+                with self._get_account_refresh_lock(account_id):
+                    # Re-read account under the per-account lock so concurrent callers reuse a freshly rotated token.
+                    fresh_acct = self._store.get_account(account_id, include_secrets=True)
+                    if fresh_acct:
+                        acct = fresh_acct
+                        secrets_data = dict(fresh_acct["secrets"])
+                        if not secrets_data.get("token_url") and token_url:
+                            secrets_data["token_url"] = token_url
+                    fresh_expires = float(secrets_data.get("expires_at") or 0)
+                    fresh_refresh = str(secrets_data.get("refresh_token") or "")
+                    fresh_token_url = str(secrets_data.get("token_url") or token_url or "")
+                    if fresh_refresh and fresh_token_url and (not fresh_expires or time.time() >= (fresh_expires - 60)):
+                        secrets_data["token_url"] = fresh_token_url
+                        try:
+                            self._refresh_oauth2(acct, secrets_data)
+                        except Exception as exc:
+                            self._log_refresh_failure(account_id, str(acct.get("provider") or ""), "oauth2", exc)
+                    elif self._should_refresh_instagram_token(acct, secrets_data):
+                        try:
+                            self._refresh_instagram_long_lived(acct, secrets_data)
+                        except Exception as exc:
+                            self._log_refresh_failure(
+                                account_id, str(acct.get("provider") or ""), "instagram_long_lived", exc
+                            )
             access_token = str(secrets_data.get("access_token") or "")
             headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
             env = {k: str(v) for k, v in secrets_data.items() if isinstance(v, (str, int, float))}
@@ -385,10 +524,18 @@ class UpstreamManager:
 
         if auth_type == "bearer":
             if self._should_refresh_instagram_token(acct, secrets_data):
-                try:
-                    self._refresh_instagram_long_lived(acct, secrets_data)
-                except Exception:
-                    pass
+                with self._get_account_refresh_lock(account_id):
+                    fresh_acct = self._store.get_account(account_id, include_secrets=True)
+                    if fresh_acct:
+                        acct = fresh_acct
+                        secrets_data = dict(fresh_acct["secrets"])
+                    if self._should_refresh_instagram_token(acct, secrets_data):
+                        try:
+                            self._refresh_instagram_long_lived(acct, secrets_data)
+                        except Exception as exc:
+                            self._log_refresh_failure(
+                                account_id, str(acct.get("provider") or ""), "instagram_long_lived", exc
+                            )
             token = str(secrets_data.get("token") or secrets_data.get("access_token") or "")
             env = {str(k): str(v) for k, v in secrets_data.items() if isinstance(v, (str, int, float))}
             if token:
@@ -934,6 +1081,32 @@ class UpstreamManager:
             return True
         return False
 
+    @staticmethod
+    def _is_http_session_expired(exc: Exception) -> bool:
+        """Return True ONLY for explicit HTTP MCP session-expiry responses (404 or session-invalid 400)."""
+        if not isinstance(exc, urllib.error.HTTPError):
+            return False
+        if exc.code == 404:
+            return True
+        if exc.code == 400:
+            body_text = ""
+            fp = getattr(exc, "fp", None)
+            if fp is not None:
+                try:
+                    pos = fp.tell() if hasattr(fp, "tell") else None
+                    raw = fp.read()
+                    if pos is not None and hasattr(fp, "seek"):
+                        fp.seek(pos)
+                    if isinstance(raw, (bytes, bytearray)):
+                        body_text = raw.decode("utf-8", errors="replace")
+                    elif isinstance(raw, str):
+                        body_text = raw
+                except Exception:
+                    body_text = ""
+            haystack = f"{exc.reason or ''} {body_text}".lower()
+            return "session" in haystack
+        return False
+
     def _http_rpc_url(
         self,
         session_key: str,
@@ -943,15 +1116,16 @@ class UpstreamManager:
         params: dict[str, Any],
         timeout: float,
         *,
-        retry_on_timeout: bool = True,
+        retry_on_timeout: bool = False,
     ) -> dict[str, Any]:
+        del retry_on_timeout  # Never retry timeouts or parsed JSON-RPC errors; only explicit session expiry.
         with self._lock:
             sid = self._http_sessions.get(session_key, "")
         if not sid:
             try:
                 sid = self._ensure_http_session(session_key, url, headers, timeout)
             except Exception as exc:
-                if not retry_on_timeout and self._is_timeout_error(exc):
+                if self._is_timeout_error(exc):
                     raise
                 sid = ""
 
@@ -964,12 +1138,16 @@ class UpstreamManager:
                     self._http_sessions[session_key] = new_sid
             return result
         except Exception as exc:
-            if not retry_on_timeout and self._is_timeout_error(exc):
+            # Retry/re-init ONLY on explicit HTTP session-expiry (404 or session-invalid 400).
+            # NEVER retry on TimeoutError, parsed JSON-RPC errors, or arbitrary upstream failures.
+            if not self._is_http_session_expired(exc):
                 raise
-            # Session may have expired on the remote MCP server; re-initialize once and retry
+            with self._lock:
+                self._http_sessions.pop(session_key, None)
             sid = self._ensure_http_session(session_key, url, headers, timeout)
             call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
-            result, _ = self._http_post_raw(url, call_headers, body, timeout)
+            retry_body = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params}
+            result, _ = self._http_post_raw(url, call_headers, retry_body, timeout)
             return result
 
     def _http_rpc(
@@ -988,12 +1166,22 @@ class UpstreamManager:
             if upstream.get("integration_id") == "supabase"
             else raw_url
         )
-        timeout = float(cfg.get("timeout", 30))
+        base_timeout = float(cfg.get("timeout", 30))
+        resolved_timeout = resolve_upstream_call_timeout(
+            cfg,
+            method,
+            params,
+            integration_id=str(upstream.get("integration_id") or ""),
+            default_timeout=30.0,
+            timeout_override=timeout_override,
+        )
+        timeout = float(resolved_timeout if resolved_timeout is not None else base_timeout)
         retry_on_timeout = True
         if timeout_override is not None:
-            timeout = max(0.1, min(timeout, float(timeout_override)))
             retry_on_timeout = False
         elif method == "tools/list":
+            retry_on_timeout = False
+        elif timeout > base_timeout:
             retry_on_timeout = False
         headers = {
             "Content-Type": "application/json",
@@ -1072,7 +1260,13 @@ class UpstreamManager:
         effective_timeout = (
             max(0.1, float(timeout_override))
             if timeout_override is not None
-            else (_parse_positive_timeout(cfg.get("timeout")) if cfg.get("timeout") is not None else None)
+            else resolve_upstream_call_timeout(
+                cfg,
+                method,
+                params,
+                integration_id=str(upstream.get("integration_id") or ""),
+                default_timeout=None,
+            )
         )
 
         # Per-upstream lock allows distinct stdio servers to boot & initialize concurrently
@@ -1085,7 +1279,7 @@ class UpstreamManager:
                 if entry is not None:
                     with entry.proc_lock:
                         self._terminate_proc(entry.proc)
-                env = dict(os.environ)
+                env = _build_stdio_base_env()
                 env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
                 env.update(vault_env)
                 # Optional env_map: {"TARGET_ENV": "vault_secret_key"}

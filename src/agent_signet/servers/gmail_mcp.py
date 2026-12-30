@@ -19,12 +19,10 @@ import mimetypes
 import os
 import random
 import re
-import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -33,6 +31,12 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    scrub_secrets,
+    serve_mcp_stdio,
+    validate_header_value,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
 _FETCH_POOL = ThreadPoolExecutor(max_workers=4)
@@ -136,10 +140,44 @@ class _QuotaPacer:
 _QUOTA_PACER = _QuotaPacer()
 _LIST_META_CACHE_LOCK = threading.Lock()
 _LIST_META_CACHE: OrderedDict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = OrderedDict()
+_ATTACHMENT_META_CACHE: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
+_ATTACHMENT_META_CACHE_MAX = 256
 
 
 def _token_cache_key(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else ""
+
+
+def _put_cached_attachment_meta(token: str, msg_id: str, attachments: list[dict[str, Any]]) -> None:
+    if not msg_id or not attachments:
+        return
+    key = (_token_cache_key(token), msg_id)
+    now = time.monotonic()
+    snapshot = [dict(item) for item in attachments]
+    with _LIST_META_CACHE_LOCK:
+        _ATTACHMENT_META_CACHE[key] = (now + _LIST_META_CACHE_TTL_SECONDS, snapshot)
+        _ATTACHMENT_META_CACHE.move_to_end(key)
+        while _ATTACHMENT_META_CACHE:
+            first_k, (exp, _) = next(iter(_ATTACHMENT_META_CACHE.items()))
+            if exp <= now or len(_ATTACHMENT_META_CACHE) > _ATTACHMENT_META_CACHE_MAX:
+                _ATTACHMENT_META_CACHE.pop(first_k, None)
+            else:
+                break
+
+
+def _get_cached_attachment_meta(token: str, msg_id: str) -> list[dict[str, Any]] | None:
+    key = (_token_cache_key(token), msg_id)
+    now = time.monotonic()
+    with _LIST_META_CACHE_LOCK:
+        hit = _ATTACHMENT_META_CACHE.get(key)
+        if hit is None:
+            return None
+        exp, items = hit
+        if exp <= now:
+            _ATTACHMENT_META_CACHE.pop(key, None)
+            return None
+        _ATTACHMENT_META_CACHE.move_to_end(key)
+        return [dict(item) for item in items]
 
 
 def _get_cached_list_item(token: str, msg_id: str, include_attachments: bool) -> dict[str, Any] | None:
@@ -179,6 +217,7 @@ def _clear_runtime_caches() -> None:
     _QUOTA_PACER.reset()
     with _LIST_META_CACHE_LOCK:
         _LIST_META_CACHE.clear()
+        _ATTACHMENT_META_CACHE.clear()
 
 TOOLS: list[dict[str, Any]] = [
     {"name": "get_profile", "description": "Get verified Gmail mailbox address and message counts.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
@@ -428,7 +467,59 @@ def _gm_upload_multipart(path: str, metadata: dict[str, Any], mime_bytes: bytes)
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 HARD_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
-TEXT_MIME_TYPES = frozenset({"application/json", "application/xml"})
+TEXT_MIME_TYPES = frozenset(
+    {
+        "application/json",
+        "application/xml",
+        "application/csv",
+        "application/javascript",
+        "application/x-yaml",
+    }
+)
+
+
+def _sniff_attachment_mime(raw_bytes: bytes, filename: str = "") -> str:
+    """Best-effort MIME type inference for get_attachment(attachment_id=...) parity."""
+    if filename:
+        guessed = mimetypes.guess_type(filename)[0]
+        if guessed and _SAFE_MIME_RE.match(guessed):
+            return guessed
+    if not raw_bytes:
+        return ""
+    if raw_bytes.startswith(b"%PDF-"):
+        return "application/pdf"
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw_bytes.startswith(b"PK\x03\x04"):
+        return "application/zip"
+    if raw_bytes.startswith(b"\x1f\x8b"):
+        return "application/gzip"
+    if b"\x00" in raw_bytes:
+        return "application/octet-stream"
+    sample = raw_bytes[:65536]
+    try:
+        decoded = sample.decode("utf-8")
+    except UnicodeDecodeError:
+        return "application/octet-stream"
+    if any(ord(ch) < 32 and ch not in ("\t", "\n", "\r", "\x0c") for ch in decoded):
+        return "application/octet-stream"
+    stripped = decoded.lstrip()
+    if stripped.startswith(("{", "[")) and len(raw_bytes) <= 512_000:
+        try:
+            json.loads(raw_bytes.decode("utf-8"))
+            return "application/json"
+        except Exception:
+            pass
+    low_head = stripped[:64].lower()
+    if low_head.startswith(("<?xml", "<svg")):
+        return "application/xml"
+    if low_head.startswith(("<!doctype html", "<html")):
+        return "text/html"
+    return "text/plain"
 
 
 def _b64url_decode(data: str) -> bytes:
@@ -507,10 +598,13 @@ def _extract_body_text(payload: dict[str, Any]) -> str:
 
 
 def _sanitize_header(value: Any, field_name: str) -> str:
-    s = str(value or "").strip()
-    if "\r" in s or "\n" in s:
-        raise ValueError(f"Invalid '{field_name}': line breaks are not allowed in email headers.")
-    return s
+    raw = str(value or "")
+    if "\r" in raw or "\n" in raw or "\x00" in raw:
+        raise ValueError(f"Invalid '{field_name}': line breaks or control characters are not allowed in email headers.")
+    s = raw.strip()
+    if not s:
+        return ""
+    return validate_header_value(s, field_name)
 
 
 def _normalize_outbound_attachments(raw_attachments: Any) -> list[dict[str, Any]]:
@@ -639,13 +733,13 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             res = _gm_request("GET", "/settings/sendAs")
             data = {"send_as": res.get("sendAs") or []}
         elif name == "get_send_as":
-            addr = _resolve_send_as_email(args)
+            addr = validate_id(_resolve_send_as_email(args), "send_as_email")
             quoted = urllib.parse.quote(addr, safe="")
             data = _gm_request("GET", f"/settings/sendAs/{quoted}")
         elif name == "update_signature":
             if "signature" not in args or not isinstance(args.get("signature"), str):
                 return {"isError": True, "content": [{"type": "text", "text": "update_signature requires a string 'signature' argument."}]}
-            addr = _resolve_send_as_email(args)
+            addr = validate_id(_resolve_send_as_email(args), "send_as_email")
             quoted = urllib.parse.quote(addr, safe="")
             patch_body: dict[str, Any] = {"signature": args["signature"]}
             if args.get("display_name") is not None:
@@ -665,7 +759,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             msg_stubs = (listing.get("messages") or [])[:max_r]
 
             def _fetch_msg(stub: dict[str, Any]) -> dict[str, Any]:
-                raw_id = str(stub["id"])
+                raw_id = validate_id(str(stub["id"]), "message_id")
                 cached = _get_cached_list_item(token, raw_id, include_attachments)
                 if cached is not None:
                     return cached
@@ -701,10 +795,14 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raw_msg_id = str(args.get("id") or args.get("message_id") or "").strip()
             if not raw_msg_id:
                 return {"isError": True, "content": [{"type": "text", "text": f"{name} requires a non-empty 'id' (or 'message_id') argument."}]}
+            raw_msg_id = validate_id(raw_msg_id, "message_id")
             msg_id = urllib.parse.quote(raw_msg_id, safe="")
             full = _gm_request("GET", f"/messages/{msg_id}", {"format": "full"})
             payload = full.get("payload") or {}
             hdrs = {h["name"].lower(): h["value"] for h in (payload.get("headers") or [])}
+            att_details = _extract_attachments(payload)
+            token = os.environ.get("access_token", "").strip()
+            _put_cached_attachment_meta(token, str(full.get("id") or raw_msg_id), att_details)
             data = {
                 "id": full.get("id"),
                 "thread_id": full.get("threadId"),
@@ -713,17 +811,20 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "to": hdrs.get("to"),
                 "subject": hdrs.get("subject"),
                 "attachments": _attachment_names(payload),
-                "attachment_details": _extract_attachments(payload),
+                "attachment_details": att_details,
                 "body": _extract_body_text(payload)[:16000],
             }
         elif name == "list_attachments":
             raw_msg_id = str(args.get("message_id") or args.get("id") or "").strip()
             if not raw_msg_id:
                 return {"isError": True, "content": [{"type": "text", "text": "list_attachments requires a non-empty 'message_id' argument."}]}
+            raw_msg_id = validate_id(raw_msg_id, "message_id")
             quoted_msg = urllib.parse.quote(raw_msg_id, safe="")
             full = _gm_request("GET", f"/messages/{quoted_msg}", {"format": "full"})
             payload = full.get("payload") or {}
             attachments = _extract_attachments(payload)
+            token = os.environ.get("access_token", "").strip()
+            _put_cached_attachment_meta(token, str(full.get("id") or raw_msg_id), attachments)
             data = {
                 "message_id": str(full.get("id") or raw_msg_id),
                 "count": len(attachments),
@@ -733,25 +834,37 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raw_msg_id = str(args.get("message_id") or args.get("id") or "").strip()
             if not raw_msg_id:
                 return {"isError": True, "content": [{"type": "text", "text": "get_attachment requires a non-empty 'message_id' argument."}]}
+            raw_msg_id = validate_id(raw_msg_id, "message_id")
             attachment_id = str(args.get("attachment_id") or "").strip()
             filename = str(args.get("filename") or "").strip()
             part_id = str(args.get("part_id") or "").strip()
             if not (attachment_id or filename or part_id):
                 return {"isError": True, "content": [{"type": "text", "text": "get_attachment requires at least one of 'attachment_id', 'filename', or 'part_id'."}]}
+            if attachment_id:
+                attachment_id = validate_id(attachment_id, "attachment_id", allow_slash=True)
             max_bytes = max(1, min(int(args.get("max_bytes") or DEFAULT_MAX_ATTACHMENT_BYTES), HARD_MAX_ATTACHMENT_BYTES))
             quoted_msg = urllib.parse.quote(raw_msg_id, safe="")
 
             matched: dict[str, Any] | None = None
+            token = os.environ.get("access_token", "").strip()
             if not attachment_id:
                 full = _gm_request("GET", f"/messages/{quoted_msg}", {"format": "full"})
                 payload = full.get("payload") or {}
                 candidates = _extract_attachments(payload, include_raw_inline=True)
+                _put_cached_attachment_meta(token, str(full.get("id") or raw_msg_id), _extract_attachments(payload))
                 matched = _match_attachment(candidates, attachment_id="", filename=filename, part_id=part_id)
                 if matched is None:
                     available = [c["filename"] or f"part:{c['part_id']}" for c in candidates]
                     return {"isError": True, "content": [{"type": "text", "text": f"Attachment not found on message {raw_msg_id}. Available attachments: {available}"}]}
                 attachment_id = str(matched.get("attachment_id") or "")
+                if attachment_id:
+                    attachment_id = validate_id(attachment_id, "attachment_id", allow_slash=True)
+            else:
+                cached_atts = _get_cached_attachment_meta(token, raw_msg_id)
+                if cached_atts:
+                    matched = _match_attachment(cached_atts, attachment_id=attachment_id, filename=filename, part_id=part_id)
 
+            att_resp: dict[str, Any] = {}
             if attachment_id:
                 quoted_att = urllib.parse.quote(attachment_id, safe="")
                 att_resp = _gm_request("GET", f"/messages/{quoted_msg}/attachments/{quoted_att}")
@@ -766,7 +879,14 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 return {"isError": True, "content": [{"type": "text", "text": f"Attachment size ({len(raw_bytes)} bytes) exceeds max_bytes limit ({max_bytes} bytes)."}]}
 
             resolved_filename = str((matched or {}).get("filename") or filename)
-            resolved_mime = str((matched or {}).get("mime_type") or "")
+            resolved_mime = str(
+                (matched or {}).get("mime_type")
+                or att_resp.get("mimeType")
+                or att_resp.get("mime_type")
+                or ""
+            ).strip()
+            if not resolved_mime:
+                resolved_mime = _sniff_attachment_mime(raw_bytes, resolved_filename)
             resolved_part_id = str((matched or {}).get("part_id") or part_id)
             data = {
                 "message_id": raw_msg_id,
@@ -854,8 +974,9 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"isError": True, "content": [{"type": "text", "text": f"Unknown Gmail tool: {name}.{hint}"}]}
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=True)}]}
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:400]
-        if exc.code == 403 and any(tok in detail for tok in ("ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions", "Insufficient Permission")):
+        tok = os.environ.get("access_token", "").strip()
+        detail = scrub_secrets(exc.read().decode("utf-8", errors="replace")[:400], extra_secrets=[tok] if tok else ())
+        if exc.code == 403 and any(tok_s in detail for tok_s in ("ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions", "Insufficient Permission")):
             return {
                 "isError": True,
                 "content": [{
@@ -870,31 +991,17 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
         return {"isError": True, "content": [{"type": "text", "text": f"Gmail HTTP {exc.code}: {detail}"}]}
     except Exception as exc:
-        return {"isError": True, "content": [{"type": "text", "text": f"Gmail error: {exc}"}]}
+        tok = os.environ.get("access_token", "").strip()
+        return {"isError": True, "content": [{"type": "text", "text": f"Gmail error: {scrub_secrets(str(exc), extra_secrets=[tok] if tok else ())}"}]}
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "signet-gmail", "version": "0.1.0"}}
-        elif method == "tools/list":
-            res = {"tools": TOOLS}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {})
-        else:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n")
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-gmail",
+        server_version="0.1.0",
+        tools=TOOLS,
+        call_handler=_handle_call,
+    )
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 REPO = "skyerus/agent-signet"
+REQUIRED_JOBS = frozenset({"guardrails", "python-tests"})
 
 
 def github(route):
@@ -39,9 +40,10 @@ def verified(sha):
         return False
     result = github(f"runs/{int(run['id'])}/attempts/{int(run['run_attempt'])}/jobs?per_page=100")
     jobs = result["jobs"]
+    seen_jobs = {j["name"].split(" / ")[0] for j in jobs}
     return (
         len(jobs) == result["total_count"]
-        and {j["name"].split(" / ")[0] for j in jobs} == {"guardrails", "python-tests"}
+        and REQUIRED_JOBS <= seen_jobs
         and all(j["head_sha"] == sha and j["conclusion"] == "success" for j in jobs)
     )
 
@@ -54,9 +56,7 @@ def publish(repo: Path):
             timeout=60, text=True,
         ).stdout.strip()
 
-    # A failed refresh must not leave a previous approval active.
-    git("update-ref", "-d", "refs/signet/verified")
-    # Fetch just main. A remote cannot publish the controller-local acceptance ref.
+    # Fetch just main first; never wipe refs/signet/verified before verification succeeds.
     git("fetch", "--no-tags", "--no-recurse-submodules", f"https://github.com/{REPO}.git",
         "refs/heads/main:refs/heads/main")
     sha = git("rev-parse", "refs/heads/main")

@@ -1877,7 +1877,7 @@ class AlignmentJudge:
             elif cfg.provider == "claude-cli":
                 verdict = self._call_claude_cli(
                     cfg, clean_msgs, plain_english_policy, tool_uri, tool_args,
-                    grounding=grounding, trusted_user_rules=clean_rules,
+                    images=combined_images, grounding=grounding, trusted_user_rules=clean_rules,
                 )
             elif cfg.provider in ("openai", "ollama"):
                 verdict = self._call_openai_compat(
@@ -2154,9 +2154,21 @@ class AlignmentJudge:
         tool_uri: str,
         tool_args: dict[str, Any],
         *,
+        images: list[dict[str, str]] | None = None,
         grounding: dict[str, Any] | None = None,
         trusted_user_rules: list[str] | None = None,
     ) -> AlignmentVerdict:
+        if images:
+            return AlignmentVerdict(
+                decision="escalate",
+                confidence=0.0,
+                plain_english_reason=(
+                    "claude-cli judge does not support visual image inputs; "
+                    "escalating fail-closed rather than judging screenshots or user images blind."
+                ),
+                provider="claude-cli",
+                model=cfg.model,
+            )
         prompt = self._cli_prompt(
             user_messages,
             plain_english_policy,

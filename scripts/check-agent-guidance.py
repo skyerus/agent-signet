@@ -595,6 +595,22 @@ def _parse_min_python_version(spec: str) -> tuple[int, int] | None:
     return int(m.group(1)), int(m.group(2))
 
 
+_PY_AST_CACHE: dict[tuple[str, int, int], ast.AST] = {}
+
+
+def _parse_py_cached(py: Path, rel: str) -> ast.AST:
+    st = py.stat()
+    key = (str(py.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _PY_AST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tree = ast.parse(py.read_text("utf-8"), filename=rel)
+    if len(_PY_AST_CACHE) > 256:
+        _PY_AST_CACHE.clear()
+    _PY_AST_CACHE[key] = tree
+    return tree
+
+
 def check_zero_runtime_deps(repo_root: Path) -> list[str]:
     """Enforce zero runtime dependencies in pyproject.toml and stdlib-only imports in src/ & adapters/."""
     errors: list[str] = []
@@ -625,7 +641,7 @@ def check_zero_runtime_deps(repo_root: Path) -> list[str]:
         for py in sorted(scan_root.rglob("*.py")):
             rel = py.relative_to(repo_root).as_posix()
             try:
-                tree = ast.parse(py.read_text("utf-8"), filename=rel)
+                tree = _parse_py_cached(py, rel)
             except SyntaxError as exc:
                 errors.append(f"{rel}: syntax error: {exc}")
                 continue
@@ -686,7 +702,7 @@ def check_core_layering(repo_root: Path) -> list[str]:
     for py in sorted(core_dir.rglob("*.py")):
         rel = py.relative_to(repo_root).as_posix()
         try:
-            tree = ast.parse(py.read_text("utf-8"), filename=rel)
+            tree = _parse_py_cached(py, rel)
         except SyntaxError as exc:
             errors.append(f"{rel}: syntax error: {exc}")
             continue

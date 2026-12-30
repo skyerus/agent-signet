@@ -88,6 +88,61 @@ RESTRICTED_IMPORT_ATTRS: dict[str, frozenset[str]] = {
             "decodebytes",
         }
     ),
+    "collections": frozenset(
+        {
+            "ChainMap",
+            "Counter",
+            "OrderedDict",
+            "UserDict",
+            "UserList",
+            "UserString",
+            "defaultdict",
+            "deque",
+            "namedtuple",
+        }
+    ),
+    "datetime": frozenset(
+        {
+            "MAXYEAR",
+            "MINYEAR",
+            "UTC",
+            "date",
+            "datetime",
+            "time",
+            "timedelta",
+            "timezone",
+            "tzinfo",
+        }
+    ),
+    "decimal": frozenset(
+        {
+            "BasicContext",
+            "Clamped",
+            "Context",
+            "Decimal",
+            "DecimalException",
+            "DefaultContext",
+            "DivisionByZero",
+            "ExtendedContext",
+            "Inexact",
+            "InvalidOperation",
+            "Overflow",
+            "ROUND_05UP",
+            "ROUND_CEILING",
+            "ROUND_DOWN",
+            "ROUND_FLOOR",
+            "ROUND_HALF_DOWN",
+            "ROUND_HALF_EVEN",
+            "ROUND_HALF_UP",
+            "ROUND_UP",
+            "Rounded",
+            "Subnormal",
+            "Underflow",
+            "getcontext",
+            "localcontext",
+            "setcontext",
+        }
+    ),
     "functools": frozenset({"reduce", "partial", "cmp_to_key", "lru_cache"}),
     "hashlib": frozenset(
         {
@@ -113,6 +168,42 @@ RESTRICTED_IMPORT_ATTRS: dict[str, frozenset[str]] = {
         }
     ),
     "io": frozenset({"StringIO", "BytesIO", "SEEK_SET", "SEEK_CUR", "SEEK_END", "UnsupportedOperation"}),
+    "itertools": frozenset(
+        {
+            "accumulate",
+            "batched",
+            "chain",
+            "combinations",
+            "combinations_with_replacement",
+            "compress",
+            "count",
+            "cycle",
+            "dropwhile",
+            "filterfalse",
+            "groupby",
+            "islice",
+            "pairwise",
+            "permutations",
+            "product",
+            "repeat",
+            "starmap",
+            "takewhile",
+            "tee",
+            "zip_longest",
+        }
+    ),
+    "json": frozenset({"JSONDecodeError", "JSONDecoder", "JSONEncoder", "dump", "dumps", "load", "loads"}),
+    "math": frozenset(
+        {
+            "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "comb",
+            "copysign", "cos", "cosh", "degrees", "dist", "e", "erf", "erfc", "exp", "exp2",
+            "expm1", "fabs", "factorial", "floor", "fmod", "frexp", "fsum", "gamma", "gcd",
+            "hypot", "inf", "isclose", "isfinite", "isinf", "isnan", "isqrt", "lcm", "ldexp",
+            "lgamma", "log", "log10", "log1p", "log2", "modf", "nan", "nextafter", "perm", "pi",
+            "pow", "prod", "radians", "remainder", "sin", "sinh", "sqrt", "sumprod", "tan",
+            "tanh", "tau", "trunc", "ulp",
+        }
+    ),
     "operator": frozenset(
         {
             "add",
@@ -148,6 +239,40 @@ RESTRICTED_IMPORT_ATTRS: dict[str, frozenset[str]] = {
             "index",
             "countOf",
             "indexOf",
+        }
+    ),
+    "re": frozenset(
+        {
+            "A", "ASCII", "DOTALL", "I", "IGNORECASE", "L", "LOCALE", "M", "MULTILINE",
+            "Match", "NOFLAG", "Pattern", "RegexFlag", "S", "U", "UNICODE", "VERBOSE", "X",
+            "compile", "error", "escape", "findall", "finditer", "fullmatch", "match",
+            "purge", "search", "split", "sub", "subn",
+        }
+    ),
+    "statistics": frozenset(
+        {
+            "NormalDist",
+            "StatisticsError",
+            "correlation",
+            "covariance",
+            "fmean",
+            "geometric_mean",
+            "harmonic_mean",
+            "kde",
+            "kde_random",
+            "linear_regression",
+            "mean",
+            "median",
+            "median_grouped",
+            "median_high",
+            "median_low",
+            "mode",
+            "multimode",
+            "pstdev",
+            "pvariance",
+            "quantiles",
+            "stdev",
+            "variance",
         }
     ),
     "string": frozenset(
@@ -186,6 +311,58 @@ RESTRICTED_IMPORT_ATTRS: dict[str, frozenset[str]] = {
 }
 SAFE_DUNDER_ATTRS = frozenset({"__name__"})
 SAFE_DUNDER_NAMES = frozenset({"__name__"})
+FORBIDDEN_ATTRS = frozenset(
+    {
+        "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
+        "gi_running",
+        "gi_suspended",
+        "cr_frame",
+        "cr_code",
+        "cr_await",
+        "cr_origin",
+        "cr_running",
+        "cr_suspended",
+        "ag_frame",
+        "ag_code",
+        "ag_await",
+        "ag_running",
+        "ag_suspended",
+        "f_back",
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "f_code",
+        "f_trace",
+        "f_lasti",
+        "tb_frame",
+        "tb_next",
+        "tb_lineno",
+        "tb_lasti",
+        "co_consts",
+        "co_names",
+        "co_varnames",
+        "co_freevars",
+        "co_cellvars",
+        "co_code",
+        "co_filename",
+        "func_globals",
+        "func_code",
+        "func_closure",
+        "func_defaults",
+        "im_func",
+        "im_self",
+        "im_class",
+        "cell_contents",
+        "_sys",
+        "sys",
+        "os",
+        "builtins",
+        "subprocess",
+        "importlib",
+    }
+)
 FORBIDDEN_CALLS = frozenset(
     {
         "open",
@@ -363,6 +540,10 @@ MIN_TOUCHID_TIMEOUT = 10.0
 MAX_TOUCHID_TIMEOUT = 600.0
 LONG_RUNNING_PEER_TOOLS = frozenset({"riptide_send_message", "t3_start_thread", "t3_send_message"})
 LONG_RUNNING_PEER_BRIDGE_TIMEOUT = 240.0
+MAX_POLL_CALL_TIMEOUT = 330.0
+LONG_RUNNING_UPSTREAM_POLL_DEFAULTS: dict[tuple[str, str], tuple[float, float]] = {
+    ("instagram", "publish_reel"): (180.0, 120.0),
+}
 MAX_CALL_TIMEOUT = 720.0
 
 
@@ -381,13 +562,17 @@ def _get_touchid_timeout(default: float = DEFAULT_TOUCHID_TIMEOUT) -> float:
 # Communicates tool calls with the parent bridge over stdin/stdout JSON frames;
 # user `print()` output is captured into an internal buffer and returned at the end.
 CHILD_RUNNER_CODE = r"""
-import base64 as _raw_base64, builtins, collections, datetime, decimal, functools as _raw_functools, hashlib as _raw_hashlib, io as _raw_io, itertools, json, math, operator as _raw_operator, re, statistics, string as _raw_string, sys, time as _raw_time, traceback, types
+import base64 as _raw_base64, builtins, collections as _raw_collections, datetime as _raw_datetime, decimal as _raw_decimal, functools as _raw_functools, hashlib as _raw_hashlib, io as _raw_io, itertools as _raw_itertools, json as _raw_json, math as _raw_math, operator as _raw_operator, re as _raw_re, statistics as _raw_statistics, string as _raw_string, sys, time as _raw_time, traceback, types
 
 def _make_safe_module(name, source, attr_names):
     mod = types.ModuleType(name)
     for attr in attr_names:
+        if str(attr).startswith("_"):
+            continue
         if hasattr(source, attr):
-            setattr(mod, attr, getattr(source, attr))
+            val = getattr(source, attr)
+            if not isinstance(val, types.ModuleType):
+                setattr(mod, attr, val)
     return mod
 
 base64 = _make_safe_module(
@@ -399,6 +584,31 @@ base64 = _make_safe_module(
         "b32hexencode", "b32hexdecode", "b16encode", "b16decode",
         "a85encode", "a85decode", "b85encode", "b85decode",
         "encodebytes", "decodebytes",
+    ),
+)
+collections = _make_safe_module(
+    "collections",
+    _raw_collections,
+    (
+        "ChainMap", "Counter", "OrderedDict", "UserDict", "UserList",
+        "UserString", "defaultdict", "deque", "namedtuple",
+    ),
+)
+datetime = _make_safe_module(
+    "datetime",
+    _raw_datetime,
+    ("MAXYEAR", "MINYEAR", "UTC", "date", "datetime", "time", "timedelta", "timezone", "tzinfo"),
+)
+decimal = _make_safe_module(
+    "decimal",
+    _raw_decimal,
+    (
+        "BasicContext", "Clamped", "Context", "Decimal", "DecimalException",
+        "DefaultContext", "DivisionByZero", "ExtendedContext", "Inexact",
+        "InvalidOperation", "Overflow", "ROUND_05UP", "ROUND_CEILING",
+        "ROUND_DOWN", "ROUND_FLOOR", "ROUND_HALF_DOWN", "ROUND_HALF_EVEN",
+        "ROUND_HALF_UP", "ROUND_UP", "Rounded", "Subnormal", "Underflow",
+        "getcontext", "localcontext", "setcontext",
     ),
 )
 hashlib = _make_safe_module(
@@ -421,6 +631,34 @@ io = _make_safe_module(
     _raw_io,
     ("StringIO", "BytesIO", "SEEK_SET", "SEEK_CUR", "SEEK_END", "UnsupportedOperation"),
 )
+itertools = _make_safe_module(
+    "itertools",
+    _raw_itertools,
+    (
+        "accumulate", "batched", "chain", "combinations", "combinations_with_replacement",
+        "compress", "count", "cycle", "dropwhile", "filterfalse", "groupby", "islice",
+        "pairwise", "permutations", "product", "repeat", "starmap", "takewhile",
+        "tee", "zip_longest",
+    ),
+)
+json = _make_safe_module(
+    "json",
+    _raw_json,
+    ("JSONDecodeError", "JSONDecoder", "JSONEncoder", "dump", "dumps", "load", "loads"),
+)
+math = _make_safe_module(
+    "math",
+    _raw_math,
+    (
+        "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "comb",
+        "copysign", "cos", "cosh", "degrees", "dist", "e", "erf", "erfc", "exp", "exp2",
+        "expm1", "fabs", "factorial", "floor", "fmod", "frexp", "fsum", "gamma", "gcd",
+        "hypot", "inf", "isclose", "isfinite", "isinf", "isnan", "isqrt", "lcm", "ldexp",
+        "lgamma", "log", "log10", "log1p", "log2", "modf", "nan", "nextafter", "perm", "pi",
+        "pow", "prod", "radians", "remainder", "sin", "sinh", "sqrt", "sumprod", "tan",
+        "tanh", "tau", "trunc", "ulp",
+    ),
+)
 operator = _make_safe_module(
     "operator",
     _raw_operator,
@@ -429,6 +667,26 @@ operator = _make_safe_module(
         "eq", "ne", "lt", "le", "gt", "ge", "not_", "truth", "is_", "is_not",
         "and_", "or_", "xor", "inv", "lshift", "rshift", "concat", "contains",
         "getitem", "itemgetter", "index", "countOf", "indexOf",
+    ),
+)
+re = _make_safe_module(
+    "re",
+    _raw_re,
+    (
+        "A", "ASCII", "DOTALL", "I", "IGNORECASE", "L", "LOCALE", "M", "MULTILINE",
+        "Match", "NOFLAG", "Pattern", "RegexFlag", "S", "U", "UNICODE", "VERBOSE", "X",
+        "compile", "error", "escape", "findall", "finditer", "fullmatch", "match",
+        "purge", "search", "split", "sub", "subn",
+    ),
+)
+statistics = _make_safe_module(
+    "statistics",
+    _raw_statistics,
+    (
+        "NormalDist", "StatisticsError", "correlation", "covariance", "fmean",
+        "geometric_mean", "harmonic_mean", "kde", "kde_random", "linear_regression",
+        "mean", "median", "median_grouped", "median_high", "median_low", "mode",
+        "multimode", "pstdev", "pvariance", "quantiles", "stdev", "variance",
     ),
 )
 string = _make_safe_module(
@@ -441,12 +699,26 @@ string = _make_safe_module(
 )
 
 _sleep_state = {"max_call": 5.0, "max_total": 15.0, "used": 0.0}
+_real_sleep = _raw_time.sleep
+_real_float = builtins.float
+_real_type = builtins.type
+_real_dir = builtins.dir
+_real_compile = builtins.compile
+_real_exec = builtins.exec
+_stdout_write = sys.__stdout__.write
+_stdout_flush = sys.__stdout__.flush
+_stdin_readline = sys.__stdin__.readline
+_json_dumps = _raw_json.dumps
+_json_loads = _raw_json.loads
+_format_exc = traceback.format_exc
+_isnan = _raw_math.isnan
+_isinf = _raw_math.isinf
 
 def _safe_sleep(seconds):
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         raise TypeError("time.sleep() argument must be a real number.")
-    secs = builtins.float(seconds)
-    if math.isnan(secs) or math.isinf(secs) or secs < 0.0:
+    secs = _real_float(seconds)
+    if _isnan(secs) or _isinf(secs) or secs < 0.0:
         raise ValueError("time.sleep() length must be a finite non-negative number.")
     max_call = _sleep_state["max_call"]
     max_total = _sleep_state["max_total"]
@@ -460,7 +732,7 @@ def _safe_sleep(seconds):
         )
     _sleep_state["used"] += secs
     if secs > 0.0:
-        _raw_time.sleep(secs)
+        _real_sleep(secs)
 
 time = _make_safe_module(
     "time",
@@ -502,12 +774,12 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
 def _safe_type(*args):
     if len(args) != 1:
         raise TypeError("type() in Agent Signet Code Mode sandbox only supports the read-only 1-argument form type(obj).")
-    return builtins.type(args[0])
+    return _real_type(args[0])
 
 def _safe_dir(*args):
     if len(args) != 1:
         raise TypeError("dir() in Agent Signet Code Mode sandbox only supports the 1-argument form dir(obj).")
-    return [name for name in builtins.dir(args[0]) if not name.startswith("_")]
+    return [name for name in _real_dir(args[0]) if not name.startswith("_")]
 
 class SignetBlockedError(RuntimeError):
     pass
@@ -515,24 +787,24 @@ class SignetBlockedError(RuntimeError):
 class SignetClient:
     def call(self, tool_ref, **kwargs):
         req = {"rpc": "call", "tool": str(tool_ref), "args": kwargs}
-        sys.__stdout__.write(json.dumps(req, ensure_ascii=True) + "\n")
-        sys.__stdout__.flush()
-        line = sys.__stdin__.readline()
+        _stdout_write(_json_dumps(req, ensure_ascii=True) + "\n")
+        _stdout_flush()
+        line = _stdin_readline()
         if not line:
             raise RuntimeError("Parent bridge closed pipe unexpectedly.")
-        resp = json.loads(line)
+        resp = _json_loads(line)
         if not resp.get("ok"):
             raise SignetBlockedError(resp.get("error") or "Tool call blocked by Agent Signet.")
         return resp.get("data")
 
     def cron_mandates(self):
         req = {"rpc": "cron_mandates"}
-        sys.__stdout__.write(json.dumps(req, ensure_ascii=True) + "\n")
-        sys.__stdout__.flush()
-        line = sys.__stdin__.readline()
+        _stdout_write(_json_dumps(req, ensure_ascii=True) + "\n")
+        _stdout_flush()
+        line = _stdin_readline()
         if not line:
             raise RuntimeError("Parent bridge closed pipe unexpectedly.")
-        resp = json.loads(line)
+        resp = _json_loads(line)
         if not resp.get("ok"):
             raise SignetBlockedError(resp.get("error") or "Cron mandate lookup failed.")
         return resp.get("data")
@@ -545,12 +817,12 @@ class SignetClient:
             "online_only": bool(online_only),
             "exclude_self": bool(exclude_self),
         }
-        sys.__stdout__.write(json.dumps(req, ensure_ascii=True) + "\n")
-        sys.__stdout__.flush()
-        line = sys.__stdin__.readline()
+        _stdout_write(_json_dumps(req, ensure_ascii=True) + "\n")
+        _stdout_flush()
+        line = _stdin_readline()
         if not line:
             raise RuntimeError("Parent bridge closed pipe unexpectedly.")
-        resp = json.loads(line)
+        resp = _json_loads(line)
         if not resp.get("ok"):
             raise SignetBlockedError(resp.get("error") or "Peer lookup failed.")
         return resp.get("data")
@@ -572,10 +844,10 @@ _safe_builtins["type"] = _safe_type
 _safe_builtins["dir"] = _safe_dir
 _safe_builtins["__import__"] = _safe_import
 
-_init = json.loads(sys.__stdin__.readline())
+_init = _json_loads(_stdin_readline())
 _code = _init["code"]
-_sleep_state["max_call"] = max(0.0, float(_init.get("max_sleep_seconds", 5.0)))
-_sleep_state["max_total"] = max(0.0, float(_init.get("max_total_sleep_seconds", 15.0)))
+_sleep_state["max_call"] = max(0.0, _real_float(_init.get("max_sleep_seconds", 5.0)))
+_sleep_state["max_total"] = max(0.0, _real_float(_init.get("max_total_sleep_seconds", 15.0)))
 
 _env = {
     "__builtins__": _safe_builtins,
@@ -591,16 +863,36 @@ _env = {
     "time": time,
 }
 
-try:
-    exec(compile(_code, "<signet_execute>", "exec"), _env, _env)
-    sys.__stdout__.write(json.dumps({"rpc": "done", "ok": True, "stdout": _out.getvalue()}, ensure_ascii=True) + "\n")
-    sys.__stdout__.flush()
-except SignetBlockedError as exc:
-    sys.__stdout__.write(json.dumps({"rpc": "done", "ok": False, "error": str(exc), "stdout": _out.getvalue()}, ensure_ascii=True) + "\n")
-    sys.__stdout__.flush()
-except Exception:
-    sys.__stdout__.write(json.dumps({"rpc": "done", "ok": False, "error": traceback.format_exc(limit=6), "stdout": _out.getvalue()}, ensure_ascii=True) + "\n")
-    sys.__stdout__.flush()
+def _run_sandbox(code_obj, env_dict, exec_fn, out_buf, write_fn, flush_fn, dumps_fn, fmt_exc_fn, blocked_cls):
+    try:
+        exec_fn(code_obj, env_dict, env_dict)
+        write_fn(dumps_fn({"rpc": "done", "ok": True, "stdout": out_buf.getvalue()}, ensure_ascii=True) + "\n")
+        flush_fn()
+    except blocked_cls as exc:
+        write_fn(dumps_fn({"rpc": "done", "ok": False, "error": str(exc), "stdout": out_buf.getvalue()}, ensure_ascii=True) + "\n")
+        flush_fn()
+    except Exception:
+        write_fn(dumps_fn({"rpc": "done", "ok": False, "error": fmt_exc_fn(limit=6), "stdout": out_buf.getvalue()}, ensure_ascii=True) + "\n")
+        flush_fn()
+
+_compiled = _real_compile(_code, "<signet_execute>", "exec")
+_runner = _run_sandbox
+_runner_args = (_compiled, _env, _real_exec, _out, _stdout_write, _stdout_flush, _json_dumps, _format_exc, SignetBlockedError)
+
+# Scrub raw privileged module/builtin bindings from outer module globals before executing user code.
+for _k in (
+    "_raw_base64", "_raw_collections", "_raw_datetime", "_raw_decimal",
+    "_raw_functools", "_raw_hashlib", "_raw_io", "_raw_itertools",
+    "_raw_json", "_raw_math", "_raw_operator", "_raw_re",
+    "_raw_statistics", "_raw_string", "_raw_time",
+    "builtins", "sys", "traceback", "types",
+    "_make_safe_module", "_real_compile", "_real_exec", "_compiled",
+    "_code", "_init", "_run_sandbox",
+):
+    globals().pop(_k, None)
+del _k
+
+_runner(*_runner_args)
 """
 
 
@@ -657,11 +949,18 @@ def _format_syntax_error_hint(code: str, exc: SyntaxError) -> str:
 
 
 def validate_code_ast(code: str) -> str | None:
-    """Static AST guard rejecting unsafe imports, builtins, and dunder attribute escapes."""
+    """Static AST guard rejecting unsafe imports, builtins, and dunder/frame/private attribute escapes."""
     try:
         tree = ast.parse(code, mode="exec")
     except SyntaxError as exc:
         return _format_syntax_error_hint(code, exc)
+
+    imported_mod_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in SAFE_IMPORTS:
+                    imported_mod_aliases[alias.asname or alias.name] = alias.name
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -690,9 +989,19 @@ def validate_code_ast(code: str) -> str | None:
             if node.func.id == "dir" and (len(node.args) != 1 or node.keywords):
                 return "Blocked call to 'dir()' with != 1 argument in Code Mode sandbox (only read-only dir(obj) is allowed)."
         elif isinstance(node, ast.Attribute):
+            if node.attr in FORBIDDEN_ATTRS:
+                return f"Blocked restricted attribute access '{node.attr}' in Code Mode sandbox."
             if node.attr.startswith("__") and node.attr.endswith("__"):
                 if not (node.attr in SAFE_DUNDER_ATTRS and isinstance(node.ctx, ast.Load)):
                     return f"Blocked dunder attribute access '{node.attr}' in Code Mode sandbox."
+            elif node.attr.startswith("_"):
+                return f"Blocked private attribute access '{node.attr}' in Code Mode sandbox."
+            if isinstance(node.value, ast.Name):
+                mod_name = imported_mod_aliases.get(node.value.id)
+                if mod_name is not None:
+                    allowed_attrs = RESTRICTED_IMPORT_ATTRS.get(mod_name)
+                    if allowed_attrs is not None and node.attr not in allowed_attrs:
+                        return f"Blocked attribute '{node.attr}' on module '{mod_name}' in Code Mode sandbox."
         elif isinstance(node, ast.Name):
             if node.id.startswith("__") and node.id.endswith("__"):
                 if not (node.id in SAFE_DUNDER_NAMES and isinstance(node.ctx, ast.Load)):
@@ -1947,12 +2256,28 @@ class CodeModeBridge:
         is_async_nowait = isinstance(call_args, dict) and call_args.get("wait") is False
         if integ == "peer" and tool_name in LONG_RUNNING_PEER_TOOLS and not is_async_nowait:
             timeout = max(timeout, LONG_RUNNING_PEER_BRIDGE_TIMEOUT)
-        if isinstance(call_args, dict) and not is_async_nowait:
-            for key in ("timeout_seconds", "wait_timeout_seconds"):
-                val = call_args.get(key)
-                if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
-                    timeout = max(timeout, min(float(val) + 60.0, MAX_CALL_TIMEOUT))
-                    break
+        poll_key = (integ.lower(), tool_name.lower())
+        if not is_async_nowait:
+            if isinstance(call_args, dict):
+                for key in ("timeout_seconds", "wait_timeout_seconds"):
+                    val = call_args.get(key)
+                    if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
+                        timeout = max(timeout, min(float(val) + 60.0, MAX_CALL_TIMEOUT))
+                        break
+                poll_val = call_args.get("poll_timeout_seconds")
+                if not isinstance(poll_val, bool) and isinstance(poll_val, (int, float)) and poll_val > 0:
+                    headroom = (
+                        LONG_RUNNING_UPSTREAM_POLL_DEFAULTS[poll_key][1]
+                        if poll_key in LONG_RUNNING_UPSTREAM_POLL_DEFAULTS
+                        else 60.0
+                    )
+                    timeout = max(timeout, min(float(poll_val) + headroom, MAX_POLL_CALL_TIMEOUT))
+                elif poll_key in LONG_RUNNING_UPSTREAM_POLL_DEFAULTS:
+                    default_poll, headroom = LONG_RUNNING_UPSTREAM_POLL_DEFAULTS[poll_key]
+                    timeout = max(timeout, min(default_poll + headroom, MAX_POLL_CALL_TIMEOUT))
+            elif poll_key in LONG_RUNNING_UPSTREAM_POLL_DEFAULTS:
+                default_poll, headroom = LONG_RUNNING_UPSTREAM_POLL_DEFAULTS[poll_key]
+                timeout = max(timeout, min(default_poll + headroom, MAX_POLL_CALL_TIMEOUT))
         return min(timeout, MAX_CALL_TIMEOUT)
 
     def _execute_nested_call(

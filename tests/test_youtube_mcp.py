@@ -632,9 +632,15 @@ class TestYouTubeMCP(unittest.TestCase):
             self.assertTrue(bad.get("isError"))
             self.assertIn("Unexpected YouTube upload Location URL", bad["content"][0]["text"])
 
-            # Reject title > 100 chars
-            too_long = youtube_mcp._handle_call("create_upload_session", {"title": "x" * 101})
+            # Reject title > 100 chars (pass valid content_length so we genuinely test title validation, not KeyError)
+            before_bodies = len(seen_bodies)
+            too_long = youtube_mcp._handle_call(
+                "create_upload_session",
+                {"title": "x" * 101, "content_length": 41865411},
+            )
             self.assertTrue(too_long.get("isError"))
+            self.assertIn("100", too_long["content"][0]["text"])
+            self.assertEqual(len(seen_bodies), before_bodies)
 
             # Thumbnail resumable session
             thumb = youtube_mcp._handle_call(

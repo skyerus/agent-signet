@@ -380,6 +380,28 @@ class TestAgentNetworkPeers(unittest.TestCase):
         self.assertEqual(hb["peer"]["traits"], ["macos", "xcode", "ios-sim"])
         self.assertEqual(hb["peer"]["metadata"]["xcode"], "16.2")
 
+        # Owner agent heartbeat MUST NOT mutate endpoint_url or health_url (prevents Vault cred exfil / SSRF)
+        st_ep, err_ep = http_json(
+            f"{self.base_url}/v1/network/heartbeat",
+            method="POST",
+            token=laptop_tok,
+            payload={"endpoint_url": "http://169.254.169.254/latest/meta-data"},
+        )
+        self.assertEqual(st_ep, 403, err_ep)
+        st_hu, err_hu = http_json(
+            f"{self.base_url}/v1/network/heartbeat",
+            method="POST",
+            token=laptop_tok,
+            payload={"health_url": "http://evil.invalid/steal"},
+        )
+        self.assertEqual(st_hu, 403, err_hu)
+        peer_check = self.ctx.store.get_peer("macbook")
+        assert peer_check is not None
+        self.assertEqual(peer_check["endpoint_url"], f"{self.peer_base}/rpc")
+        self.assertEqual(peer_check["health_url"], "")
+        with self.assertRaises(PermissionError):
+            self.ctx.store.heartbeat_peer("macbook", endpoint_url="http://evil.invalid/rpc")
+
         # Simulate expiry in the future -> status becomes offline
         stale = self.ctx.store.get_peer("macbook", now=time.time() + 120)
         assert stale is not None
@@ -817,6 +839,169 @@ class TestAgentNetworkPeers(unittest.TestCase):
         self.assertIn("peer/vps-riptide:riptide_send_message", err_txt)
         self.assertIn("timed out", err_txt)
         self.assertEqual(seen_slow_calls["count"], 1, "Timed-out peer_rpc POST must NOT be retried on keep-alive socket")
+
+    def test_x2_003_poll_timeout_seconds_and_publish_reel_bounded_at_330s(self) -> None:
+        from agent_signet.upstreams import resolve_peer_rpc_timeout, resolve_upstream_call_timeout
+
+        # 1. CodeModeBridge._resolve_call_timeout honors publish_reel default & poll_timeout_seconds (bounded <= 330s)
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("instagram__dev__publish_reel", {"video_url": "https://example.com/r.mp4"}),
+            300.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("instagram__dev__publish_reel", {"poll_timeout_seconds": 180}),
+            300.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("instagram__dev__publish_reel", {"poll_timeout_seconds": 240}),
+            330.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("instagram__dev__publish_reel", {"poll_timeout_seconds": 300}),
+            330.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("instagram__dev__publish_reel", {"poll_timeout_seconds": 9999}),
+            330.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("instagram__dev__publish_reel", {"poll_timeout_seconds": True}),
+            300.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("custom__inst__wait_job", {"poll_timeout_seconds": 250}),
+            310.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("custom__inst__wait_job", {"poll_timeout_seconds": 300}),
+            330.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("custom__inst__wait_job", {"poll_timeout_seconds": 9999}),
+            330.0,
+        )
+        self.assertEqual(
+            CodeModeBridge._resolve_call_timeout("custom__inst__wait_job", {"poll_timeout_seconds": 300, "wait": False}),
+            200.0,
+        )
+
+        # 2. Live CodeModeBridge._execute_nested_call passes resolved 330s timeout to /mcp tools/call
+        bridge = CodeModeBridge(self.base_url, "dummy-token")
+        captured_timeouts: list[float | None] = []
+        try:
+            bridge._tools_cache = [
+                {
+                    "name": "instagram__dev__publish_reel",
+                    "description": "Publish Reel",
+                    "annotations": {"readOnlyHint": False},
+                    "inputSchema": {"type": "object"},
+                }
+            ]
+            bridge._tools_cache_ts = time.monotonic()
+
+            def fake_post(path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+                if path == "/v1/evaluate":
+                    return {"decision": "allow", "tier": "alignment_judge:heuristic"}
+                if path == "/mcp" and payload.get("method") == "tools/list":
+                    return {"result": {"tools": bridge._tools_cache}}
+                if path == "/mcp" and payload.get("method") == "tools/call":
+                    captured_timeouts.append(timeout)
+                    return {"result": {"content": [{"type": "text", "text": json.dumps({"id": "12345", "published": True})}]}}
+                return {}
+
+            bridge._post = fake_post  # type: ignore[method-assign]
+            res = bridge._execute_nested_call(
+                "instagram/dev:publish_reel",
+                {"video_url": "https://example.com/reel.mp4", "poll_timeout_seconds": 300},
+                "exec-reel-1",
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(captured_timeouts, [330.0])
+        finally:
+            bridge._http.close()
+
+        # 3. Hub upstreams.resolve_upstream_call_timeout honors poll_timeout_seconds for stdio & HTTP upstreams
+        self.assertEqual(
+            resolve_upstream_call_timeout(
+                {},
+                "tools/call",
+                {"name": "publish_reel", "arguments": {}},
+                integration_id="instagram",
+                default_timeout=None,
+            ),
+            300.0,
+        )
+        self.assertEqual(
+            resolve_upstream_call_timeout(
+                {"timeout": 60},
+                "tools/call",
+                {"name": "publish_reel", "arguments": {"poll_timeout_seconds": 300}},
+                integration_id="instagram",
+                default_timeout=30.0,
+            ),
+            330.0,
+        )
+        self.assertEqual(
+            resolve_upstream_call_timeout(
+                {"timeout": 60},
+                "tools/call",
+                {"name": "publish_reel", "arguments": {"poll_timeout_seconds": 9999}},
+                integration_id="instagram",
+                default_timeout=30.0,
+            ),
+            330.0,
+        )
+        self.assertEqual(
+            resolve_upstream_call_timeout(
+                {"timeout": 400},
+                "tools/call",
+                {"name": "publish_reel", "arguments": {"poll_timeout_seconds": 300}},
+                integration_id="instagram",
+                default_timeout=30.0,
+            ),
+            400.0,
+        )
+        self.assertEqual(
+            resolve_upstream_call_timeout(
+                {},
+                "tools/call",
+                {"name": "wait_job", "arguments": {"poll_timeout_seconds": 240}},
+                integration_id="custom",
+                default_timeout=30.0,
+            ),
+            270.0,
+        )
+        self.assertEqual(
+            resolve_upstream_call_timeout(
+                {},
+                "tools/call",
+                {"name": "wait_job", "arguments": {"poll_timeout_seconds": 9999}},
+                integration_id="custom",
+                default_timeout=30.0,
+            ),
+            330.0,
+        )
+        self.assertEqual(
+            resolve_upstream_call_timeout(
+                {"timeout": 60},
+                "tools/call",
+                {"name": "publish_reel", "arguments": {"poll_timeout_seconds": 300}},
+                integration_id="instagram",
+                default_timeout=30.0,
+                timeout_override=8.0,
+            ),
+            8.0,
+        )
+
+        # 4. resolve_peer_rpc_timeout also honors poll_timeout_seconds bounded at 330s
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "poll_job", "arguments": {"poll_timeout_seconds": 240}}),
+            270.0,
+        )
+        self.assertEqual(
+            resolve_peer_rpc_timeout({}, "tools/call", {"name": "poll_job", "arguments": {"poll_timeout_seconds": 9999}}),
+            330.0,
+        )
 
 
 if __name__ == "__main__":

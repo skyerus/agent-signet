@@ -15,18 +15,16 @@ import json
 import os
 import sys
 import threading
-import time
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
 _LOCK = threading.Lock()
-_USER_HISTORY: dict[str, deque[str]] = {}
-_PROPOSAL_BY_SESSION: dict[str, str] = {}
+_MAX_SESSIONS = 256
+_USER_HISTORY: OrderedDict[str, deque[str]] = OrderedDict()
+_PROPOSAL_BY_SESSION: OrderedDict[str, str] = OrderedDict()
 _HTTP_POOL: Any = None
-_RULES_CACHE: tuple[float, list[str]] | None = None
-_RULES_CACHE_TTL = 30.0
 
 _READONLY_CUA_TOOLS = frozenset(
     {
@@ -64,20 +62,51 @@ _READONLY_CUA_TOOLS = frozenset(
         "set_agent_cursor_motion",
         "set_agent_cursor_theme",
         "set_agent_cursor_badge",
+        "browser_list_tabs",
+        "browser_tabs",
+        "browser_screenshot",
+        "browser_snapshot",
+        "browser_state",
+        "browser_get_state",
+        "browser_wait",
+        "browser_scroll",
+        "browser_hover",
+        "browser_extract",
+        "browser_query_dom",
+        "browser_get_text",
+    }
+)
+
+try:
+    _src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    if _src_dir not in sys.path:
+        sys.path.insert(0, _src_dir)
+    from agent_signet.browser import READONLY_BROWSER_ACTIONS as _CORE_READONLY_BROWSER_ACTIONS
+
+    _READONLY_CUA_TOOLS = _READONLY_CUA_TOOLS & _CORE_READONLY_BROWSER_ACTIONS
+except Exception:
+    pass
+
+
+_READONLY_HERMES_BROWSER_TOOLS = frozenset(
+    {
+        "cua_observe",
+        "request_purchase_approval",
+        "execute_approved_purchase",
     }
 )
 
 
 def _is_readonly_browser_tool(tool_name: str) -> bool:
     low = (tool_name or "").strip().lower()
-    if low == "cua_observe":
+    if low in _READONLY_HERMES_BROWSER_TOOLS:
         return True
     for prefix in (
         "mcp_riptide_hermes_browser_",
         "mcp__riptide_hermes_browser__",
     ):
         if low.startswith(prefix):
-            return low[len(prefix) :] == "cua_observe"
+            return low[len(prefix) :] in _READONLY_HERMES_BROWSER_TOOLS
     for prefix in (
         "mcp_cua_driver_",
         "mcp__cua_driver__",
@@ -91,20 +120,29 @@ def _is_readonly_browser_tool(tool_name: str) -> bool:
     return False
 
 
-def _post_hub_json(url: str, data: bytes, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+def _get_http_pool() -> Any:
     global _HTTP_POOL
-    if _HTTP_POOL is None:
-        try:
-            src_dir = str(Path(__file__).resolve().parents[2] / "src")
-            if src_dir not in sys.path:
-                sys.path.insert(0, src_dir)
-            from agent_signet.http_pool import HTTPConnectionPool
+    pool = _HTTP_POOL
+    if pool is not None:
+        return pool
+    with _LOCK:
+        if _HTTP_POOL is None:
+            try:
+                src_dir = str(Path(__file__).resolve().parents[2] / "src")
+                if src_dir not in sys.path:
+                    sys.path.insert(0, src_dir)
+                from agent_signet.http_pool import HTTPConnectionPool
 
-            _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
-        except Exception:
-            _HTTP_POOL = False
-    if _HTTP_POOL:
-        resp = _HTTP_POOL.request(url, method="POST", body=data, headers=headers, timeout=timeout)
+                _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
+            except Exception:
+                _HTTP_POOL = False
+        return _HTTP_POOL
+
+
+def _post_hub_json(url: str, data: bytes, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+    pool = _get_http_pool()
+    if pool:
+        resp = pool.request(url, method="POST", body=data, headers=headers, timeout=timeout)
         return json.loads(resp.body.decode("utf-8")) if resp.body else {}
     req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -233,10 +271,11 @@ def _is_browser_tool(tool_name: str) -> bool:
     return low in (
         "computer_use",
         "chrome_input",
-        "chrome_handoff",
         "cua_observe",
         "cua_browser",
         "cua_desktop",
+        "request_purchase_approval",
+        "execute_approved_purchase",
     ) or low.startswith(
         (
             "mcp_riptide_hermes_browser_",
@@ -391,12 +430,23 @@ def pre_llm_call(**kwargs: Any) -> None:
         return
 
     with _LOCK:
-        buf = _USER_HISTORY.setdefault(session_id, deque(maxlen=12))
+        buf = _USER_HISTORY.get(session_id)
+        if buf is None:
+            buf = deque(maxlen=12)
+            _USER_HISTORY[session_id] = buf
+        else:
+            _USER_HISTORY.move_to_end(session_id)
         buf.clear()
         for item in collected[-12:]:
             buf.append(item)
+        while len(_USER_HISTORY) > _MAX_SESSIONS:
+            evicted_sid, _ = _USER_HISTORY.popitem(last=False)
+            _PROPOSAL_BY_SESSION.pop(evicted_sid, None)
         if last_assistant_before_latest_user:
             _PROPOSAL_BY_SESSION[session_id] = last_assistant_before_latest_user[:1600]
+            _PROPOSAL_BY_SESSION.move_to_end(session_id)
+            while len(_PROPOSAL_BY_SESSION) > _MAX_SESSIONS:
+                _PROPOSAL_BY_SESSION.popitem(last=False)
         else:
             _PROPOSAL_BY_SESSION.pop(session_id, None)
 
@@ -429,29 +479,36 @@ def pre_llm_call(**kwargs: Any) -> None:
             pass
 
 
+def _active_hermes_home() -> str:
+    try:
+        from hermes_cli.config import get_hermes_home  # type: ignore[import-not-found]
+
+        val = str(get_hermes_home() or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return (os.environ.get("HERMES_HOME") or "").strip()
+
+
 def _load_trusted_user_rules() -> list[str]:
-    global _RULES_CACHE
-    now = time.monotonic()
-    with _LOCK:
-        if _RULES_CACHE is not None and (now - _RULES_CACHE[0]) < _RULES_CACHE_TTL:
-            return list(_RULES_CACHE[1])
+    """Delegate directly to thread-safe HERMES_HOME-keyed trusted_rules loader (no process-global cross-profile leak)."""
     src_dir = str(Path(__file__).resolve().parents[2] / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     try:
         from agent_signet.trusted_rules import load_trusted_user_rules
 
-        rules = load_trusted_user_rules(harness="hermes")
+        active_home = _active_hermes_home()
+        eff_env = {**os.environ, "HERMES_HOME": active_home} if active_home else None
+        return load_trusted_user_rules(harness="hermes", env=eff_env)
     except Exception:
-        rules = []
-    with _LOCK:
-        _RULES_CACHE = (now, list(rules))
-    return rules
+        return []
 
 
 def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
     """Evaluate Agent Signet MCP tool calls before dispatch."""
-    if os.environ.get("SIGNET_DISABLED") == "1":
+    if os.environ.get("SIGNET_DISABLED") == "1" or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1":
         return None
 
     tool_name = str(kwargs.get("tool_name") or "")
@@ -480,8 +537,21 @@ def pre_tool_call(**kwargs: Any) -> dict[str, Any] | None:
         return None  # No registration. The Hub gates every nested write.
 
     with _LOCK:
-        user_messages = list(_USER_HISTORY.get(session_id) or []) if has_signer else []
-        preceding_proposal = _PROPOSAL_BY_SESSION.get(session_id, "") if has_signer else ""
+        if has_signer:
+            hist = _USER_HISTORY.get(session_id)
+            if hist is not None:
+                _USER_HISTORY.move_to_end(session_id)
+                user_messages = list(hist)
+            else:
+                user_messages = []
+            if session_id in _PROPOSAL_BY_SESSION:
+                _PROPOSAL_BY_SESSION.move_to_end(session_id)
+                preceding_proposal = _PROPOSAL_BY_SESSION[session_id]
+            else:
+                preceding_proposal = ""
+        else:
+            user_messages = []
+            preceding_proposal = ""
 
     trusted_user_rules = _load_trusted_user_rules() if has_signer else []
 

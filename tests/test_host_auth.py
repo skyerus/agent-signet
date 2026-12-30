@@ -87,6 +87,7 @@ class TestHostAuth(unittest.TestCase):
             SIGNET_HARNESS="codex",
             SIGNET_SERVER="agent-signet",
             SIGNET_USER_PROMPT=INTENT,
+            SIGNET_DISABLE_WARM_CHILD="1",
             HOME=str(self.root),
             CODEX_HOME=str(self.root / ".codex"),
         )

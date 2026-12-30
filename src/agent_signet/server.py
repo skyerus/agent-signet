@@ -47,7 +47,12 @@ from .drive_downloads import (
 )
 from .escalations import EscalationManager
 from .feedback import AgentRateLimiter, build_patterns_digest, summarize_telemetry
-from .guard import PriorDenialMemory, format_prior_denials_for_prompt
+from .guard import (
+    PriorDenialMemory,
+    format_prior_denials_for_prompt,
+    has_matching_prior_denial_for_retry,
+    turn_fingerprint,
+)
 from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof, verify_proof_detailed
 from .leases import CronRunCounter, ExecutionContextStore, ImageBlobCache, LeaseStore
 from .ledger import ConversationLedger, compute_snapshot_alignment
@@ -62,7 +67,15 @@ from .oauth_onboarding import (
     resolve_oauth_client_credentials,
     save_oauth_client_credentials,
 )
-from .policy import _grant_matches_address, evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address, validate_grants
+from .policy import (
+    ToolAddress,
+    _grant_matches_address,
+    evaluate_rbac_and_tier,
+    filter_tools_for_agent,
+    is_safe_cron_tool_pattern,
+    parse_tool_address,
+    validate_grants,
+)
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .ssh_cert import (
@@ -246,7 +259,7 @@ class SignetContext:
         self.store = SignetStore(data_dir / "signet.db", self.secret_box)
         self.registry = IntegrationRegistry(data_dir=data_dir)
         self.leases = LeaseStore(default_ttl_seconds=lease_ttl_seconds)
-        self.exec_contexts = ExecutionContextStore(default_ttl_seconds=90.0)
+        self.exec_contexts = ExecutionContextStore()
         self.cron_runs = CronRunCounter(window_seconds=3600.0)
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
         self.audio_cache = ImageBlobCache(
@@ -277,6 +290,7 @@ class SignetContext:
         self.owner_enrolls = OwnerKeyEnrollManager()
         self._policy_sig_lock = threading.Lock()
         self._policy_sig_cache: dict[tuple[Any, ...], bool] = {}
+        self._config_lock = threading.Lock()
         self._host_key_lock = threading.Lock()
         self._host_key_cache: dict[str, bytes] = {}
         self._tools_pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="signet-tools")
@@ -368,16 +382,22 @@ class SignetContext:
         base_url: str = "",
         timeout_seconds: float | None = None,
     ) -> JudgeConfig:
-        new_cfg = JudgeConfig.from_parts(
-            provider=provider,
-            model=model,
-            base_url=base_url or self.judge.config.base_url,
-            api_key=self.judge.config.api_key,
-            timeout_seconds=timeout_seconds if timeout_seconds is not None else self.judge.config.timeout_seconds,
-        )
-        self.judge.update_config(new_cfg)
-        self.store.set_setting("judge_config", new_cfg.to_public_dict())
-        return new_cfg
+        with self._config_lock:
+            cur = self.judge.config
+            new_provider = (provider or cur.provider).strip().lower()
+            provider_changed = new_provider != (cur.provider or "").strip().lower()
+            eff_base_url = base_url.strip() if base_url else ("" if provider_changed else cur.base_url)
+            eff_api_key = "" if provider_changed else cur.api_key
+            new_cfg = JudgeConfig.from_parts(
+                provider=new_provider,
+                model=model,
+                base_url=eff_base_url,
+                api_key=eff_api_key,
+                timeout_seconds=timeout_seconds if timeout_seconds is not None else cur.timeout_seconds,
+            )
+            self.judge.update_config(new_cfg)
+            self.store.set_setting("judge_config", new_cfg.to_public_dict())
+            return new_cfg
 
     def prewarm_audio(self, user_audio: list[dict[str, str]] | None) -> int:
         """Asynchronously transcribe trusted voice attachments into the Hub's ephemeral SHA-256 cache."""
@@ -1494,34 +1514,6 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if path == "/mcp":
                 self._handle_mcp()
                 return
-            if path == "/v1/cron-mandates":
-                agent = self._require_agent()
-                if not agent:
-                    return
-                mandates = [
-                    ctx.format_cron_mandate_for_admin(m)
-                    for m in ctx.store.list_cron_mandates(agent_id=agent["id"])
-                ]
-                self._send_json(200, {"ok": True, "agent_id": agent["id"], "mandates": mandates})
-                return
-
-            if path == "/v1/toc":
-                agent = self._require_agent()
-                if not agent:
-                    return
-                self._send_json(200, self._build_toc_for_agent(agent))
-                return
-            if path == "/v1/feedback/digest":
-                agent = self._require_agent()
-                if not agent:
-                    return
-                if not self._agent_has_feedback_digest_grant(agent):
-                    self._send_json(403, {"error": "Agent lacks explicit 'signet-feedback/hub' grant."})
-                    return
-                days = int((qs.get("days") or ["7"])[0])
-                use_llm = (qs.get("use_llm") or ["1"])[0].lower() not in ("0", "false", "no")
-                self._send_json(200, {"digest": self._compute_feedback_digest(days=days, use_llm=use_llm)})
-                return
             if path == "/v1/network/heartbeat":
                 self._handle_peer_heartbeat()
                 return
@@ -1644,14 +1636,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if not peer.get("owner_agent_id") or peer["owner_agent_id"] != agent["id"]:
                 self._send_json(403, {"error": f"Agent '{agent['id']}' is not authorized to heartbeat peer '{peer_id}'."})
                 return
+            if "endpoint_url" in body or "health_url" in body:
+                self._send_json(
+                    403,
+                    {
+                        "error": (
+                            "Agent heartbeats cannot modify peer endpoint_url or health_url; "
+                            "update peer URLs via admin registration."
+                        )
+                    },
+                )
+                return
             try:
                 updated = ctx.store.heartbeat_peer(
                     peer_id,
                     traits=body.get("traits") if "traits" in body else None,
                     metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else None,
                     description=body.get("description") if "description" in body else None,
-                    endpoint_url=body.get("endpoint_url") if "endpoint_url" in body else None,
-                    health_url=body.get("health_url") if "health_url" in body else None,
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
@@ -2196,9 +2197,16 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         raw_media.append(h)
 
             raw_prompts = body.get("prompts")
-            is_snapshot = isinstance(raw_prompts, list)
+            raw_snapshot = body.get("snapshot")
+            append_mode = str(body.get("append_mode") or "").strip().lower()
+            if append_mode == "incremental" or raw_snapshot is False:
+                is_snapshot = False
+            elif raw_snapshot is True:
+                is_snapshot = True
+            else:
+                is_snapshot = isinstance(raw_prompts, list)
             texts: list[str] = []
-            if is_snapshot:
+            if isinstance(raw_prompts, list):
                 texts = [str(p).strip() for p in raw_prompts if str(p or "").strip()]
             else:
                 single = str(body.get("text") or body.get("prompt") or "").strip()
@@ -2276,7 +2284,18 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             session_id = str(body.get("session_id") or body.get("conversation_id") or "").strip()
             turn_id = str(body.get("turn_id") or "").strip()
             closed = ctx.ledger.close_turn(agent["id"], session_id, turn_id=turn_id)
-            self._send_json(200, {"ok": True, "session_id": session_id, "closed": closed})
+            cleared_turn_context = False
+            if session_id and (closed or not ctx.ledger.has_open_turn(agent["id"], session_id)):
+                cleared_turn_context = ctx.exec_contexts.delete(agent["id"], f"turn:{session_id}")
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "session_id": session_id,
+                    "closed": bool(closed or cleared_turn_context),
+                    "cleared_turn_context": cleared_turn_context,
+                },
+            )
 
         def _handle_intent_link_subagent(self) -> None:
             """Link a subagent session to its root human session so subagents inherit root intent only."""
@@ -2521,7 +2540,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if user_audio:
                     ctx.prewarm_audio(user_audio)
                 if not user_messages and conversation_id:
-                    ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
+                    ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=True)
                     if ledger_ctx and ledger_ctx["user_messages"]:
                         user_messages = list(ledger_ctx["user_messages"])
                         conversation_id = ledger_ctx["session_id"]
@@ -2531,6 +2550,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx_ttl: float | None = None
                 if isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
                     ctx_ttl = min(float(raw_ttl), 600.0)
+                merge_turn_ctx = (
+                    str(body.get("append_mode") or "").strip().lower() == "incremental"
+                    or body.get("merge") is True
+                )
                 registered = ctx.exec_contexts.put(
                     agent["id"],
                     exec_id,
@@ -2543,6 +2566,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     preceding_assistant_proposal=preceding_assistant_proposal,
                     trusted_user_rules=trusted_user_rules,
                     ttl_seconds=ctx_ttl,
+                    merge_if_active=merge_turn_ctx,
                 )
                 if not registered:
                     self._reject_intent(agent["id"], "mcp:signet/codemode:signet_execute",
@@ -2617,39 +2641,69 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             # can omit an earlier prompt or mid-turn correction — while allowing a host-signed
             # non-subagent /v1/evaluate that strictly extends the ledger (e.g. if PreInvocation
             # missed or raced ahead of a newly flushed turn) to append its newer verified turns.
+            # Closed-turn boundary (X1-001): once /v1/intent/close-turn has closed a turn,
+            # never rehydrate the closed turn's prompts onto an unhydrated / non-human turn
+            # (or replay without new extending prompts), and always honor explicit
+            # `require_open_turn` / `turn_open_required` semantics.
+            require_open_turn_flag = bool(body.get("require_open_turn") or body.get("turn_open_required"))
             if proof_nonce and conversation_id and not execution_id.startswith("box:"):
                 ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
-                if ledger_ctx and ledger_ctx["user_messages"]:
+                if require_open_turn_flag and (ledger_ctx is None or not ledger_ctx.get("turn_open")):
+                    if ledger_ctx is not None and not ledger_ctx.get("turn_open"):
+                        ledger_closed_turn = True
+                    user_messages = []
+                    user_audio = None
+                    pre_resolved_audio_refs = []
+                    ledger_media_refs = []
+                elif ledger_ctx and ledger_ctx["user_messages"]:
                     ledger_msgs = list(ledger_ctx["user_messages"])
                     conversation_id = ledger_ctx["session_id"]
-                    ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
-                    ledger_positions = dict(ledger_ctx.get("media_ref_positions") or {})
+                    turn_is_open = bool(ledger_ctx.get("turn_open"))
                     if ledger_ctx.get("is_subagent"):
-                        user_messages = ledger_msgs
-                        user_audio_positions = ledger_positions
+                        if not turn_is_open and not user_messages:
+                            ledger_closed_turn = True
+                            user_messages = []
+                            user_audio = None
+                            pre_resolved_audio_refs = []
+                            ledger_media_refs = []
+                        else:
+                            ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
+                            user_messages = ledger_msgs
+                            user_audio_positions = dict(ledger_ctx.get("media_ref_positions") or {})
                     else:
                         matched_map, ext_items = compute_snapshot_alignment(ledger_msgs, user_messages)
-                        if matched_map and ext_items:
-                            merged_msgs = ledger_msgs + [txt for _, txt in ext_items]
-                            idx_map = dict(matched_map)
-                            base_off = len(ledger_msgs)
-                            for ext_offset, (orig_i, _) in enumerate(ext_items):
-                                idx_map[orig_i] = base_off + ext_offset
-                            merged_pos = dict(ledger_positions)
-                            for h, pos in user_audio_positions.items():
-                                if pos in idx_map:
-                                    merged_pos[h] = idx_map[pos]
-                                elif h not in merged_pos:
-                                    merged_pos[h] = max(-1, min(pos, len(merged_msgs) - 1))
-                            user_messages = merged_msgs
-                            user_audio_positions = merged_pos
+                        if not turn_is_open and not (matched_map and ext_items):
+                            # Explicitly closed turn: never rehydrate Turn 1's prompts onto an
+                            # unhydrated turn or stale replay with no new verified human prompt.
+                            ledger_closed_turn = True
+                            user_messages = []
+                            user_audio = None
+                            pre_resolved_audio_refs = []
+                            ledger_media_refs = []
                         else:
-                            merged_pos = dict(ledger_positions)
-                            for h, pos in user_audio_positions.items():
-                                if h not in merged_pos and pos in matched_map:
-                                    merged_pos[h] = matched_map[pos]
-                            user_messages = ledger_msgs
-                            user_audio_positions = merged_pos
+                            ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
+                            ledger_positions = dict(ledger_ctx.get("media_ref_positions") or {})
+                            if matched_map and ext_items:
+                                merged_msgs = ledger_msgs + [txt for _, txt in ext_items]
+                                idx_map = dict(matched_map)
+                                base_off = len(ledger_msgs)
+                                for ext_offset, (orig_i, _) in enumerate(ext_items):
+                                    idx_map[orig_i] = base_off + ext_offset
+                                merged_pos = dict(ledger_positions)
+                                for h, pos in user_audio_positions.items():
+                                    if pos in idx_map:
+                                        merged_pos[h] = idx_map[pos]
+                                    elif h not in merged_pos:
+                                        merged_pos[h] = max(-1, min(pos, len(merged_msgs) - 1))
+                                user_messages = merged_msgs
+                                user_audio_positions = merged_pos
+                            else:
+                                merged_pos = dict(ledger_positions)
+                                for h, pos in user_audio_positions.items():
+                                    if h not in merged_pos and pos in matched_map:
+                                        merged_pos[h] = matched_map[pos]
+                                user_messages = ledger_msgs
+                                user_audio_positions = merged_pos
 
             if ledger_media_refs:
                 merged_audio = list(user_audio or [])
@@ -2769,7 +2823,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     ctx.store.record_audit(agent["id"], "cron_mandate_tamper_detected", uri, "deny", msg, "cron_mandate_tamper_detected", latency, tool_args)
                     self._send_json(200, _with_img_meta({"decision": "deny", "tier": "cron_mandate_tamper_detected", "reason": msg, "tool_uri": uri}))
                     return
-                if policy.tier == "hard_confirm":
+                cron_policy = (
+                    policy
+                    if assurance_tier == "standard"
+                    else evaluate_rbac_and_tier(
+                        agent["grants"],
+                        tool_name,
+                        registry=ctx.registry,
+                        tool_meta=tool_meta,
+                        tool_args=tool_args,
+                        confirm_destructive=True,
+                    )
+                )
+                if policy.tier == "hard_confirm" or cron_policy.tier == "hard_confirm":
                     latency = int((time.monotonic() - t0) * 1000)
                     msg = (
                         f"Standing cron mandate '{mandate['job_id']}' cannot execute hard-confirm or destructive tool "
@@ -2782,7 +2848,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 tool_matched = False
                 for pat in mandate.get("allowed_tools") or []:
                     p = str(pat or "").strip()
-                    if not p:
+                    if not p or not is_safe_cron_tool_pattern(p):
                         continue
                     if p.startswith("mcp:"):
                         if fnmatch.fnmatchcase(uri, p):
@@ -2851,8 +2917,21 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             denial_key = f"{agent['id']}:{conversation_id or 'default'}"
+            current_turn_hash = turn_fingerprint([str(m) for m in user_messages], untranscribed_audio)
             prior_denials = [] if active_cron_mandate is not None else ctx.denials.recent(denial_key)
-            has_prior_for_uri = any(d.get("tool_name") == uri for d in prior_denials)
+            has_prior_hard_confirm = has_matching_prior_denial_for_retry(
+                prior_denials,
+                tool_name=uri,
+                tool_args=tool_args,
+                current_turn_hash=current_turn_hash,
+                required_stages=("hard_confirm",),
+            )
+            has_prior_for_uri = has_matching_prior_denial_for_retry(
+                prior_denials,
+                tool_name=uri,
+                tool_args=tool_args,
+                current_turn_hash=current_turn_hash,
+            )
 
             # On standard (shared-UID workstation), hard_confirm / destructive tools MUST NOT
             # be bypassed by a verbal chat reply; they require out-of-band Touch ID or hub_hold.
@@ -2901,22 +2980,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     f"for agent assurance_tier='{assurance_tier}'."
                 )
                 tier_label = "hard_confirm_oob"
-            elif policy.tier == "hard_confirm" and (esc_mode != "conversational_deny" or not has_prior_for_uri):
+            elif policy.tier == "hard_confirm" and (esc_mode != "conversational_deny" or not has_prior_hard_confirm):
                 verdict_decision = "escalate"
                 verdict_reason = policy.reason
                 tier_label = "hard_confirm"
             else:
-                is_hc_retry = policy.tier == "hard_confirm" and has_prior_for_uri
-                # In offline heuristic mode, honor explicit verbal confirmation after a prior block for the same URI
+                is_hc_retry = policy.tier == "hard_confirm" and has_prior_hard_confirm
+                # In offline heuristic mode, honor explicit verbal confirmation after a prior block for the exact action
                 latest_msg = str(user_messages[-1]).strip().lower() if user_messages else ""
                 prefix_low = AUDIO_TRANSCRIPT_PREFIX.lower()
                 if latest_msg.startswith(prefix_low):
                     latest_msg = latest_msg[len(prefix_low) :].strip()
                 affirmatives = {"yes", "y", "go ahead", "proceed", "ok", "okay", "do it", "approved", "approve", "confirm", "confirmed", "sure"}
+                has_matching_prior_for_heuristic = has_prior_hard_confirm if policy.tier == "hard_confirm" else has_prior_for_uri
                 if (
                     ctx.judge.config.provider == "heuristic"
                     and not untranscribed_audio
-                    and has_prior_for_uri
+                    and has_matching_prior_for_heuristic
                     and (latest_msg in affirmatives or any(latest_msg.startswith(a + " ") or latest_msg.startswith(a + ",") for a in affirmatives))
                 ):
                     verdict_decision = "allow"
@@ -2958,7 +3038,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if verdict_decision == "deny":
-                ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
+                ctx.denials.record(
+                    denial_key,
+                    uri,
+                    tool_args,
+                    verdict_reason,
+                    decision="deny",
+                    stage=tier_label,
+                    user_turn_hash=current_turn_hash,
+                )
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "deny", verdict_reason, tier_label, latency, tool_args)
                 self._send_json(200, _with_img_meta({"decision": "deny", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri}))
@@ -2987,7 +3075,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if esc_mode == "conversational_deny":
-                ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
+                ctx.denials.record(
+                    denial_key,
+                    uri,
+                    tool_args,
+                    verdict_reason,
+                    decision="deny",
+                    stage=tier_label,
+                    user_turn_hash=current_turn_hash,
+                )
                 conv_reason = (
                     f"{verdict_reason} Explain the exact account, tool, and arguments to the user in plain English "
                     "and ask for their explicit approval before retrying."
@@ -2998,7 +3094,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if esc_mode == "harness_ask":
-                ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
+                ctx.denials.record(
+                    denial_key,
+                    uri,
+                    tool_args,
+                    verdict_reason,
+                    decision="ask",
+                    stage=tier_label,
+                    user_turn_hash=current_turn_hash,
+                )
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "ask", verdict_reason, tier_label, latency, tool_args)
                 self._send_json(200, _with_img_meta({"decision": "ask", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri}))
@@ -3137,9 +3241,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     if upstream_filter and upstream_filter not in scope:
                         continue
                     # Pre-filter by binary account grant so we NEVER spawn ungranted upstreams!
+                    up_addr = ToolAddress("mcp", u_integ, u_inst, "*")
                     allowed_up = any(
-                        (str(g.get("integration") or "") in ("*", u_integ))
-                        and (str(g.get("instance") or "*") in ("*", u_inst))
+                        isinstance(g, dict) and _grant_matches_address(g, up_addr)
                         for g in (agent.get("grants") or [])
                     )
                     if allowed_up:
@@ -3256,8 +3360,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
                 has_matching_grant = any(_grant_matches_address(g, parsed_addr) for g in (agent.get("grants") or ()))
                 tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool) if has_matching_grant else None
+                assurance_tier = ctx.store.normalize_assurance_tier(agent.get("assurance_tier"))
                 policy = evaluate_rbac_and_tier(
-                    agent["grants"], vname, registry=ctx.registry, tool_meta=tool_meta, tool_args=args
+                    agent["grants"],
+                    vname,
+                    registry=ctx.registry,
+                    tool_meta=tool_meta,
+                    tool_args=args,
+                    confirm_destructive=(assurance_tier == "standard"),
                 )
                 addr = policy.address
                 uri = addr.canonical_uri
@@ -3539,8 +3649,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         },
                     )
                     return
-                host_hdr = self.headers.get("Host") or "127.0.0.1:8787"
-                redirect_uri = str(body.get("redirect_uri") or f"http://{host_hdr}/oauth/callback").strip()
+                redirect_uri = str(body.get("redirect_uri") or f"{self._request_base_url()}/oauth/callback").strip()
                 scopes = str(body.get("scopes") if body.get("scopes") is not None else preset.get("default_scopes") or "").strip()
                 token_auth_style = str(body.get("token_auth_style") or preset.get("token_auth_style") or "post").strip()
                 use_pkce = bool(body.get("use_pkce", preset.get("use_pkce", True)))
@@ -4467,6 +4576,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         description=body.get("description") if "description" in body else None,
                         endpoint_url=body.get("endpoint_url") if "endpoint_url" in body else None,
                         health_url=body.get("health_url") if "health_url" in body else None,
+                        allow_url_update=True,
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -4474,6 +4584,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if not updated:
                     self._send_json(404, {"error": "Peer not found"})
                     return
+                if "endpoint_url" in body:
+                    ctx.upstreams.invalidate_tool_cache(f"peer/{updated['id']}")
                 agents_list = ctx.store.list_agents()
                 self._send_json(200, {"peer": self._format_peer_for_admin(updated, agents_list)})
                 return
@@ -4537,7 +4649,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         return
                     grants = [g for g in grants if not _is_exact(g)]
 
+                ok_auth, key_id, sig_hex, nonce = _require_owner_auth(
+                    action="update_grants",
+                    target_id=target_agent_id,
+                    payload_fn=lambda n: canonical_agent_policy_payload(
+                        agent_id=target_agent_id,
+                        assurance_tier=str(agent_row["assurance_tier"]),
+                        enforce_lease=bool(agent_row["enforce_lease"]),
+                        grants=grants,
+                        nonce=n,
+                    ),
+                    reason=f"Signet Admin: {'grant' if allow else 'revoke'} {exact_scope} for '{target_agent_id}'",
+                )
+                if not ok_auth:
+                    return
                 updated_agent = ctx.store.update_agent_grants(target_agent_id, grants)
+                if updated_agent and sig_hex and nonce and key_id:
+                    updated_agent = ctx.store.seal_agent_policy(target_agent_id, sig_hex, nonce, key_id) or updated_agent
                 ctx.store.record_audit(
                     target_agent_id,
                     "peer_access_updated",

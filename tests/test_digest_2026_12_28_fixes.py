@@ -64,6 +64,7 @@ class TestDigest20261228Fixes(unittest.TestCase):
         judge = AlignmentJudge(JudgeConfig(provider="agy-cli", model="gemini-4-hydrogen-low", timeout_seconds=1.0))
         self.addCleanup(judge.close)
         worker = judge._agy_worker
+        clock = [1000.0]
         worker._sessions["guard:conv-1"] = _AcpReviewSession(
             session_id="sid-old",
             model="gemini-4-hydrogen-low",
@@ -72,7 +73,7 @@ class TestDigest20261228Fixes(unittest.TestCase):
             last_policy="policy",
             last_rules_hash="",
             turn_count=1,
-            last_used_at=time.monotonic(),
+            last_used_at=clock[0],
         )
 
         cancelled: list[str] = []
@@ -80,11 +81,12 @@ class TestDigest20261228Fixes(unittest.TestCase):
 
         def fake_rpc(method: str, params: dict, timeout_seconds: float):
             if method == "session/prompt":
-                time.sleep(0.6)
+                clock[0] += 0.6
                 raise TimeoutError("Warm agy acp timed out waiting for session/prompt")
             raise AssertionError(f"Unexpected blocking RPC after timeout: {method}")
 
         with (
+            mock.patch("agent_signet.alignment.time.monotonic", side_effect=lambda: clock[0]),
             mock.patch.object(worker, "_ensure_started_locked", return_value=(mock.MagicMock(poll=lambda: None), "/tmp")),
             mock.patch.object(worker, "_rpc_locked", side_effect=fake_rpc),
             mock.patch.object(worker, "_cancel_session_locked", side_effect=cancelled.append),
@@ -111,6 +113,7 @@ class TestDigest20261228Fixes(unittest.TestCase):
         judge = AlignmentJudge(JudgeConfig(provider="agy-cli", model="gemini-4-hydrogen-low", timeout_seconds=1.0))
         self.addCleanup(judge.close)
         worker = judge._agy_worker
+        clock = [2000.0]
         bkey = "browser:conv-b:origin:https://console.cloud.google.com"
         worker._browser_sessions[bkey] = _AcpReviewSession(
             session_id="sid-b-old",
@@ -120,18 +123,19 @@ class TestDigest20261228Fixes(unittest.TestCase):
             last_policy="policy",
             last_rules_hash="",
             turn_count=1,
-            last_used_at=time.monotonic(),
+            last_used_at=clock[0],
         )
 
         cancelled: list[str] = []
 
         def fake_rpc(method: str, params: dict, timeout_seconds: float):
             if method == "session/prompt":
-                time.sleep(0.6)
+                clock[0] += 0.6
                 raise TimeoutError("Warm agy acp timed out waiting for session/prompt")
             raise AssertionError(f"Unexpected RPC: {method}")
 
         with (
+            mock.patch("agent_signet.alignment.time.monotonic", side_effect=lambda: clock[0]),
             mock.patch.object(worker, "_ensure_started_locked", return_value=(mock.MagicMock(poll=lambda: None), "/tmp")),
             mock.patch.object(worker, "_rpc_locked", side_effect=fake_rpc),
             mock.patch.object(worker, "_cancel_session_locked", side_effect=cancelled.append),

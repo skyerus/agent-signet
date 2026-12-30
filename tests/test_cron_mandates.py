@@ -180,7 +180,23 @@ class TestOwnerSealedCronMandates(unittest.TestCase):
         return body2["mandate"]
 
     def test_wildcard_allowed_tools_rejected(self):
-        for bad in (["*"], ["*/*:*"], ["*:draft_email"], ["mcp:*"]):
+        for bad in (
+            ["*"],
+            ["**"],
+            ["?*"],
+            ["*_*"],
+            ["*-*"],
+            ["*/*:*"],
+            ["*:draft_email"],
+            ["mcp:*"],
+            ["mcp:**"],
+            ["mcp:?*"],
+            ["mcp:*_*"],
+            ["demo-mail/work:*"],
+            ["demo-mail/work:**"],
+            ["demo-mail/work:?*"],
+            ["demo-mail/work:*_*"],
+        ):
             status, body = self._request(
                 "POST",
                 "/admin/api/agents/vps-accountant/cron-mandates",
@@ -192,6 +208,49 @@ class TestOwnerSealedCronMandates(unittest.TestCase):
                 admin=True,
             )
             self.assertEqual(status, 400, f"expected 400 for {bad}, got {status}: {body}")
+
+    def test_isolated_agent_cron_mandate_blocks_destructive_hint_tools(self):
+        # Default VPS/Hermes agents use assurance_tier='isolated' (X1-003)
+        _, iso_token = self.ctx.store.create_agent(
+            "vps-isolated",
+            "VPS Isolated",
+            [{"integration": "demo-mail", "instance": "work"}],
+            assurance_tier="isolated",
+        )
+        iso_key_file = self.root / "isolated_host.key"
+        iso_key_file.write_text(self.ctx.store.host_key_for_agent("vps-isolated").hex(), encoding="ascii")
+
+        mandate = self._seal_mandate(
+            {
+                "job_id": "iso-cron-destructive",
+                "name": "Isolated Cron",
+                "instruction": "Manage mail in demo-mail/work.",
+                "allowed_tools": ["demo-mail/work:delete_permanently", "demo-mail/work:draft_email"],
+                "max_writes_per_run": 5,
+            },
+            agent_id="vps-isolated",
+            use_webauthn=True,
+        )
+        self.assertTrue(mandate["seal_valid"])
+
+        destructive_meta = {"name": "delete_permanently", "annotations": {"readOnlyHint": False, "destructiveHint": True}}
+        with patch.object(self.ctx.upstreams, "get_tool_metadata", return_value=destructive_meta):
+            st, v = self._request(
+                "POST",
+                "/v1/evaluate",
+                {
+                    "tool_name": "mcp:demo-mail/work:delete_permanently",
+                    "tool_args": {"id": "msg_1"},
+                    "conversation_id": "iso-cron-run-1",
+                    "mandate_id": "iso-cron-destructive",
+                },
+                sign=True,
+                token=iso_token,
+                key_file=iso_key_file,
+            )
+        self.assertEqual(st, 200, v)
+        self.assertEqual(v["decision"], "deny")
+        self.assertEqual(v["tier"], "cron_mandate_hard_confirm_blocked")
 
     def test_webauthn_sealed_mandate_allows_judged_writes_and_blocks_all_abuse(self):
         mandate = self._seal_mandate(

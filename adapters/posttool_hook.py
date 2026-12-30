@@ -12,10 +12,18 @@ Always returns `{}` and exits 0 so it never blocks or modifies tool execution.
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import sys
+
+if __name__ == "__main__" and (
+    os.environ.get("SIGNET_DISABLED") == "1"
+    or os.environ.get("SIGNET_JUDGE_ACTIVE") == "1"
+):
+    print("{}")
+    raise SystemExit(0)
+
+import json
+import re
 
 
 def __getattr__(name: str) -> Any:

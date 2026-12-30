@@ -243,12 +243,22 @@ class TestGooglePlayMCP(unittest.TestCase):
             self.assertNotIn("isError", r)
 
     def test_secret_scrubbing_and_stdio_jsonrpc(self) -> None:
-        scrubbed = google_play_mcp._scrub(
+        # 1. JSON-escaped private_key field must be fully redacted
+        scrubbed_json = google_play_mcp._scrub(
             'Error Bearer super-secret-token-12345 {"private_key":"-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"}',
             ["super-secret-token-12345"],
         )
-        self.assertNotIn("super-secret-token-12345", scrubbed)
-        self.assertNotIn("-----BEGIN PRIVATE KEY-----\nabc", scrubbed)
+        self.assertNotIn("super-secret-token-12345", scrubbed_json)
+        self.assertNotIn("abc", scrubbed_json)
+        self.assertIn('"private_key":"[REDACTED]"', scrubbed_json)
+
+        # 2. Raw multiline PEM block outside JSON must also be fully redacted
+        scrubbed_pem = google_play_mcp._scrub(
+            "Upstream failure:\n-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQ\n-----END PRIVATE KEY-----\ndone",
+            [],
+        )
+        self.assertNotIn("MIIEvAIBADANBgkqhkiG9w0BAQ", scrubbed_pem)
+        self.assertIn("-----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY-----", scrubbed_pem)
 
         reqs = "\n".join(
             [

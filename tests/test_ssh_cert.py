@@ -213,6 +213,24 @@ class TestSSHCertFlow(unittest.TestCase):
         self.assertNotIn("permit-agent-forwarding", inspect)
         self.assertNotIn("permit-port-forwarding", inspect)
         self.assertNotIn("permit-pty", inspect)
+        import datetime
+        import re as _re
+
+        m_valid = _re.search(
+            r"Valid:\s+from\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\s+to\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})",
+            inspect,
+        )
+        self.assertIsNotNone(m_valid, f"Expected Valid: window in ssh-keygen -L output:\n{inspect}")
+        assert m_valid is not None
+        valid_from = datetime.datetime.fromisoformat(m_valid.group(1))
+        valid_to = datetime.datetime.fromisoformat(m_valid.group(2))
+        lifetime_secs = (valid_to - valid_from).total_seconds()
+        self.assertGreater(lifetime_secs, 0)
+        self.assertLessEqual(
+            lifetime_secs,
+            635.0,
+            f"Expected TTL clamped to <= 600s (+ backdate skew), got {lifetime_secs}s from:\n{inspect}",
+        )
 
         pty_cert = ca.sign_user_pubkey(
             pub_line,

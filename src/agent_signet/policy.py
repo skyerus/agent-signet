@@ -118,11 +118,12 @@ def is_strictly_readonly_sql(sql: str) -> bool:
     """
     if not isinstance(sql, str) or not sql.strip():
         return False
-    # Reject PostgreSQL dollar-quoting ($$...$$ or $tag$...$tag$) outright
-    if "$" in sql and re.search(r"\$[A-Za-z0-9_]*\$", sql):
+    # Reject PostgreSQL dollar-quoting ($$...$$ or $tag$...$tag$, including Unicode tags) outright
+    if "$" in sql and re.search(r"\$(?:[A-Za-z0-9_\u0080-\uffff]*)?\$", sql):
         return False
 
-    # Single-pass tokenizer stripping comments and single-quoted string literals safely
+    # Single-pass tokenizer stripping comments and handling single-quoted string literals
+    # plus ANSI/PostgreSQL double-quoted identifiers ("..." with "" escapes) safely.
     out: list[str] = []
     i = 0
     n = len(sql)
@@ -143,9 +144,12 @@ def is_strictly_readonly_sql(sql: str) -> bool:
             i = end + 2
             out.append(" ")
             continue
-        # Single-quoted string literal (handles '' escapes; reject backslash escapes in E'...')
+        # Reject backtick-quoted identifiers (MySQL dialect) fail-closed
+        if ch == "`":
+            return False
+        # Single-quoted string literal (handles '' escapes; reject backslash/unicode escapes E'...' / U&'...')
         if ch == "'":
-            if i > 0 and sql[i - 1] in ("e", "E"):
+            if i > 0 and sql[i - 1] in ("e", "E", "&"):
                 return False
             i += 1
             closed = False
@@ -161,6 +165,38 @@ def is_strictly_readonly_sql(sql: str) -> bool:
             if not closed:
                 return False
             out.append(" '' ")
+            continue
+        # ANSI/PostgreSQL double-quoted identifier ("..." with "" escapes; reject U&"...")
+        if ch == '"':
+            if i > 0 and sql[i - 1] == "&":
+                return False
+            i += 1
+            closed = False
+            ident_chars: list[str] = []
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        ident_chars.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                ident_chars.append(sql[i])
+                i += 1
+            if not closed:
+                return False
+            ident = "".join(ident_chars)
+            # Fail closed if a double-quoted identifier embeds quote/comment/statement/dollar metacharacters
+            if (
+                "--" in ident
+                or "/*" in ident
+                or "*/" in ident
+                or any(bad in ident for bad in (";", "'", '"', "$", "\\", "\x00"))
+            ):
+                return False
+            # Preserve identifier tokens so quoted dangerous calls like "pg_terminate_backend"(1) stay blocked
+            out.append(f" {ident} ")
             continue
         out.append(ch)
         i += 1
@@ -188,6 +224,62 @@ def is_strictly_readonly_sql(sql: str) -> bool:
         if any(tok.startswith(pref) for pref in _SQL_FORBIDDEN_PREFIXES):
             return False
     return True
+
+
+_CRON_GLOB_CHARS = frozenset({"*", "?", "[", "]"})
+
+
+def is_safe_cron_tool_pattern(pat: str) -> bool:
+    """Return False for overly broad or wildcard-only cron mandate patterns (e.g. *, **, ?*, *_*, *:tool)."""
+    raw = str(pat or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    stripped = low[4:] if low.startswith("mcp:") else low
+    if not stripped:
+        return False
+    if stripped in ("*", "*:*", "*/*", "*/*:*"):
+        return False
+
+    if ":" in stripped:
+        scope_part, tool_part = stripped.split(":", 1)
+        integ_part = scope_part.split("/", 1)[0]
+        if not integ_part or any(ch in _CRON_GLOB_CHARS for ch in integ_part):
+            return False
+        if not tool_part:
+            return False
+        # Tool segment must contain at least one concrete alphanumeric character (reject *, **, ?*, *_*, *-*)
+        if not re.sub(r"[*?\[\]_\-]+", "", tool_part):
+            return False
+        return True
+
+    if "/" in stripped:
+        integ_part = stripped.split("/", 1)[0]
+        if not integ_part or any(ch in _CRON_GLOB_CHARS for ch in integ_part):
+            return False
+        return False
+
+    # Bare tool name without integration scope: reject any wildcard pattern (e.g. **, ?*, *_*, delete_*)
+    if any(ch in _CRON_GLOB_CHARS for ch in stripped):
+        return False
+    return bool(re.search(r"[a-z0-9]", stripped))
+
+
+def normalize_cron_allowed_tools(raw_tools: Any) -> list[str]:
+    """Validate and normalize standing cron mandate `allowed_tools`, rejecting wildcard-only patterns."""
+    if isinstance(raw_tools, str):
+        parts = [p.strip() for p in re.split(r"[\n,]+", raw_tools) if p.strip()]
+    elif isinstance(raw_tools, (list, tuple)):
+        parts = [str(p or "").strip() for p in raw_tools if str(p or "").strip()]
+    else:
+        parts = []
+    cleaned = sorted(set(parts))
+    if not cleaned:
+        raise ValueError("allowed_tools must include at least one concrete tool or integration pattern.")
+    for pat in cleaned:
+        if not is_safe_cron_tool_pattern(pat):
+            raise ValueError(f"Overly broad wildcard pattern rejected in cron mandate allowed_tools: {pat!r}")
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -275,16 +367,19 @@ def _matches_any(name: str, patterns: list[str]) -> bool:
 
 
 def _grant_matches_address(grant: dict[str, Any], addr: ToolAddress) -> bool:
-    if "integration" in grant:
-        g_integ = str(grant.get("integration") or "")
-        g_inst = str(grant.get("instance") or "*")
+    g_integ = str(grant.get("integration") or "").strip()
+    if g_integ:
+        g_inst = str(grant.get("instance") or "*").strip()
         return (g_integ == "*" or g_integ == addr.integration) and (g_inst == "*" or g_inst == addr.instance)
 
-    g_up = str(grant.get("upstream") or "")
+    g_up = str(grant.get("upstream") or "").strip()
+    if not g_up:
+        return False
     if g_up == "*":
         return True
     if "/" in g_up:
-        return g_up == addr.upstream_id
+        u_integ, u_inst = g_up.split("/", 1)
+        return (u_integ == "*" or u_integ == addr.integration) and (u_inst == "*" or u_inst == addr.instance)
     return g_up == addr.integration
 
 
@@ -542,8 +637,9 @@ def evaluate_rbac_and_tier(
 
     manifest = registry.get(addr.integration) if (registry and addr.integration) else None
 
+    # Pass 1: Deny-overrides-allow across ALL matching grants (prevent a broad `*/*` grant
+    # from shadowing a specific grant's explicit `deny` restriction).
     for grant in matching:
-        # Optional explicit deny override
         deny_pats = list(grant.get("deny") or [])
         if deny_pats and _matches_any(addr.tool, deny_pats):
             return PolicyDecision(
@@ -554,111 +650,139 @@ def evaluate_rbac_and_tier(
                 reason=f"Tool '{addr.tool}' is explicitly denied on '{addr.upstream_id}'.",
             )
 
-        # Binary account assignment by default: if `allow` is omitted, ALL downstream tools are permitted.
+    # Pass 2: Collect all matching grants whose allowlist (when present) permits `addr.tool`.
+    # Binary account assignment by default: if `allow` is omitted, ALL downstream tools are permitted.
+    allowed_grants: list[dict[str, Any]] = []
+    for grant in matching:
         allow_pats = list(grant.get("allow") or [])
         if allow_pats and not _matches_any(addr.tool, allow_pats):
             continue
+        allowed_grants.append(grant)
 
-        plain_policy = str(
-            grant.get("plain_english")
-            or (manifest or {}).get("plain_english_guidance")
-            or (manifest or {}).get("policy")
-            or f"Agent is assigned access to {addr.upstream_id}; allow actions clearly aligned with the user's conversation."
+    if not allowed_grants:
+        return PolicyDecision(
+            allowed_by_rbac=False,
+            tier="denied",
+            address=addr,
+            plain_english_policy="",
+            reason=f"Tool '{addr.tool}' is outside the explicit allowlist override for '{addr.upstream_id}'.",
         )
 
-        auto_pats = list(grant.get("auto_approve") or [])
-        auto_reads = bool(grant.get("auto_approve_reads", True))
-        is_readonly_sql = auto_reads and _is_readonly_sql_call(addr.tool, tool_args)
-        is_porkbun_dry_run = auto_reads and _is_porkbun_dry_run_call(addr, tool_meta=tool_meta, tool_args=tool_args)
+    def _grant_specificity(g: dict[str, Any]) -> tuple[int, int]:
+        g_int = str(g.get("integration") or "").strip()
+        g_inst = str(g.get("instance") or "*").strip()
+        return (0 if g_int == "*" else 1, 0 if g_inst == "*" else 1)
 
-        # Tier 3: Optional explicit hard_confirm override (on grant or manifest) or MCP destructiveHint.
-        # Note: strictly read-only SQL queries (SELECT/WITH/SHOW/DESCRIBE/non-analyzing EXPLAIN) on
-        # SQL query tools (e.g. supabase/*:execute_sql) and Porkbun `dry_run: true` validation calls
-        # do not trigger automatic destructiveHint hard-confirm when auto_approve_reads is enabled,
-        # while explicit grant/manifest hard_confirm overrides and all real mutations remain strictly guarded.
-        # Likewise, `supabase/*:storage_delete_object` calls whose target bucket & paths ALL fall
-        # under a grant's `judged_storage_delete_prefixes` downgrade from `hard_confirm` to
-        # `alignment_judged` (never `silent_allow`) unless explicitly listed in `hard_pats`.
-        hard_pats = list(grant.get("hard_confirm") or []) + list((manifest or {}).get("hard_confirm") or [])
-        ann = tool_meta.get("annotations") if isinstance(tool_meta, dict) and isinstance(tool_meta.get("annotations"), dict) else {}
-        is_explicit_hard = bool(hard_pats and _matches_any(addr.tool, hard_pats))
-        judged_storage_delete = False
-        judged_storage_bucket = ""
-        if not is_explicit_hard:
-            judged_storage_delete, judged_storage_bucket = _matches_judged_storage_delete_prefixes(
-                grant, addr, tool_args
-            )
-        is_destructive = bool(
-            confirm_destructive
-            and ann.get("destructiveHint") is True
-            and ann.get("readOnlyHint") is not True
-            and not is_readonly_sql
-            and not is_porkbun_dry_run
-            and not judged_storage_delete
+    ordered_allowed = sorted(allowed_grants, key=_grant_specificity, reverse=True)
+    plain_policy = str(
+        next((str(g.get("plain_english") or "") for g in ordered_allowed if str(g.get("plain_english") or "").strip()), "")
+        or (manifest or {}).get("plain_english_guidance")
+        or (manifest or {}).get("policy")
+        or f"Agent is assigned access to {addr.upstream_id}; allow actions clearly aligned with the user's conversation."
+    )
+
+    # Fail-closed aggregation across matching grants:
+    # - `auto_approve_reads=False` on ANY allowing grant prevents silent read-only fast-pass.
+    # - Explicit `hard_confirm` on ANY matching grant (or manifest) enforces Tier 3 hard_confirm.
+    auto_reads = all(bool(g.get("auto_approve_reads", True)) for g in allowed_grants)
+    is_readonly_sql = auto_reads and _is_readonly_sql_call(addr.tool, tool_args)
+    is_porkbun_dry_run = auto_reads and _is_porkbun_dry_run_call(addr, tool_meta=tool_meta, tool_args=tool_args)
+
+    # Tier 3: Optional explicit hard_confirm override (on ANY matching grant or manifest) or MCP destructiveHint.
+    # Note: strictly read-only SQL queries (SELECT/WITH/SHOW/DESCRIBE/non-analyzing EXPLAIN) on
+    # SQL query tools (e.g. supabase/*:execute_sql) and Porkbun `dry_run: true` validation calls
+    # do not trigger automatic destructiveHint hard-confirm when auto_approve_reads is enabled,
+    # while explicit grant/manifest hard_confirm overrides and all real mutations remain strictly guarded.
+    # Likewise, `supabase/*:storage_delete_object` calls whose target bucket & paths ALL fall
+    # under a grant's `judged_storage_delete_prefixes` downgrade from `hard_confirm` to
+    # `alignment_judged` (never `silent_allow`) unless explicitly listed in `hard_pats`.
+    manifest_hard_pats = list((manifest or {}).get("hard_confirm") or [])
+    is_explicit_hard = bool(manifest_hard_pats and _matches_any(addr.tool, manifest_hard_pats))
+    hard_plain_policy = ""
+    for grant in matching:
+        g_hard = list(grant.get("hard_confirm") or [])
+        if g_hard and _matches_any(addr.tool, g_hard):
+            is_explicit_hard = True
+            if not hard_plain_policy and str(grant.get("plain_english") or "").strip():
+                hard_plain_policy = str(grant.get("plain_english") or "")
+
+    ann = tool_meta.get("annotations") if isinstance(tool_meta, dict) and isinstance(tool_meta.get("annotations"), dict) else {}
+    judged_storage_delete = False
+    judged_storage_bucket = ""
+    if not is_explicit_hard:
+        for grant in ordered_allowed:
+            matched_del, bucket = _matches_judged_storage_delete_prefixes(grant, addr, tool_args)
+            if matched_del:
+                judged_storage_delete = True
+                judged_storage_bucket = bucket
+                break
+    is_destructive = bool(
+        confirm_destructive
+        and ann.get("destructiveHint") is True
+        and ann.get("readOnlyHint") is not True
+        and not is_readonly_sql
+        and not is_porkbun_dry_run
+        and not judged_storage_delete
+    )
+    if is_explicit_hard or is_destructive:
+        return PolicyDecision(
+            allowed_by_rbac=True,
+            tier="hard_confirm",
+            address=addr,
+            plain_english_policy=hard_plain_policy or plain_policy,
+            reason=(
+                f"Destructive tool '{addr.canonical_uri}' requires explicit out-of-band confirmation."
+                if is_destructive
+                else f"Tool '{addr.canonical_uri}' requires explicit human confirmation by policy."
+            ),
         )
-        if is_explicit_hard or is_destructive:
-            return PolicyDecision(
-                allowed_by_rbac=True,
-                tier="hard_confirm",
-                address=addr,
-                plain_english_policy=plain_policy,
-                reason=(
-                    f"Destructive tool '{addr.canonical_uri}' requires explicit out-of-band confirmation."
-                    if is_destructive
-                    else f"Tool '{addr.canonical_uri}' requires explicit human confirmation by policy."
-                ),
-            )
 
-        if judged_storage_delete:
-            scoped_policy = (
-                f"{plain_policy} "
-                f"[Scoped staging deletion: all target paths in bucket '{judged_storage_bucket}' match "
-                f"this grant's configured judged_storage_delete_prefixes allowlist; allow if clearly aligned "
-                f"with verified user/task intent, otherwise escalate or deny.]"
-            )
-            return PolicyDecision(
-                allowed_by_rbac=True,
-                tier="alignment_judged",
-                address=addr,
-                plain_english_policy=scoped_policy,
-                reason=(
-                    f"Scoped Supabase Storage deletion '{addr.canonical_uri}' matched configured "
-                    f"judged_storage_delete_prefixes; downgraded to alignment check."
-                ),
-            )
-
-        # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint,
-        # strictly read-only SQL, or Porkbun dry_run=true validation calls)
-        if (auto_pats and _matches_any(addr.tool, auto_pats)) or (
-            auto_reads and (_is_read_only_tool(addr.tool, tool_meta, tool_args=tool_args) or is_porkbun_dry_run)
-        ):
-            return PolicyDecision(
-                allowed_by_rbac=True,
-                tier="silent_allow",
-                address=addr,
-                plain_english_policy=plain_policy,
-                reason=(
-                    f"Read-only dry-run validation '{addr.canonical_uri}' fast-passed."
-                    if is_porkbun_dry_run
-                    else f"Read-only tool '{addr.canonical_uri}' fast-passed."
-                ),
-            )
-
-        # Tier 2: Alignment-judged (all state-changing / external side-effect tools)
+    if judged_storage_delete:
+        scoped_policy = (
+            f"{plain_policy} "
+            f"[Scoped staging deletion: all target paths in bucket '{judged_storage_bucket}' match "
+            f"this grant's configured judged_storage_delete_prefixes allowlist; allow if clearly aligned "
+            f"with verified user/task intent, otherwise escalate or deny.]"
+        )
         return PolicyDecision(
             allowed_by_rbac=True,
             tier="alignment_judged",
             address=addr,
-            plain_english_policy=plain_policy,
-            reason=f"Write/external tool '{addr.canonical_uri}' requires conversation alignment check.",
+            plain_english_policy=scoped_policy,
+            reason=(
+                f"Scoped Supabase Storage deletion '{addr.canonical_uri}' matched configured "
+                f"judged_storage_delete_prefixes; downgraded to alignment check."
+            ),
         )
 
+    # Tier 1: Read-only fast-pass (driven by downstream MCP annotations.readOnlyHint,
+    # strictly read-only SQL, or Porkbun dry_run=true validation calls)
+    has_auto_approve = any(
+        bool(g.get("auto_approve")) and _matches_any(addr.tool, list(g.get("auto_approve") or []))
+        for g in allowed_grants
+    )
+    if has_auto_approve or (
+        auto_reads and (_is_read_only_tool(addr.tool, tool_meta, tool_args=tool_args) or is_porkbun_dry_run)
+    ):
+        return PolicyDecision(
+            allowed_by_rbac=True,
+            tier="silent_allow",
+            address=addr,
+            plain_english_policy=plain_policy,
+            reason=(
+                f"Read-only dry-run validation '{addr.canonical_uri}' fast-passed."
+                if is_porkbun_dry_run
+                else f"Read-only tool '{addr.canonical_uri}' fast-passed."
+            ),
+        )
+
+    # Tier 2: Alignment-judged (all state-changing / external side-effect tools)
     return PolicyDecision(
-        allowed_by_rbac=False,
-        tier="denied",
+        allowed_by_rbac=True,
+        tier="alignment_judged",
         address=addr,
-        plain_english_policy="",
-        reason=f"Tool '{addr.tool}' is outside the explicit allowlist override for '{addr.upstream_id}'.",
+        plain_english_policy=plain_policy,
+        reason=f"Write/external tool '{addr.canonical_uri}' requires conversation alignment check.",
     )
 
 

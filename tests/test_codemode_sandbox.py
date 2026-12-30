@@ -270,6 +270,82 @@ class TestCodeModeSandboxBuiltinsAndStdlib(unittest.TestCase):
             self.assertFalse(resp["result"].get("isError"), resp)
             self.assertIn("val=42 t=True", resp["result"]["content"][0]["text"])
 
+    def test_zero_dunder_sandbox_escapes_blocked_statically_and_at_runtime(self) -> None:
+        import json
+        import subprocess
+
+        # 1. Legitimate usage of wrapped safe stdlib modules still works
+        ok_out = self._run_code(
+            "import collections, datetime, decimal, itertools, math, re, statistics\n"
+            "c = collections.Counter(['a', 'b', 'a'])\n"
+            "m = statistics.mean([2, 4, 6])\n"
+            "d = decimal.Decimal('1.25') + decimal.Decimal('2.75')\n"
+            "it = list(itertools.islice(range(10), 3))\n"
+            "print(c['a'], m, d, it, int(math.sqrt(16)), len(re.findall(r'\\d+', 'a1b22')))\n"
+        )
+        self.assertFalse(ok_out.get("isError"), ok_out)
+        self.assertIn("2 4 4.00 [0, 1, 2] 4 2", ok_out["content"][0]["text"])
+
+        # 2. All 3 zero-dunder escape vectors (plus variants) MUST fail statically AND at runtime
+        pocs = [
+            "import statistics\nprint(statistics.sys)",
+            "from statistics import sys\nprint(sys)",
+            "import collections\nprint(collections._sys)",
+            "from collections import _sys\nprint(_sys)",
+            "g = (x for x in [1])\nprint(g.gi_frame.f_back.f_globals)",
+            "g = (x for x in [1])\nprint(g.gi_code)",
+            "async def f():\n    return 1\nc = f()\nprint(c.cr_frame)",
+            "async def ag():\n    yield 1\na = ag()\nprint(a.ag_frame)",
+            "try:\n    1 / 0\nexcept Exception as e:\n    print(e.tb_frame)",
+            "import datetime\nprint(datetime.sys)",
+            "import re\nprint(re.functools)",
+        ]
+        for poc in pocs:
+            ast_err = codemode_bridge.validate_code_ast(poc)
+            self.assertIsNotNone(ast_err, f"Expected AST validator to reject PoC: {poc!r}")
+            out = self._run_code(poc)
+            self.assertTrue(out.get("isError"), f"Expected bridge to reject PoC: {poc!r}")
+
+        # 3. Runtime defense-in-depth inside CHILD_RUNNER_CODE even if validate_code_ast is bypassed
+        runtime_pocs = [
+            "import statistics\nprint(statistics.sys)",
+            "import collections\nprint(collections._sys)",
+            (
+                "g = (x for x in [1])\n"
+                "fr = g.gi_frame\n"
+                "seen = []\n"
+                "while fr is not None:\n"
+                "    for k in ('builtins', 'sys', 'os', '_raw_io', '_raw_time'):\n"
+                "        if k in fr.f_globals:\n"
+                "            seen.append(k)\n"
+                "    fr = fr.f_back\n"
+                "assert not seen, f'leaked globals: {seen}'\n"
+                "print('clean')\n"
+            ),
+        ]
+        for idx, poc in enumerate(runtime_pocs):
+            with subprocess.Popen(
+                [sys.executable, "-I", "-c", codemode_bridge.CHILD_RUNNER_CODE],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                try:
+                    assert proc.stdin and proc.stdout
+                    proc.stdin.write(json.dumps({"code": poc}) + "\n")
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    resp = json.loads(line)
+                finally:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if idx < 2:
+                self.assertFalse(resp.get("ok"), f"Expected runtime failure for {poc!r}, got {resp}")
+            else:
+                self.assertTrue(resp.get("ok"), f"Outer frames leaked privileged globals: {resp}")
+                self.assertIn("clean", resp.get("stdout", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

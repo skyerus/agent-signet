@@ -51,14 +51,25 @@ REJECTED_NONHUMAN_SOURCES = frozenset(
 
 
 def normalize_prompt_source(raw: Any) -> str:
-    """Normalize a harness prompt source label (string or Codex tagged dict)."""
+    """Normalize a harness prompt source label (string or Codex tagged dict).
+
+    Only `None` or an empty/whitespace string is treated as omitted (`""`).
+    Unrecognized or empty dict payloads fail closed as non-empty unknown labels.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip().lower().replace("-", "_")
     if isinstance(raw, dict):
-        if "subAgent" in raw or "subagent" in raw:
+        if any(str(k).strip().lower().startswith("subagent") for k in raw):
             return "subagent"
         if "custom" in raw:
-            return str(raw.get("custom") or "").strip().lower()
-        return ""
-    return str(raw or "").strip().lower().replace("-", "_")
+            custom_val = str(raw.get("custom") or "").strip().lower().replace("-", "_")
+            return custom_val or "unknown_dict"
+        keys = ",".join(sorted(str(k).strip().lower() for k in raw if str(k).strip()))
+        return f"unknown_dict:{keys}" if keys else "unknown_dict"
+    text = str(raw).strip().lower().replace("-", "_")
+    return text or "unknown_source"
 
 
 def is_human_prompt_source(raw: Any) -> bool:
@@ -111,6 +122,61 @@ class LedgerEntry:
         }
 
 
+_SHORT_AFFIRMATIVE_STEERS = frozenset(
+    {
+        "ok",
+        "okay",
+        "k",
+        "kk",
+        "yes",
+        "y",
+        "yep",
+        "yeah",
+        "yup",
+        "ya",
+        "sure",
+        "confirm",
+        "confirmed",
+        "approve",
+        "approved",
+        "proceed",
+        "continue",
+        "do it",
+        "do that",
+        "go ahead",
+        "go for it",
+        "go",
+        "send it",
+        "run it",
+        "ship it",
+        "sounds good",
+        "looks good",
+        "lgtm",
+        "yes please",
+        "yes do it",
+        "yes go ahead",
+        "yes proceed",
+        "ok go ahead",
+        "ok do it",
+        "ok proceed",
+        "okay go ahead",
+        "okay do it",
+        "okay proceed",
+        "please proceed",
+        "please do",
+    }
+)
+
+
+def is_short_affirmative_steer(text: str) -> bool:
+    """Return True for brief affirmative mid-turn confirmation steers (e.g. 'ok', 'yes', 'do it')."""
+    cleaned = str(text or "").strip()
+    if not cleaned or len(cleaned) > 32:
+        return False
+    norm = " ".join(cleaned.lower().strip(" \t\r\n.!?,;:\"'()").split())
+    return norm in _SHORT_AFFIRMATIVE_STEERS
+
+
 def compute_snapshot_alignment(
     existing: tuple[str, ...] | list[str],
     incoming: list[str],
@@ -127,6 +193,8 @@ def compute_snapshot_alignment(
       2. Pure tail sliding windows (e.g. Hermes `collected[-12:]`).
       3. Anchor-preserving sliding windows (e.g. Antigravity `anchor_first=4` + recent tail),
          plus stale/delayed out-of-order snapshot detection (`new_items=[]`).
+      4. Single-item short affirmative mid-turn steers (e.g. `"ok"`, `"yes"`, `"do it"`) that
+         happen to match an earlier prompt in the conversation (`new_items=[(0, text)]`).
     """
     if not incoming:
         return {}, []
@@ -135,6 +203,12 @@ def compute_snapshot_alignment(
 
     e_len = len(existing)
     n_len = len(incoming)
+
+    # 0. Single-item short affirmative mid-turn steer (e.g. "ok", "yes", "do it"):
+    #    Do not drop a single confirmation steer as a prefix replay or tail overlap when
+    #    the user previously sent the same brief affirmative earlier in the conversation.
+    if n_len == 1 and is_short_affirmative_steer(incoming[0]):
+        return {}, [(0, incoming[0])]
 
     # 1. Exact prefix match (identical replay, omitted prefix, or append-only extension)
     if n_len <= e_len and all(existing[i] == incoming[i] for i in range(n_len)):
@@ -549,6 +623,17 @@ class ConversationLedger:
             sess.updated_at = now
             self._sessions.move_to_end(key)
             return True
+
+    def has_open_turn(self, agent_id: str, session_id: str) -> bool:
+        """Return True if the session currently has an open active turn in the ledger."""
+        sid = session_id.strip()
+        if not sid:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            sess = self._sessions.get((agent_id, sid))
+            return bool(sess is not None and sess.turn_open)
 
     def get_session_context(
         self,
