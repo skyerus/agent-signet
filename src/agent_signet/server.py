@@ -62,7 +62,14 @@ from .oauth_onboarding import (
     resolve_oauth_client_credentials,
     save_oauth_client_credentials,
 )
-from .policy import _grant_matches_address, evaluate_rbac_and_tier, filter_tools_for_agent, parse_tool_address, validate_grants
+from .policy import (
+    _grant_matches_address,
+    evaluate_rbac_and_tier,
+    filter_tools_for_agent,
+    is_safe_cron_tool_pattern,
+    parse_tool_address,
+    validate_grants,
+)
 from .purchases import PurchaseMandateManager
 from .registry import IntegrationRegistry
 from .ssh_cert import (
@@ -246,7 +253,7 @@ class SignetContext:
         self.store = SignetStore(data_dir / "signet.db", self.secret_box)
         self.registry = IntegrationRegistry(data_dir=data_dir)
         self.leases = LeaseStore(default_ttl_seconds=lease_ttl_seconds)
-        self.exec_contexts = ExecutionContextStore(default_ttl_seconds=90.0)
+        self.exec_contexts = ExecutionContextStore()
         self.cron_runs = CronRunCounter(window_seconds=3600.0)
         self.image_cache = ImageBlobCache(max_items=64, ttl_seconds=3600.0)
         self.audio_cache = ImageBlobCache(
@@ -277,6 +284,7 @@ class SignetContext:
         self.owner_enrolls = OwnerKeyEnrollManager()
         self._policy_sig_lock = threading.Lock()
         self._policy_sig_cache: dict[tuple[Any, ...], bool] = {}
+        self._config_lock = threading.Lock()
         self._host_key_lock = threading.Lock()
         self._host_key_cache: dict[str, bytes] = {}
         self._tools_pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="signet-tools")
@@ -368,16 +376,22 @@ class SignetContext:
         base_url: str = "",
         timeout_seconds: float | None = None,
     ) -> JudgeConfig:
-        new_cfg = JudgeConfig.from_parts(
-            provider=provider,
-            model=model,
-            base_url=base_url or self.judge.config.base_url,
-            api_key=self.judge.config.api_key,
-            timeout_seconds=timeout_seconds if timeout_seconds is not None else self.judge.config.timeout_seconds,
-        )
-        self.judge.update_config(new_cfg)
-        self.store.set_setting("judge_config", new_cfg.to_public_dict())
-        return new_cfg
+        with self._config_lock:
+            cur = self.judge.config
+            new_provider = (provider or cur.provider).strip().lower()
+            provider_changed = new_provider != (cur.provider or "").strip().lower()
+            eff_base_url = base_url.strip() if base_url else ("" if provider_changed else cur.base_url)
+            eff_api_key = "" if provider_changed else cur.api_key
+            new_cfg = JudgeConfig.from_parts(
+                provider=new_provider,
+                model=model,
+                base_url=eff_base_url,
+                api_key=eff_api_key,
+                timeout_seconds=timeout_seconds if timeout_seconds is not None else cur.timeout_seconds,
+            )
+            self.judge.update_config(new_cfg)
+            self.store.set_setting("judge_config", new_cfg.to_public_dict())
+            return new_cfg
 
     def prewarm_audio(self, user_audio: list[dict[str, str]] | None) -> int:
         """Asynchronously transcribe trusted voice attachments into the Hub's ephemeral SHA-256 cache."""
@@ -2778,7 +2792,19 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     ctx.store.record_audit(agent["id"], "cron_mandate_tamper_detected", uri, "deny", msg, "cron_mandate_tamper_detected", latency, tool_args)
                     self._send_json(200, _with_img_meta({"decision": "deny", "tier": "cron_mandate_tamper_detected", "reason": msg, "tool_uri": uri}))
                     return
-                if policy.tier == "hard_confirm":
+                cron_policy = (
+                    policy
+                    if assurance_tier == "standard"
+                    else evaluate_rbac_and_tier(
+                        agent["grants"],
+                        tool_name,
+                        registry=ctx.registry,
+                        tool_meta=tool_meta,
+                        tool_args=tool_args,
+                        confirm_destructive=True,
+                    )
+                )
+                if policy.tier == "hard_confirm" or cron_policy.tier == "hard_confirm":
                     latency = int((time.monotonic() - t0) * 1000)
                     msg = (
                         f"Standing cron mandate '{mandate['job_id']}' cannot execute hard-confirm or destructive tool "
@@ -2791,7 +2817,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 tool_matched = False
                 for pat in mandate.get("allowed_tools") or []:
                     p = str(pat or "").strip()
-                    if not p:
+                    if not p or not is_safe_cron_tool_pattern(p):
                         continue
                     if p.startswith("mcp:"):
                         if fnmatch.fnmatchcase(uri, p):
@@ -3265,8 +3291,14 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
 
                 has_matching_grant = any(_grant_matches_address(g, parsed_addr) for g in (agent.get("grants") or ()))
                 tool_meta = ctx.upstreams.get_tool_metadata(parsed_addr.upstream_id, parsed_addr.tool) if has_matching_grant else None
+                assurance_tier = ctx.store.normalize_assurance_tier(agent.get("assurance_tier"))
                 policy = evaluate_rbac_and_tier(
-                    agent["grants"], vname, registry=ctx.registry, tool_meta=tool_meta, tool_args=args
+                    agent["grants"],
+                    vname,
+                    registry=ctx.registry,
+                    tool_meta=tool_meta,
+                    tool_args=args,
+                    confirm_destructive=(assurance_tier == "standard"),
                 )
                 addr = policy.address
                 uri = addr.canonical_uri
@@ -4549,7 +4581,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         return
                     grants = [g for g in grants if not _is_exact(g)]
 
+                ok_auth, key_id, sig_hex, nonce = _require_owner_auth(
+                    action="update_grants",
+                    target_id=target_agent_id,
+                    payload_fn=lambda n: canonical_agent_policy_payload(
+                        agent_id=target_agent_id,
+                        assurance_tier=str(agent_row["assurance_tier"]),
+                        enforce_lease=bool(agent_row["enforce_lease"]),
+                        grants=grants,
+                        nonce=n,
+                    ),
+                    reason=f"Signet Admin: {'grant' if allow else 'revoke'} {exact_scope} for '{target_agent_id}'",
+                )
+                if not ok_auth:
+                    return
                 updated_agent = ctx.store.update_agent_grants(target_agent_id, grants)
+                if updated_agent and sig_hex and nonce and key_id:
+                    updated_agent = ctx.store.seal_agent_policy(target_agent_id, sig_hex, nonce, key_id) or updated_agent
                 ctx.store.record_audit(
                     target_agent_id,
                     "peer_access_updated",

@@ -6,6 +6,8 @@ import base64
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,6 +15,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 try:
     from PIL import Image, ImageDraw
@@ -22,23 +25,54 @@ except ImportError:
     Image = ImageDraw = None  # type: ignore[assignment]
     _HAS_PIL = False
 
-try:
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-
-    _HAS_CRYPTOGRAPHY = True
-except ImportError:
-    hashes = serialization = ec = decode_dss_signature = None  # type: ignore[assignment]
-    _HAS_CRYPTOGRAPHY = False
+_HAS_OPENSSL = shutil.which("openssl") is not None
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from agent_signet import touchid as signet_touchid
 from agent_signet.alignment import JudgeConfig
 from agent_signet.purchases import signing_message, verify_p256_signature
 from agent_signet.server import SignetContext, create_server
+
+
+def _openssl_p256_keypair(tmpdir: Path, name: str = "buyer") -> tuple[Path, bytes, bytes]:
+    """Generate a NIST P-256 keypair via openssl CLI -> (priv_pem_path, x963_65_bytes, spki_der_bytes)."""
+    priv = tmpdir / f"{name}_priv.pem"
+    pub_der = tmpdir / f"{name}_pub.der"
+    subprocess.run(
+        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["openssl", "pkey", "-in", str(priv), "-pubout", "-outform", "DER", "-out", str(pub_der)],
+        check=True,
+        capture_output=True,
+    )
+    spki = pub_der.read_bytes()
+    idx = spki.rfind(b"\x03\x42\x00\x04")
+    assert idx != -1
+    x963 = spki[idx + 3 : idx + 3 + 65]
+    assert len(x963) == 65 and x963[0] == 0x04
+    return priv, x963, spki
+
+
+def _openssl_sign_der(priv_pem: Path, message: bytes) -> bytes:
+    return subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", str(priv_pem)],
+        input=message,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def _der_to_p1363(der_sig: bytes) -> bytes:
+    parsed = signet_touchid._parse_der_ecdsa_sig(der_sig)
+    assert parsed is not None
+    r, s = parsed
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
 def _http_json(url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
@@ -141,7 +175,7 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("capture_sha256", resp["error"])
 
-    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
+    @unittest.skipUnless(_HAS_OPENSSL, "openssl CLI required to generate P-256 test signatures")
     def test_full_x963_der_secure_enclave_flow_and_fail_closed_consume(self) -> None:
         capture_sha = self._observe_checkout()
         status, resp = self._create_mandate(capture_sha)
@@ -177,14 +211,10 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertFalse(pre_resp["ok"])
 
         # Sign using iOS Secure Enclave format: raw 65-byte X9.63 public key + ASN.1 DER ECDSA signature
-        priv = ec.generate_private_key(ec.SECP256R1())
-        pub_x963 = priv.public_key().public_bytes(
-            serialization.Encoding.X962,
-            serialization.PublicFormat.UncompressedPoint,
-        )
+        priv, pub_x963, _ = _openssl_p256_keypair(Path(self.tmpdir.name), f"se_{mandate_id[:8]}")
         self.assertEqual(len(pub_x963), 65)
         msg = signing_message(mandate_id, mandate_sha)
-        der_sig = priv.sign(msg, ec.ECDSA(hashes.SHA256()))
+        der_sig = _openssl_sign_der(priv, msg)
 
         # Forged signature fails
         bad_sig = bytearray(der_sig)
@@ -293,23 +323,27 @@ class TestPurchaseMandates(unittest.TestCase):
         )
         self.assertFalse(replay["ok"])
 
-    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
+    @unittest.skipUnless(_HAS_OPENSSL, "openssl CLI required to generate P-256 test signatures")
     def test_spki_and_raw_p1363_signature_verification(self) -> None:
-        priv = ec.generate_private_key(ec.SECP256R1())
-        pub_spki = priv.public_key().public_bytes(
-            serialization.Encoding.DER,
-            serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
+        priv, pub_x963, pub_spki = _openssl_p256_keypair(Path(self.tmpdir.name), "spki_p1363")
         msg = signing_message("pm_test12345678", "ab" * 32)
-        der_sig = priv.sign(msg, ec.ECDSA(hashes.SHA256()))
-        r, s = decode_dss_signature(der_sig)
-        raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
-        key_fp = verify_p256_signature(
-            msg,
-            base64.b64encode(raw_sig).decode("ascii"),
-            base64.b64encode(pub_spki).decode("ascii"),
-        )
-        self.assertEqual(len(key_fp), 64)
+        der_sig = _openssl_sign_der(priv, msg)
+        raw_sig = _der_to_p1363(der_sig)
+        # Verify both default path AND forced zero-dep pure-Python fallback path
+        for force_pure_python in (False, True):
+            with mock.patch.object(signet_touchid, "_HAS_CRYPTOGRAPHY_P256", not force_pure_python and signet_touchid._HAS_CRYPTOGRAPHY_P256):
+                key_fp = verify_p256_signature(
+                    msg,
+                    base64.b64encode(raw_sig).decode("ascii"),
+                    base64.b64encode(pub_spki).decode("ascii"),
+                )
+                self.assertEqual(len(key_fp), 64)
+                x963_fp = verify_p256_signature(
+                    msg,
+                    base64.b64encode(der_sig).decode("ascii"),
+                    base64.b64encode(pub_x963).decode("ascii"),
+                )
+                self.assertEqual(len(x963_fp), 64)
 
     def test_decline_mandate(self) -> None:
         capture_sha = self._observe_checkout("https://www.johnlewis.com/checkout")
@@ -324,7 +358,7 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertEqual(st_dec, 200, dec_resp)
         self.assertEqual(dec_resp["mandate"]["status"], "declined")
 
-    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography optional dependency not installed")
+    @unittest.skipUnless(_HAS_OPENSSL, "openssl CLI required to generate P-256 test signatures")
     def test_review_countdown_starts_on_first_view_without_mutating_digest(self) -> None:
         capture_sha = self._observe_checkout("https://uk.missoma.com/checkout")
         st, resp = self._create_mandate(
@@ -362,12 +396,8 @@ class TestPurchaseMandates(unittest.TestCase):
         self.assertEqual(v2["mandate"]["viewed_at"], m1["viewed_at"])
 
         # Approve grants a >=120s execution window and consume without action args returns signed action
-        priv = ec.generate_private_key(ec.SECP256R1())
-        pub_x963 = priv.public_key().public_bytes(
-            serialization.Encoding.X962,
-            serialization.PublicFormat.UncompressedPoint,
-        )
-        der_sig = priv.sign(signing_message(mid, orig_sha), ec.ECDSA(hashes.SHA256()))
+        priv, pub_x963, _ = _openssl_p256_keypair(Path(self.tmpdir.name), f"rev_{mid[:8]}")
+        der_sig = _openssl_sign_der(priv, signing_message(mid, orig_sha))
         st_app, app_resp = _http_json(
             f"{self.base}/admin/api/purchases/mandates/{mid}/approve",
             self.ctx.admin_token,
@@ -426,12 +456,8 @@ class TestPurchaseMandates(unittest.TestCase):
         return resp["capture_sha256"]
 
     def _approve_mandate(self, mandate_id: str, mandate_sha: str) -> None:
-        priv = ec.generate_private_key(ec.SECP256R1())
-        pub_x963 = priv.public_key().public_bytes(
-            serialization.Encoding.X962,
-            serialization.PublicFormat.UncompressedPoint,
-        )
-        der_sig = priv.sign(signing_message(mandate_id, mandate_sha), ec.ECDSA(hashes.SHA256()))
+        priv, pub_x963, _ = _openssl_p256_keypair(Path(self.tmpdir.name), f"app_{mandate_id[:8]}")
+        der_sig = _openssl_sign_der(priv, signing_message(mandate_id, mandate_sha))
         st_app, app_resp = _http_json(
             f"{self.base}/admin/api/purchases/mandates/{mandate_id}/approve",
             self.ctx.admin_token,
@@ -445,7 +471,7 @@ class TestPurchaseMandates(unittest.TestCase):
         )
         self.assertEqual(st_app, 200, app_resp)
 
-    @unittest.skipUnless(_HAS_CRYPTOGRAPHY and _HAS_PIL, "cryptography and Pillow required")
+    @unittest.skipUnless(_HAS_OPENSSL and _HAS_PIL, "openssl and Pillow required")
     def test_visual_drift_allows_minor_banner_animation_and_blocks_real_drift(self) -> None:
         base_png = self._make_png()
         sha_base = self._observe_png(base_png)

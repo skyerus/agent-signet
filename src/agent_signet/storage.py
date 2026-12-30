@@ -811,21 +811,9 @@ class SignetStore:
 
     @staticmethod
     def normalize_cron_allowed_tools(raw_tools: Any) -> list[str]:
-        if isinstance(raw_tools, str):
-            parts = [p.strip() for p in re.split(r"[\n,]+", raw_tools) if p.strip()]
-        elif isinstance(raw_tools, (list, tuple)):
-            parts = [str(p or "").strip() for p in raw_tools if str(p or "").strip()]
-        else:
-            parts = []
-        cleaned = sorted(set(parts))
-        if not cleaned:
-            raise ValueError("allowed_tools must include at least one concrete tool or integration pattern.")
-        for pat in cleaned:
-            low = pat.lower()
-            stripped = low[4:] if low.startswith("mcp:") else low
-            if stripped in ("*", "*:*", "*/*", "*/*:*") or stripped.startswith("*/") or stripped.startswith("*:"):
-                raise ValueError(f"Overly broad wildcard pattern rejected in cron mandate allowed_tools: {pat!r}")
-        return cleaned
+        from .policy import normalize_cron_allowed_tools as _normalize_cron_allowed_tools
+
+        return _normalize_cron_allowed_tools(raw_tools)
 
     def _cron_mandate_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
         return {

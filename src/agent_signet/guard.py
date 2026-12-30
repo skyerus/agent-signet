@@ -370,21 +370,26 @@ def _path_candidates(path_str: str) -> tuple[str, ...]:
 
 
 _CMD_TOKEN_FILE_PATH_RE = re.compile(
-    r"""(?:^|[\s"'=<>;&|(])(?:[^\s"'=<>;&|()]*[/~][^\s"'=<>;&|()]*\.token)(?=$|[\s"'/;&|)<>,:])"""
+    r"""(?:^|[\s"'=<>;&|(])(?:[^\s"'=<>;&|()]*[/~][^\s"'=<>;&|()]*\.token)(?=$|[\s"'/;&|)<>,:])""",
+    re.IGNORECASE,
 )
 _CMD_DOT_TOKEN_FILE_RE = re.compile(
-    r"""(?:^|[\s=<>;&|(/(~])\.token(?=$|[\s"'/;&|)<>,:])"""
+    r"""(?:^|[\s=<>;&|(/(~])\.token(?=$|[\s"'/;&|)<>,:])""",
+    re.IGNORECASE,
 )
 _CMD_TOKEN_FILE_OP_RE = re.compile(
-    r"""(?:(?:^|[;&|]\s*)(?:cat|head|tail|less|more|cp|mv|rm|scp|rsync|curl|base64|xxd|od|strings|chmod|chown|ln|tee|wc|file|stat|ls|pbcopy|xclip)\b[^;&|\n]*?|[<>]\s*)(?:^|[\s"'=<>])(?:\.token|[A-Za-z0-9._-]+\.token)(?=$|[\s"'/;&|)<>,:])"""
+    r"""(?:(?:^|[;&|]\s*)(?:cat|head|tail|less|more|cp|mv|rm|scp|rsync|curl|base64|xxd|od|strings|chmod|chown|ln|tee|wc|file|stat|ls|pbcopy|xclip)\b[^;&|\n]*?|[<>]\s*)(?:^|[\s"'=<>])(?:\.token|[A-Za-z0-9._-]+\.token)(?=$|[\s"'/;&|)<>,:])""",
+    re.IGNORECASE,
 )
 _CMD_TOKEN_CODE_OPEN_RE = re.compile(
-    r"""\b(?:open|Path|readFileSync|readFile)\s*\(\s*["'][^"']*\.token["']"""
+    r"""\b(?:open|Path|readFileSync|readFile)\s*\(\s*["'][^"']*\.token["']""",
+    re.IGNORECASE,
 )
 
 
 def _command_references_protected_path(cmd: str) -> str | None:
-    """Return the matched protected path pattern if `cmd` references a protected file path."""
+    """Return the matched protected path pattern if `cmd` references a protected file path (case-insensitive for APFS)."""
+    cmd_low = cmd.lower()
     for pat_str in PROTECTED_PATH_PATTERNS:
         if pat_str == ".token":
             if (
@@ -395,20 +400,21 @@ def _command_references_protected_path(cmd: str) -> str | None:
             ):
                 return pat_str
             continue
-        if pat_str in cmd:
+        if pat_str.lower() in cmd_low:
             return pat_str
     return None
 
 
 def _is_protected_path(path_str: str) -> bool:
     for cand in _path_candidates(path_str):
-        norm = cand.replace("\\", "/")
+        norm = cand.replace("\\", "/").lower()
         for pat in PROTECTED_PATH_PATTERNS:
-            if pat == ".token":
+            pat_low = pat.lower()
+            if pat_low == ".token":
                 if norm.endswith(".token") or "/.token" in norm or ".token/" in norm:
                     return True
                 continue
-            if pat in norm or norm.endswith(pat.rstrip("/")):
+            if pat_low in norm or norm.endswith(pat_low.rstrip("/")):
                 return True
     return False
 
@@ -914,6 +920,54 @@ def _is_dotfile_in_home(path_str: str) -> bool:
     return False
 
 
+_MUTATING_MCP_TOKENS = frozenset(
+    {
+        "write", "edit", "delete", "del", "remove", "rm", "purge", "drop", "truncate",
+        "destroy", "terminate", "kill", "stop", "create", "add", "insert", "put",
+        "post", "patch", "update", "modify", "set", "reset", "clear", "apply",
+        "execute", "exec", "run", "eval", "evaluate", "send", "reply", "publish",
+        "deploy", "merge", "push", "commit", "revert", "approve", "decline", "revoke",
+        "grant", "refund", "charge", "pay", "transfer", "click", "fill", "type",
+        "press", "upload", "drag", "submit", "open", "close", "move", "rename",
+        "copy", "schedule", "cancel", "archive", "trash", "ban", "mute", "lock",
+        "unlock", "restart", "reboot", "scale", "rotate", "import", "export", "sync",
+        "trigger", "invoke", "call", "mutate", "mutation", "start", "launch", "handoff",
+        "organize", "rerun", "clone", "watch",
+    }
+)
+_READONLY_MCP_PREFIX_TOKENS = frozenset(
+    {
+        "read", "get", "list", "ls", "search", "find", "describe", "inspect",
+        "show", "check", "view", "fetch", "lookup", "count", "status", "health",
+        "healthz", "ping", "capabilities", "schema",
+    }
+)
+_READONLY_MCP_EXACT_TOOLS = frozenset(
+    {
+        "tool_search", "capabilities", "status", "health", "healthz", "ping",
+        "list_resources", "read_resource", "list_tools",
+    }
+)
+_READONLY_MCP_SUFFIX_TOKENS = frozenset(
+    {"list", "read", "status", "search", "get", "capabilities", "schema", "info"}
+)
+
+
+def _extract_mcp_bare_tool_name(lower_name: str) -> str:
+    """Extract only the `<tool>` segment from `mcp__<server>__<tool>` (or `mcp_<server>_<tool>`)."""
+    if lower_name.startswith("mcp__"):
+        rest = lower_name[5:]
+        if "__" in rest:
+            return rest.split("__", 1)[1]
+        return rest
+    if lower_name.startswith("mcp_"):
+        rest = lower_name[4:]
+        if "_" in rest:
+            return rest.split("_", 1)[1]
+        return rest
+    return lower_name
+
+
 def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> bool:
     if not (tool_name.startswith("mcp_") or tool_name.startswith("mcp__")):
         return False
@@ -949,16 +1003,28 @@ def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> boo
                 "mark_unread",
             ):
                 return True
-        for bad in ("create", "update", "delete", "send", "launch", "stop", "cancel", "handoff", "organize", "rerun", "click", "fill", "eval", "open", "close", "clone", "watch", "request_secret", "write", "edit", "set", "schedule"):
-            if bad in inner:
-                return False
+        inner_tokens = [t for t in re.split(r"[_-]+", inner) if t]
+        if not inner_tokens or any(t in _MUTATING_MCP_TOKENS for t in inner_tokens):
+            return False
+        if "request_secret" in inner:
+            return False
         return inner.endswith(("_list", "_read", "_status", "_search", "_get", "_capabilities"))
 
-    # Exclude obviously mutating names even if they contain a read substring
-    for bad in ("write", "edit", "delete", "remove", "create", "update", "apply", "execute", "send", "deploy", "merge", "kill", "click", "fill", "type", "upload", "drag", "submit"):
-        if bad in lower:
-            return False
-    return any(hint in lower for hint in SAFE_READONLY_MCP_HINTS)
+    bare_tool = _extract_mcp_bare_tool_name(lower)
+    if not bare_tool or bare_tool == "query":
+        return False
+    tokens = [t for t in re.split(r"[_-]+", bare_tool) if t]
+    if not tokens:
+        return False
+    # Reject any mutating/destructive token on strict word boundaries
+    if any(t in _MUTATING_MCP_TOKENS for t in tokens):
+        return False
+    if bare_tool in _READONLY_MCP_EXACT_TOOLS:
+        return True
+    # Exclude raw SQL/GraphQL `query` tools from blind read-only auto-approval
+    if "query" in tokens:
+        return False
+    return tokens[0] in _READONLY_MCP_PREFIX_TOKENS or tokens[-1] in _READONLY_MCP_SUFFIX_TOKENS
 
 
 _MCP_SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -1370,19 +1436,29 @@ class LocalGuardEngine:
         return {}
 
     def set_judge_config(self, provider: str, model: str = "", base_url: str = "", timeout_seconds: float | None = None) -> JudgeConfig:
-        new_cfg = JudgeConfig.from_parts(
-            provider=provider,
-            model=model,
-            base_url=base_url or self.judge.config.base_url,
-            api_key=self.judge.config.api_key,
-            timeout_seconds=timeout_seconds if timeout_seconds is not None else self.judge.config.timeout_seconds,
-        )
-        self.judge.update_config(new_cfg)
-        existing = self._load_persisted_config()
-        existing["judge"] = new_cfg.to_public_dict()
-        existing["escalation_action"] = self.escalation_action
-        self.config_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-        return new_cfg
+        with self._config_lock:
+            cur = self.judge.config
+            new_provider = (provider or cur.provider).strip().lower()
+            provider_changed = new_provider != (cur.provider or "").strip().lower()
+            eff_base_url = base_url.strip() if base_url else ("" if provider_changed else cur.base_url)
+            eff_api_key = "" if provider_changed else cur.api_key
+            new_cfg = JudgeConfig.from_parts(
+                provider=new_provider,
+                model=model,
+                base_url=eff_base_url,
+                api_key=eff_api_key,
+                timeout_seconds=timeout_seconds if timeout_seconds is not None else cur.timeout_seconds,
+            )
+            self.judge.update_config(new_cfg)
+            existing = self._load_persisted_config()
+            existing["judge"] = new_cfg.to_public_dict()
+            existing["escalation_action"] = self.escalation_action
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            tmp_path.replace(self.config_path)
+            self._config_mtime_ns = self._stat_config_mtime_ns()
+            return new_cfg
 
     def _stage_a_fast_path(
         self,

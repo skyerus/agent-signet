@@ -226,6 +226,62 @@ def is_strictly_readonly_sql(sql: str) -> bool:
     return True
 
 
+_CRON_GLOB_CHARS = frozenset({"*", "?", "[", "]"})
+
+
+def is_safe_cron_tool_pattern(pat: str) -> bool:
+    """Return False for overly broad or wildcard-only cron mandate patterns (e.g. *, **, ?*, *_*, *:tool)."""
+    raw = str(pat or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    stripped = low[4:] if low.startswith("mcp:") else low
+    if not stripped:
+        return False
+    if stripped in ("*", "*:*", "*/*", "*/*:*"):
+        return False
+
+    if ":" in stripped:
+        scope_part, tool_part = stripped.split(":", 1)
+        integ_part = scope_part.split("/", 1)[0]
+        if not integ_part or any(ch in _CRON_GLOB_CHARS for ch in integ_part):
+            return False
+        if not tool_part:
+            return False
+        # Tool segment must contain at least one concrete alphanumeric character (reject *, **, ?*, *_*, *-*)
+        if not re.sub(r"[*?\[\]_\-]+", "", tool_part):
+            return False
+        return True
+
+    if "/" in stripped:
+        integ_part = stripped.split("/", 1)[0]
+        if not integ_part or any(ch in _CRON_GLOB_CHARS for ch in integ_part):
+            return False
+        return False
+
+    # Bare tool name without integration scope: reject any wildcard pattern (e.g. **, ?*, *_*, delete_*)
+    if any(ch in _CRON_GLOB_CHARS for ch in stripped):
+        return False
+    return bool(re.search(r"[a-z0-9]", stripped))
+
+
+def normalize_cron_allowed_tools(raw_tools: Any) -> list[str]:
+    """Validate and normalize standing cron mandate `allowed_tools`, rejecting wildcard-only patterns."""
+    if isinstance(raw_tools, str):
+        parts = [p.strip() for p in re.split(r"[\n,]+", raw_tools) if p.strip()]
+    elif isinstance(raw_tools, (list, tuple)):
+        parts = [str(p or "").strip() for p in raw_tools if str(p or "").strip()]
+    else:
+        parts = []
+    cleaned = sorted(set(parts))
+    if not cleaned:
+        raise ValueError("allowed_tools must include at least one concrete tool or integration pattern.")
+    for pat in cleaned:
+        if not is_safe_cron_tool_pattern(pat):
+            raise ValueError(f"Overly broad wildcard pattern rejected in cron mandate allowed_tools: {pat!r}")
+    return cleaned
+
+
 @dataclass(frozen=True)
 class ToolAddress:
     protocol: str        # "mcp"

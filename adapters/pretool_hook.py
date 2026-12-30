@@ -2847,7 +2847,11 @@ def main(argv: list[str] | None = None) -> int:
                 preceding_assistant_proposal=preceding_assistant_proposal,
                 trusted_user_rules=trusted_user_rules,
             )
-        return 0
+        return emit_decision(
+            harness,
+            "deny",
+            "SIGNET_TOKEN is not configured for browser/CUA evaluation and SIGNET_GUARD_URL is unset; failing closed.",
+        )
 
     # Route 2: Non-Signet local tool (including chrome_devtools & guarded remote commands) -> Local Guard daemon (if configured)
     if server_filter and not _is_signet_hub_tool(tool_name, server_filter):
