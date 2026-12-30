@@ -38,6 +38,9 @@ _AUTOMATED_MSG_PREFIXES = (
     "message:webhook",
 )
 _ALLOWED_SERVER_WAKEUP_PREFIXES = ("message:thread:", "message:restart-continuation:")
+_ALLOWED_PROVIDER_WAKEUP_PREFIXES = ("message:thread:",)
+_ALLOWED_PROVIDER_WAKEUP_KINDS = frozenset({"background_task"})
+_MAX_SUBAGENT_STEP0_LINE_BYTES = 2 * 1024 * 1024
 
 _T3_AGENT_SENDER_RE = re.compile(
     r'^\[T3 Code:\s+the agent in T3 thread "[^"\n]{1,256}" sent this message,\s+not the user\.\](?:\s|$)'
@@ -146,6 +149,23 @@ def _is_automated_message_id(msg_id: str) -> bool:
     return bool(low and low.startswith(_AUTOMATED_MSG_PREFIXES))
 
 
+def _is_allowed_agent_wakeup(trig_msg_id: str, m_payload: dict[str, Any]) -> bool:
+    """Return True only for T3 internal wakeup/continuation messages (never external/inter-thread/MCP prompts)."""
+    if str(m_payload.get("senderThreadId") or "").strip():
+        return False
+    m_src = str(m_payload.get("creationSource") or "").strip().lower()
+    if m_src == "server":
+        return trig_msg_id.startswith(_ALLOWED_SERVER_WAKEUP_PREFIXES)
+    if m_src == "provider":
+        if not trig_msg_id.startswith(_ALLOWED_PROVIDER_WAKEUP_PREFIXES):
+            return False
+        notif = m_payload.get("notification")
+        source = notif.get("source") if isinstance(notif, dict) else None
+        kind = str(source.get("kind") or "").strip().lower() if isinstance(source, dict) else ""
+        return kind in _ALLOWED_PROVIDER_WAKEUP_KINDS
+    return False
+
+
 def _extract_antigravity_subagent_sender(transcript_path: Path) -> str:
     """Return canonical sender UUID from a native Antigravity subagent's step-0 SYSTEM_MESSAGE, or ''."""
     import json
@@ -154,7 +174,7 @@ def _extract_antigravity_subagent_sender(transcript_path: Path) -> str:
         if transcript_path.is_symlink() or not transcript_path.is_file():
             return ""
         with transcript_path.open("rb") as fh:
-            first_line = fh.readline(131072)
+            first_line = fh.readline(_MAX_SUBAGENT_STEP0_LINE_BYTES)
     except OSError:
         return ""
     if not first_line:
@@ -192,13 +212,12 @@ def _verify_antigravity_parent_spawned_child(
         logs_dir = parent_brain_dir / ".system_generated" / "logs"
         if logs_dir.is_symlink() or not logs_dir.is_dir():
             return False
-        parent_log: Path | None = None
+        parent_logs: list[Path] = []
         for fname in ("transcript.jsonl", "transcript_full.jsonl"):
             cand = logs_dir / fname
             if not cand.is_symlink() and cand.is_file() and cand.resolve(strict=True) == cand:
-                parent_log = cand
-                break
-        if parent_log is None:
+                parent_logs.append(cand)
+        if not parent_logs:
             return False
     except OSError:
         return False
@@ -206,58 +225,59 @@ def _verify_antigravity_parent_spawned_child(
     needle_id = child_native_id.encode("ascii")
     needle_hdr = b"Created the following subagent:"
     decoder = json.JSONDecoder()
-    try:
-        with parent_log.open("rb") as fh:
-            for raw_line in fh:
-                if needle_id not in raw_line or needle_hdr not in raw_line:
-                    continue
-                try:
-                    rec = json.loads(raw_line.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                if str(rec.get("type") or "").upper() != "GENERIC":
-                    continue
-                if str(rec.get("source") or "").upper() != "MODEL":
-                    continue
-                content = rec.get("content")
-                if not isinstance(content, str):
-                    continue
-                lines = content.splitlines()
-                idx = 0
-                while idx < len(lines):
-                    st = lines[idx].strip()
-                    if not st or st.startswith("Created At:") or st.startswith("Completed At:"):
-                        idx += 1
-                        continue
-                    break
-                if idx >= len(lines) or lines[idx].strip() != "Created the following subagent:":
-                    continue
-                rest = "\n".join(lines[idx + 1 :]).lstrip()
-                if not rest.startswith("{"):
-                    continue
-                try:
-                    meta, _ = decoder.raw_decode(rest)
-                except ValueError:
-                    continue
-                if not isinstance(meta, dict):
-                    continue
-                if _canonical_uuid(str(meta.get("conversationId") or "")) != child_native_id:
-                    continue
-                log_uri = str(meta.get("logAbsoluteUri") or "").strip()
-                if log_uri:
-                    if not log_uri.startswith("file://"):
+    for parent_log in parent_logs:
+        try:
+            with parent_log.open("rb") as fh:
+                for raw_line in fh:
+                    if needle_id not in raw_line or needle_hdr not in raw_line:
                         continue
                     try:
-                        uri_path = Path(log_uri[7:]).resolve(strict=True)
-                    except OSError:
+                        rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
                         continue
-                    if uri_path.parent != expected_child_logs_dir:
+                    if not isinstance(rec, dict):
                         continue
-                return True
-    except OSError:
-        return False
+                    if str(rec.get("type") or "").upper() != "GENERIC":
+                        continue
+                    if str(rec.get("source") or "").upper() != "MODEL":
+                        continue
+                    content = rec.get("content")
+                    if not isinstance(content, str):
+                        continue
+                    lines = content.splitlines()
+                    idx = 0
+                    while idx < len(lines):
+                        st = lines[idx].strip()
+                        if not st or st.startswith("Created At:") or st.startswith("Completed At:"):
+                            idx += 1
+                            continue
+                        break
+                    if idx >= len(lines) or lines[idx].strip() != "Created the following subagent:":
+                        continue
+                    rest = "\n".join(lines[idx + 1 :]).lstrip()
+                    if not rest.startswith("{"):
+                        continue
+                    try:
+                        meta, _ = decoder.raw_decode(rest)
+                    except ValueError:
+                        continue
+                    if not isinstance(meta, dict):
+                        continue
+                    if _canonical_uuid(str(meta.get("conversationId") or "")) != child_native_id:
+                        continue
+                    log_uri = str(meta.get("logAbsoluteUri") or "").strip()
+                    if log_uri:
+                        if not log_uri.startswith("file://"):
+                            continue
+                        try:
+                            uri_path = Path(log_uri[7:]).resolve(strict=True)
+                        except OSError:
+                            continue
+                        if uri_path.parent != expected_child_logs_dir:
+                            continue
+                    return True
+        except OSError:
+            continue
     return False
 
 
@@ -353,7 +373,8 @@ def _resolve_root_from_parent_thread(
             OR lower(message_id) LIKE 'scheduled:%'
             OR lower(message_id) LIKE 'message:cron%'
             OR lower(message_id) LIKE 'message:webhook%'
-            OR lower(json_extract(payload_json, '$.creationSource')) IN ('scheduled', 'cron', 'webhook')
+            OR lower(json_extract(payload_json, '$.creationSource')) IN ('scheduled', 'cron', 'webhook', 'mcp')
+            OR trim(coalesce(json_extract(payload_json, '$.senderThreadId'), '')) != ''
           )
         LIMIT 1
         """,
@@ -400,9 +421,9 @@ def _resolve_root_from_parent_thread(
                             if not (m_src == "server" and trig_msg_id.startswith("async-answer:")):
                                 return None
                     elif m_by == "agent":
-                        # Allow only internal subagent-completion wakeup or restart-continuation
-                        # runs on a thread whose latest non-wakeup prompt is human.
-                        if m_src != "server" or not trig_msg_id.startswith(_ALLOWED_SERVER_WAKEUP_PREFIXES):
+                        # Allow only internal server/provider background-task/subagent wakeups or
+                        # restart-continuations on a thread whose latest non-wakeup prompt is human.
+                        if not _is_allowed_agent_wakeup(trig_msg_id, m_payload):
                             return None
                     else:
                         return None
