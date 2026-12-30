@@ -329,12 +329,8 @@ def _check_vps_ssh_hard_rails(cmd: str, _depth: int = 0) -> str | None:
 
         # L2-003: Unaudited stdin piping/redirection or bare interactive/stdin shell on `vps-root-ssh` / `vps-ssh`
         if prog in _VPS_SSH_WRAPPERS:
-            if seg_piped_in or stdin_redirected:
-                return (
-                    f"Piping or redirecting unaudited stdin into '{prog}' bypasses command inspection "
-                    "and requires explicit confirmation."
-                )
             k = 0
+            is_request_flow = False
             remote_cmd_tokens: list[str] = []
             while k < len(args):
                 tok = args[k]
@@ -344,20 +340,42 @@ def _check_vps_ssh_hard_rails(cmd: str, _depth: int = 0) -> str | None:
                 if tok in ("--pty", "--remote"):
                     k += 1
                     continue
-                if tok in ("--reason", "--ttl", "--wait"):
+                if tok == "--request":
+                    is_request_flow = True
+                    k += 1
+                    continue
+                if tok in ("--reason", "--ttl", "--wait", "--exec"):
                     k += 2
                     continue
-                if tok.startswith(("--reason=", "--ttl=", "--wait=")):
+                if tok.startswith(("--reason=", "--ttl=", "--wait=", "--exec=")):
                     k += 1
                     continue
                 if tok.strip():
                     remote_cmd_tokens.append(tok)
                 k += 1
-            if not remote_cmd_tokens:
+            if not remote_cmd_tokens and not is_request_flow:
                 return (
                     f"Bare '{prog}' without an explicit remote command opens an unaudited interactive/stdin shell "
                     "and requires explicit confirmation."
                 )
+            if seg_piped_in or stdin_redirected:
+                remote_joined = " ".join(remote_cmd_tokens).strip()
+                remote_first = ""
+                if remote_joined:
+                    try:
+                        remote_words = shlex.split(remote_joined)
+                        remote_first = os.path.basename(remote_words[0]).lower() if remote_words else ""
+                    except ValueError:
+                        remote_first = remote_joined.split()[0].lower()
+                # Allow non-shell data streams (e.g. `git archive ... | vps-root-ssh 'tar -xf - ...'`) to go to Stage B;
+                # hard-rail unaudited stdin scripts piped directly into a remote shell/interpreter or bare wrapper.
+                if not remote_cmd_tokens or remote_first in (
+                    _SHELL_BINARIES | {"python", "python3", "perl", "ruby", "node", "eval", "source", "."}
+                ):
+                    return (
+                        f"Piping or redirecting unaudited stdin into '{prog}' bypasses command inspection "
+                        "and requires explicit confirmation."
+                    )
 
     return None
 
