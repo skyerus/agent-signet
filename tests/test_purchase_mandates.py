@@ -76,7 +76,7 @@ class TestPurchaseMandates(unittest.TestCase):
         cls.server = create_server("127.0.0.1", 0, cls.ctx)
         cls.port = cls.server.server_address[1]
         cls.base = f"http://127.0.0.1:{cls.port}"
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         cls.thread.start()
 
         _, created = _http_json(

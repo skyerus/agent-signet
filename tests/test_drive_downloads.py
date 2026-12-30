@@ -265,7 +265,7 @@ class TestDriveDownloadE2E(unittest.TestCase):
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
 
         self.oauth_token = "ya29.secret_drive_oauth_token_never_leak_999"

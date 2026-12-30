@@ -336,7 +336,7 @@ class TestPrewarmAudioDeduplication(unittest.TestCase):
             srv = create_guard_server("127.0.0.1", 0, engine)
             port = srv.server_address[1]
             guard_url = f"http://127.0.0.1:{port}"
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             self.addCleanup(engine.close)
             self.addCleanup(srv.server_close)

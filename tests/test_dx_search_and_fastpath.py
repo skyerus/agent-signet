@@ -76,7 +76,7 @@ def _start_mock_mcp(delay: float, tools: list[dict[str, Any]]) -> tuple[_Threadi
 
     srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     t.start()
     return srv, f"http://127.0.0.1:{port}/mcp", Handler
 
@@ -242,7 +242,7 @@ class ServerMultiUpstreamRefreshPoolTest(unittest.TestCase):
                     )
                     server = create_server("127.0.0.1", 0, ctx)
                     port = server.server_address[1]
-                    th = threading.Thread(target=server.serve_forever, daemon=True)
+                    th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                     th.start()
                     try:
                         import urllib.request

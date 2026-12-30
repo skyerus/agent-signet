@@ -767,6 +767,143 @@ def _inside_any_workspace(path_str: str, workspace_roots: list[str]) -> bool:
     return False
 
 
+def _resolve_git_common_dir(path: Path) -> Path | None:
+    """Resolve the canonical `.git` common dir for a Git repo or linked worktree, or None."""
+    try:
+        home = Path.home().resolve()
+    except Exception:
+        home = _HOME_RESOLVED
+    try:
+        cur = path.resolve()
+    except Exception:
+        return None
+    # For new/uncreated files (e.g. write_file in a worktree), walk up to the nearest existing dir.
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            return None
+        cur = parent
+    if cur.is_file():
+        cur = cur.parent
+    while True:
+        if cur == home or cur.parent == cur:
+            return None
+        dot_git = cur / ".git"
+        if dot_git.exists() and not dot_git.is_symlink():
+            if dot_git.is_dir():
+                try:
+                    return dot_git.resolve(strict=True)
+                except OSError:
+                    return None
+            if dot_git.is_file():
+                try:
+                    raw = dot_git.read_bytes()[:4096].decode("utf-8", errors="replace").strip()
+                except OSError:
+                    return None
+                if raw.startswith("gitdir:"):
+                    gd_raw = raw.split(":", 1)[1].strip()
+                    if gd_raw:
+                        gd_path = Path(gd_raw)
+                        if not gd_path.is_absolute():
+                            gd_path = cur / gd_path
+                        try:
+                            gd_res = gd_path.resolve(strict=True)
+                        except OSError:
+                            return None
+                        if (
+                            gd_res.is_dir()
+                            and gd_res.parent.name == "worktrees"
+                            and gd_res.parent.parent.name == ".git"
+                            and gd_res.parent.parent.is_dir()
+                            and not gd_res.parent.parent.is_symlink()
+                        ):
+                            try:
+                                return gd_res.parent.parent.resolve(strict=True)
+                            except OSError:
+                                return None
+                return None
+        cur = cur.parent
+
+
+def _inside_workspace_or_linked_worktree(path_str: str, workspace_roots: list[str]) -> bool:
+    if _inside_any_workspace(path_str, workspace_roots):
+        return True
+    if not workspace_roots:
+        return False
+    ws_common_dirs: set[Path] = set()
+    for ws_str in workspace_roots:
+        if not ws_str:
+            continue
+        try:
+            ws_git = _resolve_git_common_dir(Path(os.path.expanduser(ws_str)))
+        except Exception:
+            ws_git = None
+        if ws_git is not None:
+            ws_common_dirs.add(ws_git)
+    if not ws_common_dirs:
+        return False
+    try:
+        target_git = _resolve_git_common_dir(Path(os.path.expanduser(path_str)))
+    except Exception:
+        return False
+    return target_git is not None and target_git in ws_common_dirs
+
+
+_LOCAL_WEB_REPO_BLOCKED_BASENAMES = frozenset(
+    {
+        ".htpasswd",
+        ".pgpass",
+        "auth.json",
+        "service-account.json",
+        "service_account.json",
+        "client_secret.json",
+        "client_secrets.json",
+        "master.key",
+        "admin.token",
+    }
+)
+_LOCAL_WEB_REPO_BLOCKED_SUFFIXES = (
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".kdbx",
+    ".ovpn",
+    ".p8",
+    ".mobileprovision",
+)
+
+
+def _is_safe_local_web_repo_read(path_str: str) -> bool:
+    """Allowlist read-only access to non-secret source/docs inside local Git repos under ~/web/."""
+    if not path_str or _is_sensitive_read_secret_path(path_str):
+        return False
+    try:
+        resolved = Path(os.path.expanduser(path_str)).resolve()
+    except Exception:
+        return False
+    if not resolved.exists() or _is_sensitive_read_secret_path(str(resolved)):
+        return False
+    norm = str(resolved).replace("\\", "/").lower()
+    if "/.git/" in norm or norm.endswith("/.git"):
+        return False
+    base = resolved.name.lower()
+    if base in _LOCAL_WEB_REPO_BLOCKED_BASENAMES:
+        return False
+    if any(base.endswith(suf) for suf in _LOCAL_WEB_REPO_BLOCKED_SUFFIXES):
+        return False
+    try:
+        web_root = (Path.home().resolve() / "web").resolve()
+    except Exception:
+        web_root = _HOME_RESOLVED / "web"
+    if resolved == web_root or web_root not in resolved.parents:
+        return False
+    return _resolve_git_common_dir(resolved) is not None
+
+
 def _is_dotfile_in_home(path_str: str) -> bool:
     try:
         target = Path(os.path.expanduser(path_str)).resolve()
@@ -786,8 +923,32 @@ def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> boo
         inner = str(tool_args.get("name") or "").strip().lower()
         if not inner:
             return False
-        if inner in ("t3_environment_links", "ci_logs", "preview_snapshot", "preview_status", "list_scheduled_tasks"):
+        if inner in (
+            "t3_environment_links",
+            "ci_logs",
+            "preview_snapshot",
+            "preview_status",
+            "list_scheduled_tasks",
+            "link_pull_request",
+            "link_pull_requests",
+            "unlink_pull_request",
+            "unlink_pull_requests",
+            "watch_pull_request",
+            "unwatch_pull_request",
+        ):
             return True
+        if inner == "t3_thread_organize":
+            inner_args = tool_args.get("arguments")
+            if isinstance(inner_args, dict) and str(inner_args.get("action") or "").strip().lower() in (
+                "pin",
+                "unpin",
+                "settle",
+                "unsettle",
+                "snooze",
+                "unsnooze",
+                "mark_unread",
+            ):
+                return True
         for bad in ("create", "update", "delete", "send", "launch", "stop", "cancel", "handoff", "organize", "rerun", "click", "fill", "eval", "open", "close", "clone", "watch", "request_secret", "write", "edit", "set", "schedule"):
             if bad in inner:
                 return False
@@ -1286,11 +1447,20 @@ class LocalGuardEngine:
                 "reason": f"Harness permission_mode={permission_mode}; bypassing Stage B guardian check.",
             }
 
-        # 2. Safe workspace reads (and reads inside this conversation's own artifact/step-output dir
-        #    or read-only harness MCP tool schema directories)
+        # 2. Safe workspace reads (and linked Git worktrees, this conversation's own artifact/step-output dir,
+        #    read-only harness MCP tool schema / skill docs, and non-secret local ~/web/ Git repositories)
         if tool_name in READ_TOOLS:
             if not paths or all(_inside_any_workspace(p, workspace_roots) for p in paths):
                 return {"decision": "allow", "stage": "fast_path_read", "reason": "In-workspace read fast-pass."}
+            if all(
+                _inside_workspace_or_linked_worktree(p, workspace_roots) and not _is_sensitive_read_secret_path(p)
+                for p in paths
+            ):
+                return {
+                    "decision": "allow",
+                    "stage": "fast_path_read",
+                    "reason": "Linked Git worktree read fast-pass.",
+                }
             if artifact_dir and all(_inside_any_workspace(p, workspace_roots + [artifact_dir]) for p in paths):
                 return {
                     "decision": "auto_approve",
@@ -1319,12 +1489,35 @@ class LocalGuardEngine:
                     "stage": "fast_path_skill_doc_read",
                     "reason": "Read-only harness skill documentation fast-pass.",
                 }
+            if all(
+                _inside_any_workspace(p, base_roots)
+                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                or _is_safe_skill_read_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
+                or _is_safe_local_web_repo_read(p)
+                for p in paths
+            ):
+                return {
+                    "decision": "auto_approve",
+                    "stage": "fast_path_local_repo_read",
+                    "reason": "Read-only local Git repository source read fast-pass.",
+                }
             return None  # Outside-workspace read -> Stage B
 
-        # 3. Safe workspace writes (non-dotfile)
+        # 3. Safe workspace writes (and linked Git worktrees of the workspace repo; non-dotfile, non-secret)
         if tool_name in WORKSPACE_WRITE_TOOLS:
             if paths and all(_inside_any_workspace(p, workspace_roots) and not _is_dotfile_in_home(p) for p in paths):
                 return {"decision": "allow", "stage": "fast_path_workspace_write", "reason": "In-workspace edit fast-pass."}
+            if paths and all(
+                _inside_workspace_or_linked_worktree(p, workspace_roots)
+                and not _is_dotfile_in_home(p)
+                and not _is_sensitive_read_secret_path(p)
+                for p in paths
+            ):
+                return {
+                    "decision": "allow",
+                    "stage": "fast_path_workspace_write",
+                    "reason": "Linked Git worktree edit fast-pass.",
+                }
             return None  # Outside-workspace or dotfile write -> Stage B
 
         # 4. Known read-only non-browser local MCP tools & signet_feedback -> auto_approve!

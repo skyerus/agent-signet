@@ -20,21 +20,123 @@ Security properties:
 
 from __future__ import annotations
 
-import argparse
-import base64
 import hashlib
 import json
 import os
 import re
-import secrets
-import shutil
-import subprocess
 import sys
-import tempfile
-import urllib.error
-import urllib.request
 from pathlib import Path
-from typing import Any
+
+
+def __getattr__(name: str) -> Any:
+    if name == "urllib":
+        import urllib.error
+        import urllib.request
+
+        globals()["urllib"] = sys.modules["urllib"]
+        return sys.modules["urllib"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_LOOPBACK_HTTP_URL_RE = re.compile(r"^http://(127\.0\.0\.1|localhost):(\d+)(/.*)$")
+
+
+class _LocalHTTPError(Exception):
+    def __init__(self, code: int, body: bytes) -> None:
+        super().__init__(f"HTTP {code}")
+        self.code = code
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+
+def _decode_chunked_body(raw: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        nl = raw.find(b"\r\n", pos)
+        if nl == -1:
+            break
+        size_hex = raw[pos:nl].split(b";", 1)[0].strip()
+        try:
+            chunk_len = int(size_hex, 16)
+        except ValueError:
+            break
+        pos = nl + 2
+        if chunk_len == 0:
+            break
+        out.extend(raw[pos : pos + chunk_len])
+        pos += chunk_len + 2
+    return bytes(out)
+
+
+def _urlopen_is_mocked() -> bool:
+    mod = sys.modules.get("urllib.request")
+    if mod is None:
+        return False
+    fn = getattr(mod, "urlopen", None)
+    return fn is None or getattr(fn, "__module__", "") != "urllib.request"
+
+
+def _post_json_fast(url: str, data: bytes, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+    """POST JSON using lightweight loopback socket (avoiding ~20ms urllib/ssl/email cold-start) when safe."""
+    m = _LOOPBACK_HTTP_URL_RE.match(url) if not _urlopen_is_mocked() else None
+    if m is None:
+        import urllib.request
+
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    import socket
+
+    host, port_s, path = m.groups()
+    port = int(port_s)
+    req_lines = [
+        f"POST {path} HTTP/1.1",
+        f"Host: {host}:{port}",
+        "Connection: close",
+        f"Content-Length: {len(data)}",
+    ]
+    for k, v in headers.items():
+        if k.lower() not in ("host", "connection", "content-length"):
+            req_lines.append(f"{k}: {v}")
+    head_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
+
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        sock.settimeout(timeout)
+        sock.sendall(head_bytes + data)
+        chunks: list[bytes] = []
+        while True:
+            buf = sock.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+
+    raw_resp = b"".join(chunks)
+    sep = raw_resp.find(b"\r\n\r\n")
+    if sep == -1:
+        raise OSError("Malformed HTTP response from local service")
+    hdr_block = raw_resp[:sep].decode("iso-8859-1", errors="replace")
+    body = raw_resp[sep + 4 :]
+    hdr_lines = hdr_block.split("\r\n")
+    status_parts = hdr_lines[0].split(" ", 2) if hdr_lines else []
+    status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 500
+    is_chunked = any(
+        ln.lower().startswith("transfer-encoding:") and "chunked" in ln.lower()
+        for ln in hdr_lines[1:]
+    )
+    if is_chunked:
+        body = _decode_chunked_body(body)
+    if status_code >= 400:
+        raise _LocalHTTPError(status_code, body)
+    return json.loads(body.decode("utf-8"))
 
 
 READONLY_CHROME_ACTIONS = frozenset(
@@ -243,6 +345,8 @@ def _read_screenshot_file_b64(file_path: str, max_bytes: int = 4 * 1024 * 1024) 
         return "", ""
     try:
         if p.is_file() and 0 < p.stat().st_size <= max_bytes:
+            import base64
+
             return base64.b64encode(p.read_bytes()).decode("ascii"), mime
     except OSError:
         pass
@@ -924,6 +1028,8 @@ def _hash_media_item(item: dict[str, Any], cache: dict[str, Any], max_bytes: int
     if not mime.startswith("image/"):
         return None
     if isinstance(item.get("data"), str) and item["data"].strip():
+        import base64
+
         b64 = item["data"].strip()
         try:
             raw = base64.b64decode(b64, validate=False)
@@ -1002,6 +1108,8 @@ def _prepare_image_payload(
                     continue
                 b64 = loaded["data"]
             else:
+                import base64
+
                 b64 = base64.b64encode(raw).decode("ascii")
         inline.append({"mime_type": mime, "data": b64})
         refs.append(digest)
@@ -1083,6 +1191,10 @@ def _compress_audio_bytes_if_needed(
     )
     if not is_oversized and not is_large_uncompressed:
         return raw, norm_mime
+    import shutil
+    import subprocess
+    import tempfile
+
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return raw, norm_mime
@@ -1110,10 +1222,14 @@ def _compress_audio_bytes_if_needed(
 
 
 def _load_audio_item(item: dict[str, Any], max_bytes: int = MAX_AUDIO_BYTES) -> dict[str, str] | None:
+    import base64
+
     mime = _normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "")
     if not mime:
         return None
     if isinstance(item.get("data"), str) and item["data"].strip():
+        import base64
+
         b64 = item["data"].strip()
         try:
             raw = base64.b64decode(b64, validate=False)
@@ -1155,10 +1271,14 @@ def _hash_audio_item(
     item: dict[str, Any], cache: dict[str, Any], max_bytes: int = MAX_AUDIO_BYTES
 ) -> tuple[str, str, bytes | None, str | None] | None:
     """Return (sha256, mime_type, raw_bytes_if_loaded, inline_b64_if_inline) for trusted audio/* items."""
+    import base64
+
     mime = _normalize_audio_mime(item.get("mime_type") or item.get("mimeType") or "")
     if not mime:
         return None
     if isinstance(item.get("data"), str) and item["data"].strip():
+        import base64
+
         b64 = item["data"].strip()
         try:
             raw = base64.b64decode(b64, validate=False)
@@ -1249,6 +1369,8 @@ def _prepare_audio_payload(
                 mime = loaded["mime_type"]
                 b64 = loaded["data"]
             else:
+                import base64
+
                 b64 = base64.b64encode(raw).decode("ascii")
         inline.append({"mime_type": mime, "data": b64})
         refs.append(digest)
@@ -1588,6 +1710,8 @@ def _load_media_item(item: dict[str, Any], max_bytes: int = 4 * 1024 * 1024) -> 
         return None
     if not raw or len(raw) > max_bytes:
         return None
+    import base64
+
     return {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}
 
 
@@ -2238,14 +2362,12 @@ def _eval_local_guard(
             req_body["trusted_user_rules"] = trusted_user_rules
         if browser_observation:
             req_body["browser_observation"] = browser_observation
-        req = urllib.request.Request(
+        return _post_json_fast(
             f"{target}/v1/guard/evaluate",
-            data=json.dumps(req_body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+            json.dumps(req_body).encode("utf-8"),
+            {"Content-Type": "application/json"},
+            timeout=35,
         )
-        with urllib.request.urlopen(req, timeout=35) as resp:
-            return json.loads(resp.read().decode("utf-8"))
 
     try:
         cur_imgs, cur_refs, cur_auds, cur_arefs = inline_imgs, img_refs, inline_aud, aud_refs
@@ -2442,7 +2564,8 @@ def _load_trusted_user_rules(harness: str, transcript_path: str) -> list[str]:
         return []
 
 
-def _host_request(hub_url: str, path: str, token: str, payload: dict[str, Any]) -> urllib.request.Request:
+def _host_request(hub_url: str, path: str, token: str, payload: dict[str, Any]) -> Any:
+    import urllib.request
     from agent_signet.host_auth import host_headers
 
     data = json.dumps(payload).encode("utf-8")
@@ -2504,6 +2627,8 @@ def _eval_hub_browser(
         if preceding_assistant_proposal:
             req_body["preceding_assistant_proposal"] = preceding_assistant_proposal
         req = _host_request(hub_url, "/v1/browser/evaluate", token, req_body)
+        import urllib.request
+
         with urllib.request.urlopen(req, timeout=55) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -2526,14 +2651,12 @@ def _eval_hub_browser(
                 )
                 cache_dirty = cache_dirty or retry_aud_dirty
             verdict = _send(cur_imgs, cur_refs, cur_auds, cur_arefs)
-    except urllib.error.HTTPError as exc:
-        if cache_dirty:
-            _save_hook_cache(cache)
-        detail = exc.read().decode("utf-8", errors="replace")[:240]
-        return emit_decision(harness, "deny", f"Agent Signet browser check rejected ({exc.code}): {detail}")
     except Exception as exc:
         if cache_dirty:
             _save_hook_cache(cache)
+        if hasattr(exc, "code") and callable(getattr(exc, "read", None)):
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
+            return emit_decision(harness, "deny", f"Agent Signet browser check rejected ({exc.code}): {detail}")
         # No Hub browser lease was minted when /v1/browser/evaluate failed or timed out;
         # deny directly so headless harnesses report the real error instead of hitting lease_mismatch.
         return emit_decision(harness, "deny", f"Agent Signet browser judge unreachable ({type(exc).__name__}); no browser lease was issued.")
@@ -2553,29 +2676,32 @@ def _eval_hub_browser(
 
 def _apply_cli_overrides(argv: list[str] | None = None) -> None:
     """Apply optional CLI flags onto os.environ for cross-platform hooks (e.g., Windows cmd/PowerShell)."""
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--hub-url", default="")
-    parser.add_argument("--guard-url", default="")
-    parser.add_argument("--keychain", default="")
-    parser.add_argument("--token-file", default="")
-    parser.add_argument("--server", default="")
-    parser.add_argument("--harness", default="")
-    parser.add_argument("--escalation-mode", default="")
-    parser.add_argument("--host-key-file", default="")
-    ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
-    mapping = {
-        "SIGNET_URL": ns.hub_url,
-        "SIGNET_GUARD_URL": ns.guard_url,
-        "SIGNET_TOKEN_KEYCHAIN": ns.keychain,
-        "SIGNET_TOKEN_FILE": ns.token_file,
-        "SIGNET_SERVER": ns.server,
-        "SIGNET_HARNESS": ns.harness,
-        "SIGNET_ESCALATION_MODE": ns.escalation_mode,
-        "SIGNET_HOST_KEY_FILE": ns.host_key_file,
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        return
+    flag_map = {
+        "--hub-url": "SIGNET_URL",
+        "--guard-url": "SIGNET_GUARD_URL",
+        "--keychain": "SIGNET_TOKEN_KEYCHAIN",
+        "--token-file": "SIGNET_TOKEN_FILE",
+        "--server": "SIGNET_SERVER",
+        "--harness": "SIGNET_HARNESS",
+        "--escalation-mode": "SIGNET_ESCALATION_MODE",
+        "--host-key-file": "SIGNET_HOST_KEY_FILE",
     }
-    for env_key, val in mapping.items():
-        if val:
-            os.environ[env_key] = val
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in flag_map and i + 1 < len(args):
+            if args[i + 1]:
+                os.environ[flag_map[tok]] = args[i + 1]
+            i += 2
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k in flag_map and v:
+                os.environ[flag_map[k]] = v
+        i += 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2793,7 +2919,12 @@ def main(argv: list[str] | None = None) -> int:
         and payload.get("hookEventName") == "PreToolUse"
         and bool(raw_tc.get("id"))
     )
-    ticket = secrets.token_hex(32) if (codex_session and is_execute) or is_agy_execute else ""
+    if (codex_session and is_execute) or is_agy_execute:
+        import secrets
+
+        ticket = secrets.token_hex(32)
+    else:
+        ticket = ""
 
     def _send_hub_eval(
         imgs: list[dict[str, str]],
@@ -2827,6 +2958,8 @@ def main(argv: list[str] | None = None) -> int:
         if esc_mode:
             req_body["escalation_mode"] = esc_mode
         req = _host_request(hub_url, "/v1/evaluate", token, req_body)
+        import urllib.request
+
         with urllib.request.urlopen(req, timeout=200) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -2849,14 +2982,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 cache_dirty = cache_dirty or retry_aud_dirty
             verdict = _send_hub_eval(cur_imgs, cur_refs, cur_auds, cur_arefs)
-    except urllib.error.HTTPError as exc:
-        if cache_dirty:
-            _save_hook_cache(cache)
-        detail = exc.read().decode("utf-8", errors="replace")[:240]
-        return emit_decision(harness, "deny", f"Agent Signet rejected evaluation ({exc.code}): {detail}")
     except Exception as exc:
         if cache_dirty:
             _save_hook_cache(cache)
+        if hasattr(exc, "code") and callable(getattr(exc, "read", None)):
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
+            return emit_decision(harness, "deny", f"Agent Signet rejected evaluation ({exc.code}): {detail}")
         return emit_decision(harness, "ask", f"Agent Signet unreachable ({type(exc).__name__}); requesting manual approval.")
 
     if media_items and _record_server_cached_media(hub_url, verdict, cache):

@@ -17,19 +17,24 @@ Security properties:
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
-from pathlib import Path
-from typing import Any
+
+
+def __getattr__(name: str) -> Any:
+    if name == "urllib":
+        import urllib.error
+        import urllib.request
+
+        globals()["urllib"] = sys.modules["urllib"]
+        return sys.modules["urllib"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _ensure_src_path() -> None:
-    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
 
@@ -51,12 +56,17 @@ def _resolve_hub_token() -> str:
     token = _env("SIGNET_TOKEN", "AGENT_HUB_TOKEN")
     if not token:
         tok_file = _env("SIGNET_TOKEN_FILE", "AGENT_HUB_TOKEN_FILE")
-        if tok_file and Path(tok_file).expanduser().is_file():
-            token = Path(tok_file).expanduser().read_text("utf-8").strip()
+        if tok_file:
+            expanded = os.path.expanduser(tok_file)
+            if os.path.isfile(expanded):
+                with open(expanded, "r", encoding="utf-8") as fh:
+                    token = fh.read().strip()
     return token
 
 
 def _post_signed(hub_url: str, path: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
+    import urllib.request
+
     _ensure_src_path()
     from agent_signet.host_auth import host_headers
 
@@ -103,11 +113,11 @@ def _read_codex_session_source(transcript_path: str, session_id: str) -> tuple[s
     """Return `(thread_source, source)` from line 1 of a Codex rollout file."""
     if not transcript_path:
         return "", ""
-    p = Path(transcript_path).expanduser()
-    if not p.is_file():
+    expanded = os.path.expanduser(transcript_path)
+    if not os.path.isfile(expanded):
         return "", ""
     try:
-        with p.open("r", encoding="utf-8", errors="replace") as f:
+        with open(expanded, "r", encoding="utf-8", errors="replace") as f:
             first = json.loads(f.readline())
         if first.get("type") != "session_meta":
             return "", ""
@@ -132,20 +142,20 @@ def _read_codex_session_source(transcript_path: str, session_id: str) -> tuple[s
 def _read_antigravity_user_context(transcript_path: str) -> tuple[list[str], list[dict[str, Any]]]:
     if not transcript_path:
         return [], []
-    path = Path(transcript_path).expanduser()
-    if path.name == "transcript.jsonl":
-        full_sibling = path.with_name("transcript_full.jsonl")
-        if full_sibling.is_file():
-            path = full_sibling
-    if not path.is_file():
+    expanded = os.path.expanduser(transcript_path)
+    if os.path.basename(expanded) == "transcript.jsonl":
+        full_sibling = os.path.join(os.path.dirname(expanded), "transcript_full.jsonl")
+        if os.path.isfile(full_sibling):
+            expanded = full_sibling
+    if not os.path.isfile(expanded):
         return [], []
-    root_dir = str(Path(__file__).resolve().parents[1])
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if root_dir not in sys.path:
         sys.path.insert(0, root_dir)
     from adapters.pretool_hook import extract_trusted_context_bundle
 
     msgs, media_items, _ = extract_trusted_context_bundle(
-        str(path), max_messages=60, anchor_first=4, max_images=0, max_audio=3
+        expanded, max_messages=60, anchor_first=4, max_images=0, max_audio=3
     )
     return msgs, media_items
 
@@ -160,7 +170,7 @@ def _prewarm_local_guard_audio(guard_url: str, audio_items: list[dict[str, Any]]
     target = guard_url.rstrip("/")
     if not target or not audio_items:
         return {}
-    root_dir = str(Path(__file__).resolve().parents[1])
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if root_dir not in sys.path:
         sys.path.insert(0, root_dir)
     from adapters.pretool_hook import (
@@ -189,6 +199,8 @@ def _prewarm_local_guard_audio(guard_url: str, audio_items: list[dict[str, Any]]
                 return {"ok": True, "skipped": "already_prewarmed", "cached_audio_hashes": aud_refs}
 
     def _send(auds: list[dict[str, str]], arefs: list[str]) -> dict[str, Any]:
+        import urllib.request
+
         body: dict[str, Any] = {}
         if auds:
             body["user_audio"] = auds
@@ -252,7 +264,7 @@ def process_event(
             return {"skipped": "no_hub_signer"}
         return _post_signed(hub_url, "/v1/intent/close-turn", token, {"session_id": session_id, "turn_id": turn_id})
 
-    root_dir = str(Path(__file__).resolve().parents[1])
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if root_dir not in sys.path:
         sys.path.insert(0, root_dir)
     from adapters.pretool_hook import (
@@ -435,23 +447,29 @@ def process_event(
 
 
 def _apply_cli_overrides(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--hub-url", default="")
-    parser.add_argument("--guard-url", default="")
-    parser.add_argument("--keychain", default="")
-    parser.add_argument("--token-file", default="")
-    parser.add_argument("--host-key-file", default="")
-    ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
-    mapping = {
-        "SIGNET_URL": ns.hub_url,
-        "SIGNET_GUARD_URL": ns.guard_url,
-        "SIGNET_TOKEN_KEYCHAIN": ns.keychain,
-        "SIGNET_TOKEN_FILE": ns.token_file,
-        "SIGNET_HOST_KEY_FILE": ns.host_key_file,
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        return
+    flag_map = {
+        "--hub-url": "SIGNET_URL",
+        "--guard-url": "SIGNET_GUARD_URL",
+        "--keychain": "SIGNET_TOKEN_KEYCHAIN",
+        "--token-file": "SIGNET_TOKEN_FILE",
+        "--host-key-file": "SIGNET_HOST_KEY_FILE",
     }
-    for env_key, val in mapping.items():
-        if val:
-            os.environ[env_key] = val
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in flag_map and i + 1 < len(args):
+            if args[i + 1]:
+                os.environ[flag_map[tok]] = args[i + 1]
+            i += 2
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k in flag_map and v:
+                os.environ[flag_map[k]] = v
+        i += 1
 
 
 def main(argv: list[str] | None = None) -> int:

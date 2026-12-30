@@ -57,7 +57,7 @@ class FeedbackTelemetryTests(unittest.TestCase):
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self._thread.start()
 
     def tearDown(self) -> None:
@@ -285,7 +285,7 @@ class FeedbackTelemetryTests(unittest.TestCase):
         engine = LocalGuardEngine(config_path=self.data_dir / "guard.json", judge_config=JudgeConfig(provider="heuristic"))
         guard_srv = create_guard_server("127.0.0.1", 0, engine)
         guard_port = guard_srv.server_address[1]
-        gt = threading.Thread(target=guard_srv.serve_forever, daemon=True)
+        gt = threading.Thread(target=guard_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         gt.start()
         guard_url = f"http://127.0.0.1:{guard_port}"
         try:
@@ -444,7 +444,7 @@ class FeedbackTelemetryTests(unittest.TestCase):
         self.assertTrue(engine.telemetry.hub_forwarding_enabled)
         guard_srv = create_guard_server("127.0.0.1", 0, engine)
         guard_port = guard_srv.server_address[1]
-        gt = threading.Thread(target=guard_srv.serve_forever, daemon=True)
+        gt = threading.Thread(target=guard_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         gt.start()
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{guard_port}/healthz", timeout=10) as resp:
