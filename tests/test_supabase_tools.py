@@ -305,7 +305,7 @@ class _MockSupabaseBackend:
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     def stop(self) -> None:
         if self._server is not None:
@@ -409,7 +409,7 @@ class TestSupabaseStorageEndToEnd(unittest.TestCase):
         )
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.hub_url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
         # Register two Supabase instances (sable-house and rack) mirroring production
         self.ctx.store.upsert_account(

@@ -388,7 +388,7 @@ class TestLocalGuardAndHubVoiceE2E(unittest.TestCase):
         srv = create_guard_server("127.0.0.1", 0, engine)
         port = srv.server_address[1]
         guard_url = f"http://127.0.0.1:{port}"
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
 
         cache_file = self.tmp / "hook_cache.json"
@@ -546,7 +546,7 @@ class TestLocalGuardAndHubVoiceE2E(unittest.TestCase):
         srv = create_server("127.0.0.1", 0, ctx)
         port = srv.server_address[1]
         hub_url = f"http://127.0.0.1:{port}"
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
 
         _, token = ctx.store.create_agent(

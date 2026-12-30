@@ -438,7 +438,7 @@ class TestLongTranscriptFreezeEndToEnd(unittest.TestCase):
         guard_worker._rpc_locked = make_fake_rpc(guard_prompts, guard_sessions, "Diagnose why agent signet is failing us here")  # type: ignore[method-assign]
         guard_srv = create_guard_server("127.0.0.1", 0, guard_engine)
         guard_url = f"http://127.0.0.1:{guard_srv.server_address[1]}"
-        threading.Thread(target=guard_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=guard_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
         # ---- 2. HUB with ConversationLedger + stateful agy-cli ACP worker ----
         hub_prompts: list[str] = []
@@ -477,7 +477,7 @@ class TestLongTranscriptFreezeEndToEnd(unittest.TestCase):
         host_key_path.write_text(hub_ctx.host_key_for_bearer(hub_token).hex(), encoding="ascii")
         hub_srv = create_server("127.0.0.1", 0, hub_ctx)
         hub_url = f"http://127.0.0.1:{hub_srv.server_address[1]}"
-        threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=hub_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
         env_overrides = {
             "SIGNET_TRANSCRIPT_CACHE_PATH": str(tcache_path),
@@ -632,7 +632,7 @@ class TestLongTranscriptFreezeEndToEnd(unittest.TestCase):
                         guard_url,
                         "antigravity",
                         "read_file",
-                        {"Path": "/Users/sgill/web/agent-signet/adapters/pretool_hook.py"},
+                        {"Path": str(self.tmp.parent / "signet-external-diag.log")},
                         msgs_35,
                         "conv-freeze-1",
                         [str(self.tmp)],

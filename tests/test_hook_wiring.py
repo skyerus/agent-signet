@@ -139,7 +139,7 @@ class TestCrossPlatformHookWiring(unittest.TestCase):
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
 
         tmp = Path(tempfile.mkdtemp(prefix="signet-hook-flag-test-"))
@@ -207,7 +207,7 @@ class TestCrossPlatformHookWiring(unittest.TestCase):
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         try:
             cmd_str = cli._build_posttool_hook_command(

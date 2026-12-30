@@ -62,7 +62,7 @@ class TestPerfOptimizations(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         pool = HTTPConnectionPool(max_per_host=4)
         try:
@@ -174,7 +174,7 @@ class TestPerfOptimizations(unittest.TestCase):
         _, token = ctx.store.create_agent("iso-agent", "Iso", [{"integration": "demo-mail", "instance": "default"}])
         srv = create_server("127.0.0.1", 0, ctx)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         bridge = codemode_bridge.CodeModeBridge(f"http://127.0.0.1:{port}", token)
         try:
@@ -200,7 +200,7 @@ class TestPerfOptimizations(unittest.TestCase):
         ctx = SignetContext(data_dir=self.tmp / "hub2")
         srv = create_server("127.0.0.1", 0, ctx)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Accept-Encoding": "gzip"})

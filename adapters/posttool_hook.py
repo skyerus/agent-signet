@@ -12,15 +12,19 @@ Always returns `{}` and exits 0 so it never blocks or modifies tool execution.
 
 from __future__ import annotations
 
-import argparse
-import base64
 import json
 import os
 import re
 import sys
-import urllib.request
-from pathlib import Path
-from typing import Any
+
+
+def __getattr__(name: str) -> Any:
+    if name == "urllib":
+        import urllib.request
+
+        globals()["urllib"] = sys.modules["urllib"]
+        return sys.modules["urllib"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 OBSERVE_TOOLS = frozenset(
     {
@@ -162,6 +166,9 @@ def _extract_json_object_text(text: str) -> str:
 
 
 def _read_image_file_b64(file_path: str, max_bytes: int = 8 * 1024 * 1024) -> tuple[str, str]:
+    import base64
+    from pathlib import Path
+
     fp = (file_path or "").strip()
     if not fp or not _is_safe_artifact_path(fp):
         return "", ""
@@ -301,6 +308,8 @@ def _normalize_page_id(raw: Any) -> str:
 
 
 def _maybe_read_snapshot_file(file_path: str) -> str:
+    from pathlib import Path
+
     fp = (file_path or "").strip()
     if not fp or not _is_safe_artifact_path(fp):
         return ""
@@ -340,6 +349,8 @@ def _maybe_expand_truncated_output(text: str) -> str:
     for raw_path, allow_any_structured in candidates:
         if not _is_safe_artifact_path(raw_path):
             continue
+        from pathlib import Path
+
         p = Path(raw_path).expanduser()
         try:
             if not p.is_file() or p.stat().st_size > 4 * 1024 * 1024:
@@ -438,6 +449,8 @@ def _extract_transcript_record_tool_output(rec: dict[str, Any]) -> tuple[str, st
 def _read_last_tool_output_and_image(transcript_path: str, step_idx: int | None) -> tuple[str, str, str]:
     if not transcript_path:
         return "", "", ""
+    from pathlib import Path
+
     path = Path(transcript_path).expanduser()
     if path.name == "transcript.jsonl":
         sibling = path.with_name("transcript_full.jsonl")
@@ -480,11 +493,22 @@ def _read_last_tool_output(transcript_path: str, step_idx: int | None) -> str:
 
 def _apply_cli_overrides(argv: list[str] | None = None) -> None:
     """Apply optional CLI flags onto os.environ for cross-platform hooks (e.g., Windows cmd/PowerShell)."""
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--guard-url", default="")
-    ns, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
-    if ns.guard_url:
-        os.environ["SIGNET_GUARD_URL"] = ns.guard_url
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        return
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--guard-url" and i + 1 < len(args):
+            if args[i + 1]:
+                os.environ["SIGNET_GUARD_URL"] = args[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--guard-url="):
+            val = tok.split("=", 1)[1]
+            if val:
+                os.environ["SIGNET_GUARD_URL"] = val
+        i += 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -616,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if len(obs_body) > 2:
         try:
+            import urllib.request
+
             req = urllib.request.Request(
                 f"{guard_url}/v1/browser/observe",
                 data=json.dumps(obs_body).encode("utf-8"),

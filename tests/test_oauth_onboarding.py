@@ -65,14 +65,14 @@ class TestOAuthOnboarding(unittest.TestCase):
 
         fake_provider = HTTPServer(("127.0.0.1", 0), FakeOAuthProviderHandler)
         provider_port = fake_provider.server_address[1]
-        provider_thread = threading.Thread(target=fake_provider.serve_forever, daemon=True)
+        provider_thread = threading.Thread(target=fake_provider.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         provider_thread.start()
 
         ctx = SignetContext(data_dir=tmp_path)
         ctx.store.create_agent(agent_id="hermes", name="Hermes", grants=[])
         server = create_server("127.0.0.1", 0, ctx)
         hub_port = server.server_address[1]
-        hub_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        hub_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         hub_thread.start()
         base_url = f"http://127.0.0.1:{hub_port}"
 
@@ -190,7 +190,7 @@ class TestOAuthOnboarding(unittest.TestCase):
             ctx.store.create_agent(agent_id="hermes", name="Hermes", grants=[])
             server = create_server("127.0.0.1", 0, ctx)
             hub_port = server.server_address[1]
-            hub_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            hub_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             hub_thread.start()
             base_url = f"http://127.0.0.1:{hub_port}"
 
@@ -320,7 +320,7 @@ class TestOAuthOnboarding(unittest.TestCase):
             )
             server = create_server("127.0.0.1", 0, ctx)
             hub_port = server.server_address[1]
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             base_url = f"http://127.0.0.1:{hub_port}"
             try:
                 manifest = ctx.registry.get("google-colab")
@@ -381,7 +381,7 @@ class TestOAuthOnboarding(unittest.TestCase):
             )
             server = create_server("127.0.0.1", 0, ctx)
             hub_port = server.server_address[1]
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             base_url = f"http://127.0.0.1:{hub_port}"
             try:
                 st, provs = _admin_req(base_url, ctx.admin_token, "/admin/api/oauth/providers")
@@ -480,7 +480,7 @@ class TestOAuthOnboarding(unittest.TestCase):
 
             fake_google = HTTPServer(("127.0.0.1", 0), FakeGoogleTokenHandler)
             google_port = fake_google.server_address[1]
-            threading.Thread(target=fake_google.serve_forever, daemon=True).start()
+            threading.Thread(target=fake_google.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             ctx = SignetContext(data_dir=Path(tmp_dir))
             # Seed a legacy provider="google" Gmail account + stdio upstream (mirrors live gmail-joinrack setup)
@@ -523,7 +523,7 @@ class TestOAuthOnboarding(unittest.TestCase):
 
             server = create_server("127.0.0.1", 0, ctx)
             hub_port = server.server_address[1]
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             base_url = f"http://127.0.0.1:{hub_port}"
 
             try:

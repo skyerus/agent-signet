@@ -133,7 +133,7 @@ def start_mock_peer_rpc_server(secret_token: str) -> tuple[ThreadingHTTPServer, 
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     return srv, f"http://127.0.0.1:{port}", calls
 
 
@@ -148,7 +148,7 @@ class TestAgentNetworkPeers(unittest.TestCase):
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
         self.peer_secret = "peer_bridge_super_secret_token_123456"
         self.peer_srv, self.peer_base, self.peer_calls = start_mock_peer_rpc_server(self.peer_secret)
@@ -556,7 +556,7 @@ class TestAgentNetworkPeers(unittest.TestCase):
                 self._send(400, {"error": "unsupported"})
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         port = srv.server_address[1]
@@ -764,7 +764,7 @@ class TestAgentNetworkPeers(unittest.TestCase):
                 self._send(200, {"result": {"agents": []}})
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         port = srv.server_address[1]

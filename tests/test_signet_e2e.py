@@ -67,7 +67,7 @@ class TestAgentSignetE2E(unittest.TestCase):
         self.server = create_server("127.0.0.1", 0, self.ctx)
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
 
         # Binary account assignment: personal agent gets demo-mail/personal (ALL downstream tools!)
@@ -438,7 +438,7 @@ for line in sys.stdin:
         engine = LocalGuardEngine(config_path=self.data_dir / "guard.json", judge_config=JudgeConfig(provider="heuristic"))
         guard_srv = create_guard_server("127.0.0.1", 0, engine)
         guard_port = guard_srv.server_address[1]
-        gt = threading.Thread(target=guard_srv.serve_forever, daemon=True)
+        gt = threading.Thread(target=guard_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         gt.start()
         guard_url = f"http://127.0.0.1:{guard_port}"
         hook = str(ROOT / "adapters" / "pretool_hook.py")
@@ -854,7 +854,7 @@ for line in sys.stdin:
 
         mock_srv = HTTPServer(("127.0.0.1", 0), MockOAuthProvider)
         mock_port = mock_srv.server_address[1]
-        t = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        t = threading.Thread(target=mock_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         try:
             status, started = http_json(
@@ -2054,7 +2054,7 @@ for line in sys.stdin:
         g_engine = LocalGuardEngine(Path(self.tmpdir.name) / "guard28.json", judge_config=JudgeConfig(provider="heuristic"))
         g_srv = create_guard_server("127.0.0.1", 0, g_engine)
         g_port = g_srv.server_address[1]
-        g_thread = threading.Thread(target=g_srv.serve_forever, daemon=True)
+        g_thread = threading.Thread(target=g_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         g_thread.start()
         try:
             post_payload = {
@@ -2279,7 +2279,7 @@ for line in sys.stdin:
         guard_srv = create_guard_server("127.0.0.1", 0, guard_engine)
         guard_port = guard_srv.server_address[1]
         guard_url = f"http://127.0.0.1:{guard_port}"
-        t = threading.Thread(target=guard_srv.serve_forever, daemon=True)
+        t = threading.Thread(target=guard_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         try:
             # Read-only get_window_state passes at 0ms

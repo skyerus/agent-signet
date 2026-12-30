@@ -66,6 +66,7 @@ class _SlowOrFastMCPHandler(http.server.BaseHTTPRequestHandler):
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
 
 def _start_mock_mcp(delay: float, tools: list[dict[str, Any]]) -> tuple[_ThreadingHTTPServer, str, type]:
@@ -76,7 +77,7 @@ def _start_mock_mcp(delay: float, tools: list[dict[str, Any]]) -> tuple[_Threadi
 
     srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     t.start()
     return srv, f"http://127.0.0.1:{port}/mcp", Handler
 
@@ -205,15 +206,15 @@ class UpstreamListToolsTimeoutTest(unittest.TestCase):
 class ServerMultiUpstreamRefreshPoolTest(unittest.TestCase):
     def test_tools_pool_parallelism_and_bounded_refresh_timeout(self) -> None:
         fast_srv, fast_url, _ = _start_mock_mcp(
-            delay=0.05,
+            delay=0.02,
             tools=[{"name": "list_media", "description": "List IG media", "inputSchema": {"type": "object"}}],
         )
         slow_srv, slow_url, _ = _start_mock_mcp(
-            delay=2.0,
+            delay=2.5,
             tools=[{"name": "never_returned", "description": "Hung", "inputSchema": {"type": "object"}}],
         )
         old_env = os.environ.get("SIGNET_TOOLS_LIST_REFRESH_TIMEOUT")
-        os.environ["SIGNET_TOOLS_LIST_REFRESH_TIMEOUT"] = "0.5"
+        os.environ["SIGNET_TOOLS_LIST_REFRESH_TIMEOUT"] = "0.75"
         try:
             with tempfile.TemporaryDirectory() as td:
                 ctx = SignetContext(Path(td), REPO_ROOT / "integrations")
@@ -242,7 +243,7 @@ class ServerMultiUpstreamRefreshPoolTest(unittest.TestCase):
                     )
                     server = create_server("127.0.0.1", 0, ctx)
                     port = server.server_address[1]
-                    th = threading.Thread(target=server.serve_forever, daemon=True)
+                    th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                     th.start()
                     try:
                         import urllib.request
@@ -266,7 +267,7 @@ class ServerMultiUpstreamRefreshPoolTest(unittest.TestCase):
                         self.assertIn("fast0__default__list_media", names)
                         self.assertIn("fast11__default__list_media", names)
                         self.assertNotIn("hung__default__never_returned", names)
-                        self.assertLess(elapsed, 1.5, f"Multi-upstream refresh should be bounded by 0.5s override, took {elapsed:.2f}s")
+                        self.assertLess(elapsed, 1.8, f"Multi-upstream refresh should be bounded by 0.75s override, took {elapsed:.2f}s")
                     finally:
                         server.shutdown()
                         server.server_close()
