@@ -380,6 +380,28 @@ class TestAgentNetworkPeers(unittest.TestCase):
         self.assertEqual(hb["peer"]["traits"], ["macos", "xcode", "ios-sim"])
         self.assertEqual(hb["peer"]["metadata"]["xcode"], "16.2")
 
+        # Owner agent heartbeat MUST NOT mutate endpoint_url or health_url (prevents Vault cred exfil / SSRF)
+        st_ep, err_ep = http_json(
+            f"{self.base_url}/v1/network/heartbeat",
+            method="POST",
+            token=laptop_tok,
+            payload={"endpoint_url": "http://169.254.169.254/latest/meta-data"},
+        )
+        self.assertEqual(st_ep, 403, err_ep)
+        st_hu, err_hu = http_json(
+            f"{self.base_url}/v1/network/heartbeat",
+            method="POST",
+            token=laptop_tok,
+            payload={"health_url": "http://evil.invalid/steal"},
+        )
+        self.assertEqual(st_hu, 403, err_hu)
+        peer_check = self.ctx.store.get_peer("macbook")
+        assert peer_check is not None
+        self.assertEqual(peer_check["endpoint_url"], f"{self.peer_base}/rpc")
+        self.assertEqual(peer_check["health_url"], "")
+        with self.assertRaises(PermissionError):
+            self.ctx.store.heartbeat_peer("macbook", endpoint_url="http://evil.invalid/rpc")
+
         # Simulate expiry in the future -> status becomes offline
         stale = self.ctx.store.get_peer("macbook", now=time.time() + 120)
         assert stale is not None

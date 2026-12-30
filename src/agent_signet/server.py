@@ -1644,14 +1644,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if not peer.get("owner_agent_id") or peer["owner_agent_id"] != agent["id"]:
                 self._send_json(403, {"error": f"Agent '{agent['id']}' is not authorized to heartbeat peer '{peer_id}'."})
                 return
+            if "endpoint_url" in body or "health_url" in body:
+                self._send_json(
+                    403,
+                    {
+                        "error": (
+                            "Agent heartbeats cannot modify peer endpoint_url or health_url; "
+                            "update peer URLs via admin registration."
+                        )
+                    },
+                )
+                return
             try:
                 updated = ctx.store.heartbeat_peer(
                     peer_id,
                     traits=body.get("traits") if "traits" in body else None,
                     metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else None,
                     description=body.get("description") if "description" in body else None,
-                    endpoint_url=body.get("endpoint_url") if "endpoint_url" in body else None,
-                    health_url=body.get("health_url") if "health_url" in body else None,
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
@@ -4467,6 +4476,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         description=body.get("description") if "description" in body else None,
                         endpoint_url=body.get("endpoint_url") if "endpoint_url" in body else None,
                         health_url=body.get("health_url") if "health_url" in body else None,
+                        allow_url_update=True,
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -4474,6 +4484,8 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if not updated:
                     self._send_json(404, {"error": "Peer not found"})
                     return
+                if "endpoint_url" in body:
+                    ctx.upstreams.invalidate_tool_cache(f"peer/{updated['id']}")
                 agents_list = ctx.store.list_agents()
                 self._send_json(200, {"peer": self._format_peer_for_admin(updated, agents_list)})
                 return

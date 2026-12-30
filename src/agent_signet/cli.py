@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .alignment import JudgeConfig, detect_available_providers
 from .guard import LocalGuardEngine, create_guard_server
-from .server import SignetContext, create_server
+from .server import SignetContext, create_server, load_or_create_admin_token
 from .token_store import (
     DEFAULT_ACCOUNT,
     DEFAULT_SERVICE,
@@ -21,6 +21,7 @@ from .token_store import (
     detect_backend,
     load_token,
     parse_keychain_uri,
+    resolve_agent_token,
     store_token,
 )
 

@@ -611,14 +611,23 @@ def list_oauth_providers_status(ctx: Any) -> dict[str, Any]:
     }
 
 
-def _grant_agents_access(ctx: Any, integration_id: str, instance_id: str, grant_agent_id: str) -> list[str]:
-    """Ensure requested agent(s) have RBAC grant for integration_id/instance_id without clobbering existing grants."""
+def _grant_agents_access(
+    ctx: Any, integration_id: str, instance_id: str, grant_agent_id: str
+) -> tuple[list[str], list[str]]:
+    """Ensure requested agent(s) have RBAC grant for integration_id/instance_id without clobbering existing grants.
+
+    Never silently mutates grants on sealed agents or when Owner Policy Lock is active; returns
+    `(granted_agents, pending_seal_agents)` so callers surface an explicit seal-required notice
+    instead of corrupting `policy_sig_hex` into `policy_tamper_detected`.
+    """
     target = str(grant_agent_id or "").strip()
     if not target:
-        return []
+        return [], []
+    owner_lock_active = bool(ctx.store.list_owner_touchid_keys(active_only=True))
     agents = ctx.store.list_agents()
     selected = agents if target == "*" else [a for a in agents if str(a.get("id") or "") == target]
     granted: list[str] = []
+    pending_seal: list[str] = []
     for agent_row in selected:
         aid = str(agent_row.get("id") or "")
         if not aid:
@@ -633,11 +642,17 @@ def _grant_agents_access(ctx: Any, integration_id: str, instance_id: str, grant_
             if g_int in ("*", integration_id) and g_inst in ("*", instance_id):
                 already = True
                 break
-        if not already:
-            grants.append({"integration": integration_id, "instance": instance_id})
-            ctx.store.update_agent_grants(aid, grants)
+        if already:
+            granted.append(aid)
+            continue
+        is_sealed = bool(str(agent_row.get("policy_sig_hex") or "").strip())
+        if owner_lock_active or is_sealed:
+            pending_seal.append(aid)
+            continue
+        grants.append({"integration": integration_id, "instance": instance_id})
+        ctx.store.update_agent_grants(aid, grants)
         granted.append(aid)
-    return granted
+    return granted, pending_seal
 
 
 def complete_oauth_flow(
@@ -772,7 +787,10 @@ def complete_oauth_flow(
         ctx.upstreams.invalidate_tool_cache(upstream_id)
 
     effective_grant = str(grant_agent_id or flow.get("grant_agent_id") or "").strip()
-    granted_agents = _grant_agents_access(ctx, integ, inst, effective_grant) if effective_grant else []
+    if effective_grant:
+        granted_agents, pending_seal_agents = _grant_agents_access(ctx, integ, inst, effective_grant)
+    else:
+        granted_agents, pending_seal_agents = [], []
 
     ctx.store.record_audit(
         "admin",
@@ -784,7 +802,7 @@ def complete_oauth_flow(
         0,
     )
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "account_id": acct_id,
         "integration_id": integ,
@@ -793,7 +811,15 @@ def complete_oauth_flow(
         "label": label,
         "scopes": resolved_scopes,
         "granted_agents": granted_agents,
+        "pending_seal_agents": pending_seal_agents,
+        "seal_required": bool(pending_seal_agents),
     }
+    if pending_seal_agents:
+        out["seal_notice"] = (
+            "Owner Policy Lock is active; approve and seal grants via "
+            "/admin/api/agents/bulk-grants or /admin/api/agents/<id>/grants."
+        )
+    return out
 
 
 _TOKEN_FRIENDLY_OAUTH_IDS = {"github", "linear", "slack", "google-play", "instagram"}
@@ -1094,7 +1120,10 @@ def connect_direct_integration(
     )
     upstream_id = str(up.get("id") or f"{integ}/{inst}")
     ctx.upstreams.invalidate_tool_cache(upstream_id)
-    granted_agents = _grant_agents_access(ctx, integ, inst, grant_agent_id) if grant_agent_id else []
+    if grant_agent_id:
+        granted_agents, pending_seal_agents = _grant_agents_access(ctx, integ, inst, grant_agent_id)
+    else:
+        granted_agents, pending_seal_agents = [], []
     ctx.store.record_audit(
         "admin",
         "connection_created",
@@ -1104,7 +1133,7 @@ def connect_direct_integration(
         "admin",
         0,
     )
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "account_id": acct_id or "",
         "integration_id": integ,
@@ -1113,7 +1142,15 @@ def connect_direct_integration(
         "label": clean_label,
         "auth_type": eff_auth,
         "granted_agents": granted_agents,
+        "pending_seal_agents": pending_seal_agents,
+        "seal_required": bool(pending_seal_agents),
     }
+    if pending_seal_agents:
+        out["seal_notice"] = (
+            "Owner Policy Lock is active; approve and seal grants via "
+            "/admin/api/agents/bulk-grants or /admin/api/agents/<id>/grants."
+        )
+    return out
 
 
 def disconnect_integration(ctx: Any, *, upstream_id: str, delete_account: bool = True) -> dict[str, Any]:

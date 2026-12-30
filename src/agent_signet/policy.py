@@ -118,11 +118,12 @@ def is_strictly_readonly_sql(sql: str) -> bool:
     """
     if not isinstance(sql, str) or not sql.strip():
         return False
-    # Reject PostgreSQL dollar-quoting ($$...$$ or $tag$...$tag$) outright
-    if "$" in sql and re.search(r"\$[A-Za-z0-9_]*\$", sql):
+    # Reject PostgreSQL dollar-quoting ($$...$$ or $tag$...$tag$, including Unicode tags) outright
+    if "$" in sql and re.search(r"\$(?:[A-Za-z0-9_\u0080-\uffff]*)?\$", sql):
         return False
 
-    # Single-pass tokenizer stripping comments and single-quoted string literals safely
+    # Single-pass tokenizer stripping comments and handling single-quoted string literals
+    # plus ANSI/PostgreSQL double-quoted identifiers ("..." with "" escapes) safely.
     out: list[str] = []
     i = 0
     n = len(sql)
@@ -143,9 +144,12 @@ def is_strictly_readonly_sql(sql: str) -> bool:
             i = end + 2
             out.append(" ")
             continue
-        # Single-quoted string literal (handles '' escapes; reject backslash escapes in E'...')
+        # Reject backtick-quoted identifiers (MySQL dialect) fail-closed
+        if ch == "`":
+            return False
+        # Single-quoted string literal (handles '' escapes; reject backslash/unicode escapes E'...' / U&'...')
         if ch == "'":
-            if i > 0 and sql[i - 1] in ("e", "E"):
+            if i > 0 and sql[i - 1] in ("e", "E", "&"):
                 return False
             i += 1
             closed = False
@@ -161,6 +165,38 @@ def is_strictly_readonly_sql(sql: str) -> bool:
             if not closed:
                 return False
             out.append(" '' ")
+            continue
+        # ANSI/PostgreSQL double-quoted identifier ("..." with "" escapes; reject U&"...")
+        if ch == '"':
+            if i > 0 and sql[i - 1] == "&":
+                return False
+            i += 1
+            closed = False
+            ident_chars: list[str] = []
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        ident_chars.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                ident_chars.append(sql[i])
+                i += 1
+            if not closed:
+                return False
+            ident = "".join(ident_chars)
+            # Fail closed if a double-quoted identifier embeds quote/comment/statement/dollar metacharacters
+            if (
+                "--" in ident
+                or "/*" in ident
+                or "*/" in ident
+                or any(bad in ident for bad in (";", "'", '"', "$", "\\", "\x00"))
+            ):
+                return False
+            # Preserve identifier tokens so quoted dangerous calls like "pg_terminate_backend"(1) stay blocked
+            out.append(f" {ident} ")
             continue
         out.append(ch)
         i += 1

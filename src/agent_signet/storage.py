@@ -1341,6 +1341,10 @@ class SignetStore:
             self._conn.commit()
         return self.get_purchase_mandate(mandate_id)  # type: ignore[return-value]
 
+    def _get_purchase_mandate_unlocked(self, mandate_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM purchase_mandates WHERE id = ?", (mandate_id,)).fetchone()
+        return self._row_to_purchase_mandate(row) if row else None
+
     def mark_purchase_mandate_viewed(self, mandate_id: str) -> dict[str, Any] | None:
         now = time.time()
         with self._lock:
@@ -1349,7 +1353,7 @@ class SignetStore:
                 (mandate_id,),
             ).fetchone()
             if row is None or row["status"] != "pending":
-                return self.get_purchase_mandate(mandate_id)
+                return self._get_purchase_mandate_unlocked(mandate_id)
             if row["viewed_at"] is None:
                 review_ttl = int(row["review_ttl_seconds"] or 90)
                 new_expires = min(float(row["expires_at"]), now + review_ttl)
@@ -1362,12 +1366,11 @@ class SignetStore:
                     (now, new_expires, mandate_id),
                 )
                 self._conn.commit()
-        return self.get_purchase_mandate(mandate_id)
+            return self._get_purchase_mandate_unlocked(mandate_id)
 
     def get_purchase_mandate(self, mandate_id: str) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM purchase_mandates WHERE id = ?", (mandate_id,)).fetchone()
-        return self._row_to_purchase_mandate(row) if row else None
+            return self._get_purchase_mandate_unlocked(mandate_id)
 
     def resolve_purchase_mandate(
         self,
@@ -1733,9 +1736,12 @@ class SignetStore:
         description: str | None = None,
         endpoint_url: str | None = None,
         health_url: str | None = None,
+        allow_url_update: bool = False,
         now: float | None = None,
     ) -> dict[str, Any] | None:
         pid = str(peer_id or "").strip().lower()
+        if (endpoint_url is not None or health_url is not None) and not allow_url_update:
+            raise PermissionError("Peer heartbeat cannot modify endpoint_url or health_url without admin authorization.")
         ts = time.time() if now is None else float(now)
         need_upstream_sync = False
         with self._lock:

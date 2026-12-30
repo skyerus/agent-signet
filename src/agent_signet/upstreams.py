@@ -232,6 +232,45 @@ class BuiltinDemoUpstream:
         return {"isError": True, "content": [{"type": "text", "text": f"Unknown demo tool: {name}"}]}
 
 
+_STDIO_BASE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "TZ",
+        "TERM",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "VIRTUAL_ENV",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+    }
+)
+_STDIO_BASE_ENV_PREFIXES = ("LC_", "PYTHON", "NODE_", "SSL_CERT_")
+
+
+def _build_stdio_base_env() -> dict[str, str]:
+    """Build a minimal allowlisted subprocess env so Hub secrets never leak to stdio MCP children."""
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _STDIO_BASE_ENV_KEYS or k.startswith(_STDIO_BASE_ENV_PREFIXES):
+            env[k] = v
+    return env
+
+
 class UpstreamManager:
     """Manages upstream MCP servers & injects decrypted Vault credentials strictly inside Agent Signet."""
 
@@ -1085,7 +1124,7 @@ class UpstreamManager:
                 if entry is not None:
                     with entry.proc_lock:
                         self._terminate_proc(entry.proc)
-                env = dict(os.environ)
+                env = _build_stdio_base_env()
                 env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
                 env.update(vault_env)
                 # Optional env_map: {"TARGET_ENV": "vault_secret_key"}
