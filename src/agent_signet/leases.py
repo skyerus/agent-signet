@@ -457,13 +457,10 @@ class ImageBlobCache:
         self.instance_id: str = str(instance_id).strip() if instance_id else secrets.token_hex(8)
 
     def _prune_locked(self, now: float) -> None:
-        # OrderedDict is kept in access/insertion order, so check head first
-        while self._blobs:
-            first_key, (exp, _) = next(iter(self._blobs.items()))
-            if exp <= now:
-                self._blobs.pop(first_key, None)
-            else:
-                break
+        # `move_to_end` updates LRU order without extending fixed TTL, so scan all entries.
+        dead = [k for k, (exp, _) in self._blobs.items() if exp <= now]
+        for k in dead:
+            self._blobs.pop(k, None)
 
     def _prepare_inline_images(self, images: list[dict[str, str]] | None) -> list[tuple[str, dict[str, str]]]:
         """Decode and hash inline media blobs outside the cache lock."""

@@ -51,14 +51,25 @@ REJECTED_NONHUMAN_SOURCES = frozenset(
 
 
 def normalize_prompt_source(raw: Any) -> str:
-    """Normalize a harness prompt source label (string or Codex tagged dict)."""
+    """Normalize a harness prompt source label (string or Codex tagged dict).
+
+    Only `None` or an empty/whitespace string is treated as omitted (`""`).
+    Unrecognized or empty dict payloads fail closed as non-empty unknown labels.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip().lower().replace("-", "_")
     if isinstance(raw, dict):
-        if "subAgent" in raw or "subagent" in raw:
+        if any(str(k).strip().lower().startswith("subagent") for k in raw):
             return "subagent"
         if "custom" in raw:
-            return str(raw.get("custom") or "").strip().lower()
-        return ""
-    return str(raw or "").strip().lower().replace("-", "_")
+            custom_val = str(raw.get("custom") or "").strip().lower().replace("-", "_")
+            return custom_val or "unknown_dict"
+        keys = ",".join(sorted(str(k).strip().lower() for k in raw if str(k).strip()))
+        return f"unknown_dict:{keys}" if keys else "unknown_dict"
+    text = str(raw).strip().lower().replace("-", "_")
+    return text or "unknown_source"
 
 
 def is_human_prompt_source(raw: Any) -> bool:

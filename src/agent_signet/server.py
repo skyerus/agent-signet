@@ -68,6 +68,7 @@ from .oauth_onboarding import (
     save_oauth_client_credentials,
 )
 from .policy import (
+    ToolAddress,
     _grant_matches_address,
     evaluate_rbac_and_tier,
     filter_tools_for_agent,
@@ -3240,9 +3241,9 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     if upstream_filter and upstream_filter not in scope:
                         continue
                     # Pre-filter by binary account grant so we NEVER spawn ungranted upstreams!
+                    up_addr = ToolAddress("mcp", u_integ, u_inst, "*")
                     allowed_up = any(
-                        (str(g.get("integration") or "") in ("*", u_integ))
-                        and (str(g.get("instance") or "*") in ("*", u_inst))
+                        isinstance(g, dict) and _grant_matches_address(g, up_addr)
                         for g in (agent.get("grants") or [])
                     )
                     if allowed_up:
@@ -3648,8 +3649,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         },
                     )
                     return
-                host_hdr = self.headers.get("Host") or "127.0.0.1:8787"
-                redirect_uri = str(body.get("redirect_uri") or f"http://{host_hdr}/oauth/callback").strip()
+                redirect_uri = str(body.get("redirect_uri") or f"{self._request_base_url()}/oauth/callback").strip()
                 scopes = str(body.get("scopes") if body.get("scopes") is not None else preset.get("default_scopes") or "").strip()
                 token_auth_style = str(body.get("token_auth_style") or preset.get("token_auth_style") or "post").strip()
                 use_pkce = bool(body.get("use_pkce", preset.get("use_pkce", True)))

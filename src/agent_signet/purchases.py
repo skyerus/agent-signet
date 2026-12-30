@@ -72,9 +72,11 @@ def _verify_visual_checkout_match(
     action_args: dict[str, Any],
 ) -> tuple[bool, str, dict[str, Any]]:
     """Fail-closed visual similarity check when exact capture_sha256 differs due to minor animations."""
-    if grounded_origin and live_url:
+    if grounded_origin:
         live_origin = extract_origin(live_url)
-        if live_origin and live_origin != grounded_origin:
+        if not live_origin:
+            return False, "Live checkout origin is missing or non-HTTP(S); re-approval is required.", {}
+        if live_origin != grounded_origin:
             return False, "Live checkout origin changed since approval; re-approval is required.", {}
 
     try:
@@ -619,6 +621,15 @@ class PurchaseMandateManager:
             return False, f"Purchase mandate is '{record['status']}', not approved.", None
         if time.time() > float(record["expires_at"]):
             return False, "Approved purchase mandate has expired.", None
+
+        grounded_origin = str(record["mandate"].get("grounded_origin") or "")
+        if grounded_origin and live_observation is not None:
+            live_url = str(getattr(live_observation, "url", "") or "")
+            live_origin = extract_origin(live_url)
+            if not live_origin:
+                return False, "Live checkout origin is missing or non-HTTP(S); re-approval is required.", None
+            if live_origin != grounded_origin:
+                return False, "Live checkout origin changed since approval; re-approval is required.", None
 
         match_mode = "exact"
         visual_metrics: dict[str, Any] = {}

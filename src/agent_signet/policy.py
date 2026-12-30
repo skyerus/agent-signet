@@ -367,16 +367,19 @@ def _matches_any(name: str, patterns: list[str]) -> bool:
 
 
 def _grant_matches_address(grant: dict[str, Any], addr: ToolAddress) -> bool:
-    if "integration" in grant:
-        g_integ = str(grant.get("integration") or "")
-        g_inst = str(grant.get("instance") or "*")
+    g_integ = str(grant.get("integration") or "").strip()
+    if g_integ:
+        g_inst = str(grant.get("instance") or "*").strip()
         return (g_integ == "*" or g_integ == addr.integration) and (g_inst == "*" or g_inst == addr.instance)
 
-    g_up = str(grant.get("upstream") or "")
+    g_up = str(grant.get("upstream") or "").strip()
+    if not g_up:
+        return False
     if g_up == "*":
         return True
     if "/" in g_up:
-        return g_up == addr.upstream_id
+        u_integ, u_inst = g_up.split("/", 1)
+        return (u_integ == "*" or u_integ == addr.integration) and (u_inst == "*" or u_inst == addr.instance)
     return g_up == addr.integration
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import secrets
@@ -252,6 +253,7 @@ class SignetStore:
         self._settings_cache: dict[str, Any] = {}
         self._owner_keys_active_cache: list[dict[str, Any]] | None = None
         self._account_cache: dict[str, dict[str, Any]] = {}
+        self._account_cache_gen: int = 0
         self._recent_nonces: dict[str, int] = {}
         self._nonce_ops_since_prune: int = 0
         self._last_nonce_prune: float = 0.0
@@ -368,6 +370,7 @@ class SignetStore:
             )
             self._conn.commit()
             self._account_cache.pop(account_id, None)
+            self._account_cache_gen += 1
         return self.get_account(account_id, include_secrets=False)  # type: ignore
 
     def get_account(self, account_id: str, include_secrets: bool = False) -> dict[str, Any] | None:
@@ -376,10 +379,10 @@ class SignetStore:
             cached = self._account_cache.get(account_id)
             if cached is not None:
                 if not include_secrets:
-                    return {k: (dict(v) if k == "metadata" else v) for k, v in cached.items() if k != "secrets"}
+                    return {k: copy.deepcopy(v) for k, v in cached.items() if k != "secrets"}
                 if "secrets" in cached:
-                    out = {k: (dict(v) if k in ("metadata", "secrets") else v) for k, v in cached.items()}
-                    return out
+                    return copy.deepcopy(cached)
+            read_gen = self._account_cache_gen
             row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if row is None:
             return None
@@ -395,14 +398,16 @@ class SignetStore:
         if include_secrets:
             res["secrets"] = self._box.decrypt_json(row["encrypted_secrets"])
         with self._lock:
-            prev = self._account_cache.get(account_id)
-            if prev is not None and "secrets" in prev and "secrets" not in res:
-                stored = dict(res)
-                stored["secrets"] = prev["secrets"]
-            else:
-                stored = {k: (dict(v) if k in ("metadata", "secrets") else v) for k, v in res.items()}
-            self._account_cache[account_id] = stored
-        return res
+            self._refresh_caches_if_db_changed_locked()
+            if self._account_cache_gen == read_gen:
+                prev = self._account_cache.get(account_id)
+                if prev is not None and "secrets" in prev and "secrets" not in res:
+                    stored = copy.deepcopy(res)
+                    stored["secrets"] = copy.deepcopy(prev["secrets"])
+                else:
+                    stored = copy.deepcopy(res)
+                self._account_cache[account_id] = stored
+        return copy.deepcopy(res)
 
     def list_accounts(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -427,6 +432,7 @@ class SignetStore:
             cur = self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             self._conn.commit()
             self._account_cache.pop(account_id, None)
+            self._account_cache_gen += 1
             return cur.rowcount > 0
 
     # --- Upstreams (integration/instance) ---
@@ -476,6 +482,7 @@ class SignetStore:
             self._settings_cache.clear()
             self._owner_keys_active_cache = None
             self._account_cache.clear()
+            self._account_cache_gen += 1
             self._db_data_version = version
 
     def _load_upstreams_locked(self) -> dict[str, dict[str, Any]]:

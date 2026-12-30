@@ -291,6 +291,12 @@ def _is_interactive_codex_source(
     return norm in ("cli", "vscode", "appserver")
 
 
+_SIGNET_EXECUTE_TOOL_NAMES = (
+    "mcp__agent-signet__signet_execute",
+    "mcp__agent_signet__signet_execute",
+)
+
+
 def _extract_codex_turn(
     path: Path,
     session: str,
@@ -305,7 +311,7 @@ def _extract_codex_turn(
     root: Path | None = None,
     compact_history: bool = True,
 ) -> tuple[list[str], list[dict[str, Any]], str]:
-    expected_names = names if names is not None else ("mcp__agent-signet__signet_execute", "mcp__agent_signet__signet_execute")
+    expected_names = names if names is not None else _SIGNET_EXECUTE_TOOL_NAMES
     expected_args = arguments if arguments is not None else {"code": code}
     history: list[tuple[str, list[dict[str, Any]]]] = []
     current_assistant = ""
@@ -676,14 +682,15 @@ def _verify_codex_subagent_turn(
                     elif (
                         event == "function_call"
                         and data.get("call_id") == call_id
-                        and data.get("name") == "mcp__agent-signet__signet_execute"
+                        and data.get("name") in _SIGNET_EXECUTE_TOOL_NAMES
                         and isinstance(data.get("arguments"), str)
-                        and json.loads(data["arguments"]).get("code") == code
                     ):
-                        pending = data["call_id"]
-                        pending_is_exec = False
-                        pending_cell_id = ""
-                        pending_wait_calls.clear()
+                        actual = json.loads(data["arguments"])
+                        if isinstance(actual, dict) and actual.get("code") == code:
+                            pending = data["call_id"]
+                            pending_is_exec = False
+                            pending_cell_id = ""
+                            pending_wait_calls.clear()
                 elif pending_cell_id and event == "function_call" and data.get("name") == "wait":
                     wait_cid = _wait_cell_id(data.get("arguments"))
                     if wait_cid is None:

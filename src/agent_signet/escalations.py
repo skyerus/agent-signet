@@ -41,13 +41,22 @@ class EscalationManager:
         with self._lock:
             self._waiters[esc_id] = evt
 
-        self._notify_webhook(esc)
-
         try:
+            # Re-check store AFTER registering the waiter so any resolution committed
+            # between create_escalation() and waiter registration never loses a wakeup.
+            current = self._store.get_escalation(esc_id)
+            if current and current["status"] != "pending":
+                return current
+
+            self._notify_webhook(esc)
             evt.wait(timeout=timeout_seconds)
             latest = self._store.get_escalation(esc_id)
             if latest and latest["status"] == "pending":
-                latest = self._store.resolve_escalation(esc_id, "expired", "Timed out waiting for human approval.")
+                expired = self._store.resolve_escalation(esc_id, "expired", "Timed out waiting for human approval.")
+                if expired is not None:
+                    latest = expired
+                else:
+                    latest = self._store.get_escalation(esc_id) or latest
             return latest or esc
         finally:
             with self._lock:

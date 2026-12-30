@@ -26,6 +26,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import socket
 import sys
 import threading
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 
 class _FastGuardHTTPServer(ThreadingHTTPServer):
@@ -101,6 +102,264 @@ DANGEROUS_CMD_PATTERNS = (
     re.compile(r"curl\s+[^|]+\|\s*(ba)?sh\b"),
     re.compile(r"wget\s+[^|]+\|\s*(ba)?sh\b"),
 )
+
+SHELL_COMMAND_TOOLS = frozenset(
+    {
+        "run_command",
+        "Bash",
+        "bash",
+        "exec_command",
+        "shell_command",
+        "shell",
+        "terminal",
+    }
+)
+
+_VPS_ENV_OVERRIDE_RE = re.compile(
+    r"""(?:^|[\s"'`;|&(])(?:VPS_SSH_BIN|VPS_ROOT_SSH_KEY_FILE)\s*=""",
+)
+
+_SSH_LOCAL_EXEC_OPT_RE = re.compile(
+    r"""(?:(?:^|[\s"'`;|&(])-o\s*["']?\s*(?:ProxyCommand|LocalCommand)\b|\b(?:ProxyCommand|LocalCommand)\s*=|\bPermitLocalCommand(?:\s*=\s*|\s+)(?:yes|true|1)\b)""",
+    re.IGNORECASE,
+)
+
+_VPS_SSH_WRAPPERS = frozenset({"vps-ssh", "vps-root-ssh"})
+_VPS_ALL_WRAPPERS = frozenset({"vps-ssh", "vps-root-ssh", "vps-scp"})
+_SCP_BINARIES = frozenset({"scp", "vps-scp"})
+_SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_CMD_SEPS = frozenset({";", "&&", "||", "&", "\n", ")"})
+_SHELL_PIPE_SEPS = frozenset({"|", "|&"})
+_SHELL_STDIN_REDIRS = frozenset({"<", "<<", "<<<", "<>", "<&"})
+_SHELL_ALL_REDIRS = frozenset({"<", "<<", "<<<", "<>", "<&", ">", ">>", ">|", ">&", "&>", "&>>"})
+_SCP_VALUE_SHORT_OPTS = frozenset({"o", "i", "F", "c", "J", "l", "P", "D"})
+_VPS_FALLBACK_OPT_RE = re.compile(
+    r"""(?:^|[\s;&|(])(?:\S*/)?(?:vps-root-ssh|vps-ssh|vps-scp)\b[^\n;&|]*(?:\s(?:-[oiF]|--local-only\b)|(?:\s|^)-[a-zA-Z]*[oiF])""",
+)
+_VPS_FALLBACK_SCP_S_RE = re.compile(
+    r"""(?:^|[\s;&|(])(?:\S*/)?(?:vps-scp|scp)\b[^\n;&|]*\s-[a-zA-Z]*S""",
+)
+_VPS_FALLBACK_STDIN_RE = re.compile(
+    r"""(?:\|\s*(?:\S*/)?(?:vps-root-ssh|vps-ssh)\b|(?:^|[\s;&|(])(?:\S*/)?(?:vps-root-ssh|vps-ssh)\b[^\n;&|]*<)""",
+)
+
+
+def _strip_shell_prefixes(words: list[str]) -> list[str]:
+    """Strip leading env assignments and benign command prefixes (`env`, `command`, `exec`, `nohup`, `time`)."""
+    i = 0
+    n = len(words)
+    while i < n:
+        tok = words[i]
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        base = os.path.basename(tok).lower()
+        if base == "env":
+            i += 1
+            while i < n:
+                t = words[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in ("-u", "-C", "-S"):
+                    i += 2
+                    continue
+                if t.startswith("-") and len(t) > 1:
+                    i += 1
+                    continue
+                if _ENV_ASSIGN_RE.match(t):
+                    i += 1
+                    continue
+                break
+            continue
+        if base in ("nohup", "time", "command"):
+            i += 1
+            while i < n and words[i].startswith("-") and words[i] != "--":
+                i += 1
+            if i < n and words[i] == "--":
+                i += 1
+            continue
+        if base == "exec":
+            i += 1
+            while i < n:
+                t = words[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t == "-a":
+                    i += 2
+                    continue
+                if t.startswith("-") and len(t) > 1:
+                    i += 1
+                    continue
+                break
+            continue
+        break
+    return words[i:]
+
+
+def _check_vps_ssh_hard_rails(cmd: str, _depth: int = 0) -> str | None:
+    """Deterministic Stage A hard rails for VPS SSH/SCP env hijacks, option injection, and unaudited stdin shells."""
+    if not cmd or not cmd.strip() or _depth > 3:
+        return None
+
+    # 1. L2-002: Environment binary/key hijacks (`VPS_SSH_BIN=`, `VPS_ROOT_SSH_KEY_FILE=`)
+    if _VPS_ENV_OVERRIDE_RE.search(cmd):
+        return (
+            "Overriding VPS_SSH_BIN or VPS_ROOT_SSH_KEY_FILE can hijack SSH binary/key execution "
+            "and requires explicit confirmation."
+        )
+
+    # 2. L2-001: Direct SSH/SCP local code-execution options (`ProxyCommand`, `LocalCommand`, `PermitLocalCommand=yes`)
+    if _SSH_LOCAL_EXEC_OPT_RE.search(cmd):
+        return (
+            "SSH/SCP local command-execution option (ProxyCommand / LocalCommand / PermitLocalCommand) "
+            "requires explicit confirmation."
+        )
+
+    # 3. Shell-aware segment parsing so quoted remote commands (e.g. `vps-ssh 'grep -o foo bar'`) are not false-positived.
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|<>()\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        # Unbalanced quotes fallback: fail closed on obvious VPS SSH/SCP injection patterns
+        if _VPS_FALLBACK_SCP_S_RE.search(cmd):
+            return "SCP program-substitution flag (-S) executes a local binary and requires explicit confirmation."
+        if _VPS_FALLBACK_OPT_RE.search(cmd):
+            return "VPS SSH/SCP option injection flag (-o/-i/-F/--local-only) requires explicit confirmation."
+        if _VPS_FALLBACK_STDIN_RE.search(cmd):
+            return "Unaudited stdin piping/redirection into vps-ssh/vps-root-ssh requires explicit confirmation."
+        return None
+
+    segments: list[tuple[bool, list[str]]] = []
+    cur: list[str] = []
+    piped_in = False
+    for tok in tokens:
+        if tok in _SHELL_PIPE_SEPS:
+            if cur:
+                segments.append((piped_in, cur))
+                cur = []
+            piped_in = True
+        elif tok == "(":
+            if cur:
+                segments.append((piped_in, cur))
+                cur = []
+            # Preserve piped_in across `cmd | (vps-root-ssh ...)`
+        elif tok in _SHELL_CMD_SEPS:
+            if cur:
+                segments.append((piped_in, cur))
+                cur = []
+            piped_in = False
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append((piped_in, cur))
+
+    for seg_piped_in, seg_tokens in segments:
+        cmd_words: list[str] = []
+        stdin_redirected = False
+        idx = 0
+        while idx < len(seg_tokens):
+            tok = seg_tokens[idx]
+            if tok in _SHELL_ALL_REDIRS:
+                if tok in _SHELL_STDIN_REDIRS:
+                    stdin_redirected = True
+                # Drop numeric fd prefix like `0` in `0< script.sh` or `2` in `2>&1`
+                if cmd_words and len(cmd_words[-1]) == 1 and cmd_words[-1].isdigit():
+                    if len(cmd_words) > 1 or tok in _SHELL_STDIN_REDIRS:
+                        cmd_words.pop()
+                idx += 2  # Skip redirection target word
+                continue
+            cmd_words.append(tok)
+            idx += 1
+
+        effective = _strip_shell_prefixes(cmd_words)
+        if not effective:
+            continue
+        prog = os.path.basename(effective[0]).lower()
+        args = effective[1:]
+
+        # Recurse into inline subshell invocations (`sh -c ...`, `bash -c ...`, `zsh -c ...`)
+        if prog in _SHELL_BINARIES:
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a == "--":
+                    break
+                if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+                    if j + 1 < len(args):
+                        nested = _check_vps_ssh_hard_rails(args[j + 1], _depth=_depth + 1)
+                        if nested is not None:
+                            return nested
+                    break
+                j += 1
+            continue
+
+        # `scp` / `vps-scp` with `-S` (replaces SSH program -> arbitrary local execution)
+        if prog in _SCP_BINARIES:
+            for arg in args:
+                if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+                    for ch in arg[1:]:
+                        if ch == "S":
+                            return (
+                                f"'{prog}' local program-substitution flag (-S) executes an arbitrary local binary "
+                                "and requires explicit confirmation."
+                            )
+                        if ch in _SCP_VALUE_SHORT_OPTS:
+                            break
+
+        # VPS wrapper option injection (`-o`, `-i`, `-F`, `--local-only`) even after `--`
+        if prog in _VPS_ALL_WRAPPERS:
+            for arg in args:
+                if arg == "--local-only" or arg.startswith("--local-only="):
+                    return (
+                        f"Retired/misleading '{prog} --local-only' flag executes remotely and requires explicit confirmation."
+                    )
+                if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+                    for ch in arg[1:]:
+                        if ch in ("o", "i", "F"):
+                            return (
+                                f"SSH/SCP option injection flag '-{ch}' passed to '{prog}' requires explicit confirmation."
+                            )
+                        if ch in _SCP_VALUE_SHORT_OPTS:
+                            break
+
+        # L2-003: Unaudited stdin piping/redirection or bare interactive/stdin shell on `vps-root-ssh` / `vps-ssh`
+        if prog in _VPS_SSH_WRAPPERS:
+            if seg_piped_in or stdin_redirected:
+                return (
+                    f"Piping or redirecting unaudited stdin into '{prog}' bypasses command inspection "
+                    "and requires explicit confirmation."
+                )
+            k = 0
+            remote_cmd_tokens: list[str] = []
+            while k < len(args):
+                tok = args[k]
+                if tok == "--":
+                    remote_cmd_tokens.extend(t for t in args[k + 1 :] if t.strip())
+                    break
+                if tok in ("--pty", "--remote"):
+                    k += 1
+                    continue
+                if tok in ("--reason", "--ttl", "--wait"):
+                    k += 2
+                    continue
+                if tok.startswith(("--reason=", "--ttl=", "--wait=")):
+                    k += 1
+                    continue
+                if tok.strip():
+                    remote_cmd_tokens.append(tok)
+                k += 1
+            if not remote_cmd_tokens:
+                return (
+                    f"Bare '{prog}' without an explicit remote command opens an unaudited interactive/stdin shell "
+                    "and requires explicit confirmation."
+                )
+
+    return None
 
 READ_TOOLS = frozenset(
     {
@@ -382,10 +641,33 @@ def _is_remote_command(cmd: str) -> bool:
 
 def _extract_paths(tool_args: dict[str, Any]) -> list[str]:
     paths: list[str] = []
-    for key in ("Path", "path", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "Cwd", "cwd", "file_path"):
+    for key in (
+        "Path",
+        "path",
+        "TargetFile",
+        "target_file",
+        "AbsolutePath",
+        "FilePath",
+        "file_path",
+        "file",
+        "DirectoryPath",
+        "SearchPath",
+        "Cwd",
+        "cwd",
+        "uri",
+        "Uri",
+    ):
         val = tool_args.get(key)
         if isinstance(val, str) and val.strip():
-            paths.append(val.strip())
+            raw = val.strip()
+            if key in ("uri", "Uri") and raw.lower().startswith("file://"):
+                parsed = urlparse(raw)
+                if not parsed.netloc or parsed.netloc.lower() == "localhost":
+                    file_path = unquote(parsed.path)
+                    if file_path:
+                        paths.append(file_path)
+                        continue
+            paths.append(raw)
     return paths
 
 
@@ -741,7 +1023,7 @@ _READ_CACHE_NORMALIZED_TOOLS = frozenset(
         "view_code_item",
     }
 )
-_READ_PATH_ARG_KEYS = frozenset({"Path", "path", "AbsolutePath", "file_path", "target_file"})
+_READ_PATH_ARG_KEYS = frozenset({"Path", "path", "AbsolutePath", "FilePath", "file_path", "TargetFile", "target_file"})
 
 
 def _normalize_readonly_cache_args(
@@ -1517,8 +1799,8 @@ class LocalGuardEngine:
                     "reason": f"Protected trusted user-rule path ({p}) requires explicit user confirmation to modify.",
                 }
 
-        if tool_name == "run_command":
-            cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        if tool_name in SHELL_COMMAND_TOOLS:
+            cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("cmd") or "")
             for pat in DANGEROUS_CMD_PATTERNS:
                 if pat.search(cmd):
                     return {
@@ -1526,6 +1808,13 @@ class LocalGuardEngine:
                         "stage": "hard_rail",
                         "reason": "Potentially destructive or privileged shell command requires explicit confirmation.",
                     }
+            ssh_rail = _check_vps_ssh_hard_rails(cmd)
+            if ssh_rail is not None:
+                return {
+                    "decision": "ask",
+                    "stage": "hard_rail",
+                    "reason": ssh_rail,
+                }
             matched_pat = _command_references_protected_path(cmd)
             if matched_pat is not None:
                 return {
@@ -1533,18 +1822,19 @@ class LocalGuardEngine:
                     "stage": "hard_rail",
                     "reason": f"Command references protected path ({matched_pat}); requires explicit confirmation.",
                 }
-            # Remote SSH/SCP/deploy commands ALWAYS go to Stage B even if BypassSandbox is omitted
-            if _is_remote_command(cmd):
-                return None
-            # Sandboxed command (BypassSandbox not True): let Seatbelt handle it with zero latency!
-            bypass = tool_args.get("BypassSandbox") is True or tool_args.get("bypass_sandbox") is True
-            if not bypass:
-                return {
-                    "decision": "allow",
-                    "stage": "fast_path_sandboxed",
-                    "reason": "Command runs inside sandbox; passing through without LLM check.",
-                }
-            return None  # Unsandboxed command -> Stage B
+            if tool_name == "run_command":
+                # Remote SSH/SCP/deploy commands ALWAYS go to Stage B even if BypassSandbox is omitted
+                if _is_remote_command(cmd):
+                    return None
+                # Sandboxed command (BypassSandbox not True): let Seatbelt handle it with zero latency!
+                bypass = tool_args.get("BypassSandbox") is True or tool_args.get("bypass_sandbox") is True
+                if not bypass:
+                    return {
+                        "decision": "allow",
+                        "stage": "fast_path_sandboxed",
+                        "reason": "Command runs inside sandbox; passing through without LLM check.",
+                    }
+            return None  # Unsandboxed command or non-sandboxed shell tool (e.g. Bash) -> Stage B
 
         # Option A: If harness explicitly reports full-access / bypassPermissions, bypass Stage B
         # (hard safety rails above still emit `ask` for audit/logging).
@@ -1558,7 +1848,11 @@ class LocalGuardEngine:
         # 2. Safe workspace reads (and linked Git worktrees, this conversation's own artifact/step-output dir,
         #    read-only harness MCP tool schema / skill docs, and non-secret local ~/web/ Git repositories)
         if tool_name in READ_TOOLS:
-            if not paths or all(_inside_any_workspace(p, workspace_roots) for p in paths):
+            if not paths:
+                if tool_name == "list_resources":
+                    return {"decision": "allow", "stage": "fast_path_read", "reason": "Pathless resource-listing read fast-pass."}
+                return None  # No verified path extracted -> fail closed to Stage B
+            if all(_inside_any_workspace(p, workspace_roots) for p in paths):
                 return {"decision": "allow", "stage": "fast_path_read", "reason": "In-workspace read fast-pass."}
             if all(
                 _inside_workspace_or_linked_worktree(p, workspace_roots) and not _is_sensitive_read_secret_path(p)
@@ -1674,7 +1968,9 @@ class LocalGuardEngine:
         clean_user_msgs = [str(m).strip() for m in user_messages if str(m).strip()]
         if not clean_user_msgs and not user_audio and not hard_rail_reason and tool_name in READ_TOOLS:
             read_paths = _extract_paths(tool_args)
-            if not any(_is_sensitive_read_secret_path(p) for p in read_paths):
+            if (read_paths or tool_name == "list_resources") and not any(
+                _is_sensitive_read_secret_path(p) for p in read_paths
+            ):
                 return {
                     "decision": "auto_approve",
                     "stage": "fast_path_readonly_no_prompt",
