@@ -598,6 +598,71 @@ class TestOAuthOnboarding(unittest.TestCase):
                 fake_google.shutdown()
                 fake_google.server_close()
 
+    def test_x1_013_mobile_overview_includes_judge_reason_ts_and_correct_revoked_polarity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctx = SignetContext(data_dir=Path(tmp_dir))
+            ctx.store.create_agent(agent_id="active-agent", name="Active Agent", grants=[])
+            ctx.store.create_agent(agent_id="revoked-agent", name="Revoked Agent", grants=[])
+            self.assertTrue(ctx.store.revoke_agent("revoked-agent"))
+
+            esc = ctx.store.create_escalation(
+                agent_id="active-agent",
+                tool_uri="mcp:google-gmail/personal:send_email",
+                tool_args={"to": "alex@example.com", "subject": "Launch"},
+                user_summary="Send launch announcement",
+                judge_reason="Recipient alex@example.com requires explicit owner confirmation.",
+            )
+            ctx.store.record_audit(
+                agent_id="active-agent",
+                event_type="evaluate",
+                tool_uri="mcp:google-gmail/personal:send_email",
+                decision="deny",
+                reason="Missing explicit recipient confirmation.",
+                tier="alignment_judge:heuristic",
+                latency_ms=12,
+                tool_args={"to": "alex@example.com"},
+            )
+
+            server = create_server("127.0.0.1", 0, ctx)
+            hub_port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            base_url = f"http://127.0.0.1:{hub_port}"
+            try:
+                st, ov = _admin_req(base_url, ctx.admin_token, "/admin/api/mobile/overview")
+                self.assertEqual(st, 200)
+                self.assertTrue(ov["ok"])
+
+                # 1. Agent active/revoked status polarity matches truth
+                agents_by_id = {a["id"]: a for a in ov["agents"]}
+                self.assertTrue(agents_by_id["active-agent"]["active"])
+                self.assertFalse(agents_by_id["active-agent"]["revoked"])
+                self.assertFalse(agents_by_id["revoked-agent"]["active"])
+                self.assertTrue(agents_by_id["revoked-agent"]["revoked"])
+
+                # 2. Escalation includes judge_reason, reason alias, ts/created_at, user_summary, tool_args
+                self.assertEqual(len(ov["escalations"]), 1)
+                got_esc = ov["escalations"][0]
+                self.assertEqual(got_esc["id"], esc["id"])
+                self.assertEqual(got_esc["judge_reason"], "Recipient alex@example.com requires explicit owner confirmation.")
+                self.assertEqual(got_esc["reason"], got_esc["judge_reason"])
+                self.assertEqual(got_esc["user_summary"], "Send launch announcement")
+                self.assertEqual(got_esc["tool_args"], {"to": "alex@example.com", "subject": "Launch"})
+                self.assertGreater(got_esc["ts"], 0.0)
+                self.assertEqual(got_esc["created_at"], got_esc["ts"])
+
+                # 3. Audit entries include non-zero ts/created_at/timestamp and judge_reason/reason
+                self.assertGreaterEqual(len(ov["audit"]), 1)
+                got_audit = ov["audit"][0]
+                self.assertGreater(got_audit["ts"], 0.0)
+                self.assertEqual(got_audit["created_at"], got_audit["ts"])
+                self.assertEqual(got_audit["timestamp"], got_audit["ts"])
+                self.assertEqual(got_audit["reason"], "Missing explicit recipient confirmation.")
+                self.assertEqual(got_audit["judge_reason"], "Missing explicit recipient confirmation.")
+            finally:
+                server.shutdown()
+                server.server_close()
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -103,7 +103,6 @@ READONLY_BROWSER_ACTIONS = frozenset(
         "status",
         "capture",
         "handoff",
-        "chrome_handoff",
         "request_purchase_approval",
         "execute_approved_purchase",
         "list_pages",
@@ -555,7 +554,7 @@ def is_browser_tool(tool_name: str) -> bool:
     low = (tool_name or "").strip().lower()
     if not low:
         return False
-    if low in ("computer_use", "chrome_input", "chrome_handoff") or low in CUA_DIRECT_TOOLS:
+    if low in ("computer_use", "chrome_input", "request_purchase_approval", "execute_approved_purchase") or low in CUA_DIRECT_TOOLS:
         return True
     if any(
         low.startswith(prefix)
@@ -598,7 +597,7 @@ def _strip_browser_prefix(tool_name: str) -> tuple[str, str]:
             return driver, base
     if l in CUA_DIRECT_TOOLS:
         return "cua_driver", l
-    if l in ("computer_use", "chrome_input", "chrome_handoff"):
+    if l in ("computer_use", "chrome_input", "request_purchase_approval", "execute_approved_purchase"):
         return "hermes_browser", l
     return "browser", low
 
@@ -718,11 +717,9 @@ def normalize_browser_action(tool_name: str, tool_args: dict[str, Any]) -> Brows
     args = tool_args if isinstance(tool_args, dict) else {}
     base_low = base.lower()
 
-    # Hermes / Riptide computer_use / chrome_input / chrome_handoff
+    # Hermes / Riptide computer_use / chrome_input
     if base_low in ("computer_use", "chrome_input"):
         action = str(args.get("action") or base_low).strip().lower()
-    elif base_low == "chrome_handoff":
-        action = "handoff"
     elif base_low == "cua_observe":
         action = "cua_observe"
     elif base_low == "cua_browser":

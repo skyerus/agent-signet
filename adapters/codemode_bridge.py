@@ -540,6 +540,10 @@ MIN_TOUCHID_TIMEOUT = 10.0
 MAX_TOUCHID_TIMEOUT = 600.0
 LONG_RUNNING_PEER_TOOLS = frozenset({"riptide_send_message", "t3_start_thread", "t3_send_message"})
 LONG_RUNNING_PEER_BRIDGE_TIMEOUT = 240.0
+MAX_POLL_CALL_TIMEOUT = 330.0
+LONG_RUNNING_UPSTREAM_POLL_DEFAULTS: dict[tuple[str, str], tuple[float, float]] = {
+    ("instagram", "publish_reel"): (180.0, 120.0),
+}
 MAX_CALL_TIMEOUT = 720.0
 
 
@@ -2252,12 +2256,28 @@ class CodeModeBridge:
         is_async_nowait = isinstance(call_args, dict) and call_args.get("wait") is False
         if integ == "peer" and tool_name in LONG_RUNNING_PEER_TOOLS and not is_async_nowait:
             timeout = max(timeout, LONG_RUNNING_PEER_BRIDGE_TIMEOUT)
-        if isinstance(call_args, dict) and not is_async_nowait:
-            for key in ("timeout_seconds", "wait_timeout_seconds"):
-                val = call_args.get(key)
-                if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
-                    timeout = max(timeout, min(float(val) + 60.0, MAX_CALL_TIMEOUT))
-                    break
+        poll_key = (integ.lower(), tool_name.lower())
+        if not is_async_nowait:
+            if isinstance(call_args, dict):
+                for key in ("timeout_seconds", "wait_timeout_seconds"):
+                    val = call_args.get(key)
+                    if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
+                        timeout = max(timeout, min(float(val) + 60.0, MAX_CALL_TIMEOUT))
+                        break
+                poll_val = call_args.get("poll_timeout_seconds")
+                if not isinstance(poll_val, bool) and isinstance(poll_val, (int, float)) and poll_val > 0:
+                    headroom = (
+                        LONG_RUNNING_UPSTREAM_POLL_DEFAULTS[poll_key][1]
+                        if poll_key in LONG_RUNNING_UPSTREAM_POLL_DEFAULTS
+                        else 60.0
+                    )
+                    timeout = max(timeout, min(float(poll_val) + headroom, MAX_POLL_CALL_TIMEOUT))
+                elif poll_key in LONG_RUNNING_UPSTREAM_POLL_DEFAULTS:
+                    default_poll, headroom = LONG_RUNNING_UPSTREAM_POLL_DEFAULTS[poll_key]
+                    timeout = max(timeout, min(default_poll + headroom, MAX_POLL_CALL_TIMEOUT))
+            elif poll_key in LONG_RUNNING_UPSTREAM_POLL_DEFAULTS:
+                default_poll, headroom = LONG_RUNNING_UPSTREAM_POLL_DEFAULTS[poll_key]
+                timeout = max(timeout, min(default_poll + headroom, MAX_POLL_CALL_TIMEOUT))
         return min(timeout, MAX_CALL_TIMEOUT)
 
     def _execute_nested_call(

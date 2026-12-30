@@ -68,16 +68,25 @@ _READONLY_CUA_TOOLS = frozenset(
 )
 
 
+_READONLY_HERMES_BROWSER_TOOLS = frozenset(
+    {
+        "cua_observe",
+        "request_purchase_approval",
+        "execute_approved_purchase",
+    }
+)
+
+
 def _is_readonly_browser_tool(tool_name: str) -> bool:
     low = (tool_name or "").strip().lower()
-    if low == "cua_observe":
+    if low in _READONLY_HERMES_BROWSER_TOOLS:
         return True
     for prefix in (
         "mcp_riptide_hermes_browser_",
         "mcp__riptide_hermes_browser__",
     ):
         if low.startswith(prefix):
-            return low[len(prefix) :] == "cua_observe"
+            return low[len(prefix) :] in _READONLY_HERMES_BROWSER_TOOLS
     for prefix in (
         "mcp_cua_driver_",
         "mcp__cua_driver__",
@@ -233,10 +242,11 @@ def _is_browser_tool(tool_name: str) -> bool:
     return low in (
         "computer_use",
         "chrome_input",
-        "chrome_handoff",
         "cua_observe",
         "cua_browser",
         "cua_desktop",
+        "request_purchase_approval",
+        "execute_approved_purchase",
     ) or low.startswith(
         (
             "mcp_riptide_hermes_browser_",

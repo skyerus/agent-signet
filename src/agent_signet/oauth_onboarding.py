@@ -993,6 +993,46 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
     owner_keys_active = [k for k in owner_keys_all if k.get("active")]
     cron_mandates = [ctx.format_cron_mandate_for_admin(m) for m in ctx.store.list_cron_mandates()]
 
+    formatted_agents: list[dict[str, Any]] = []
+    for ag in agents:
+        is_active = bool(ag.get("active", True))
+        formatted_agents.append(
+            {
+                **ag,
+                "active": is_active,
+                "revoked": not is_active,
+            }
+        )
+
+    formatted_escalations: list[dict[str, Any]] = []
+    for esc in pending_escs:
+        judge_reason = str(esc.get("judge_reason") or esc.get("reason") or "")
+        esc_ts = float(esc.get("created_at") or esc.get("ts") or 0.0)
+        formatted_escalations.append(
+            {
+                **esc,
+                "judge_reason": judge_reason,
+                "reason": judge_reason,
+                "ts": esc_ts,
+                "created_at": esc_ts,
+            }
+        )
+
+    formatted_audit: list[dict[str, Any]] = []
+    for entry in audit_entries:
+        audit_ts = float(entry.get("ts") or entry.get("created_at") or entry.get("timestamp") or 0.0)
+        audit_reason = str(entry.get("reason") or entry.get("judge_reason") or "")
+        formatted_audit.append(
+            {
+                **entry,
+                "ts": audit_ts,
+                "created_at": audit_ts,
+                "timestamp": audit_ts,
+                "reason": audit_reason,
+                "judge_reason": audit_reason,
+            }
+        )
+
     return {
         "ok": True,
         "health": {
@@ -1003,14 +1043,14 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
             "integrations": len(catalog),
             "accounts": len(accounts),
             "upstreams": len(formatted_upstreams),
-            "agents": len(agents),
-            "pending_escalations": len(pending_escs),
+            "agents": len(formatted_agents),
+            "pending_escalations": len(formatted_escalations),
         },
         "catalog": catalog,
         "providers": oauth_status["providers"],
         "accounts": oauth_status["accounts"],
         "upstreams": formatted_upstreams,
-        "agents": agents,
+        "agents": formatted_agents,
         "cron_mandates": cron_mandates,
         "owner_keys": {
             "owner_policy_lock_active": bool(owner_keys_active),
@@ -1021,8 +1061,8 @@ def build_mobile_overview(ctx: Any, *, detect_providers_fn: Callable[[], list[di
             "judge": jcfg.to_public_dict(),
             "available_providers": detect_providers_fn(),
         },
-        "escalations": pending_escs,
-        "audit": audit_entries,
+        "escalations": formatted_escalations,
+        "audit": formatted_audit,
     }
 
 

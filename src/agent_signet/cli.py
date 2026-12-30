@@ -1382,7 +1382,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         matcher = (
             "call_mcp_tool|mcp_.*|run_command|write_file|edit_file|read_file|write_to_file|replace_file_content|multi_replace_file_content|read_url.*|browser_.*|execute_url.*"
             if guard_url
-            else "call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_riptide_hermes_browser_.*|mcp__riptide_hermes_browser__.*|computer_use|chrome_input|chrome_handoff"
+            else "call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_riptide_hermes_browser_.*|mcp__riptide_hermes_browser__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|computer_use|chrome_input|cua_observe|cua_browser|cua_desktop|request_purchase_approval|execute_approved_purchase"
         )
         hook_entry: dict[str, Any] = {
             "PreToolUse": [

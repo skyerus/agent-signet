@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .crypto import canonical_json, compute_call_fingerprint
+from .ledger import is_short_affirmative_steer
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,39 @@ class ExecutionContextStore:
     def _key(agent_id: str, execution_id: str) -> tuple[str, str]:
         return agent_id, execution_id
 
+    @staticmethod
+    def _cap_messages_and_positions(
+        raw_msgs: list[str],
+        raw_positions: dict[str, int] | None,
+        *,
+        max_msgs: int = 60,
+        anchor_first: int = 4,
+    ) -> tuple[list[str], dict[str, int]]:
+        if len(raw_msgs) > max_msgs:
+            drop = len(raw_msgs) - max_msgs
+            clean = raw_msgs[:anchor_first] + raw_msgs[anchor_first + drop :]
+        else:
+            drop = 0
+            clean = list(raw_msgs)
+        norm_positions: dict[str, int] = {}
+        if isinstance(raw_positions, dict):
+            for k, v in list(raw_positions.items())[:32]:
+                key = str(k or "").strip().lower()
+                if not key or isinstance(v, bool) or not isinstance(v, int):
+                    continue
+                if drop > 0:
+                    if v >= anchor_first + drop:
+                        v = v - drop
+                    elif v >= anchor_first:
+                        v = anchor_first - 1
+                norm_positions[key] = v
+        return clean, norm_positions
+
+    def delete(self, agent_id: str, execution_id: str) -> bool:
+        """Invalidate and remove a cached execution context (e.g. when a turn closes)."""
+        with self._lock:
+            return self._contexts.pop(self._key(agent_id, execution_id), None) is not None
+
     def put(
         self,
         agent_id: str,
@@ -219,39 +253,23 @@ class ExecutionContextStore:
         preceding_assistant_proposal: str = "",
         trusted_user_rules: list[str] | None = None,
         ttl_seconds: float | None = None,
+        merge_if_active: bool = False,
     ) -> bool:
         now = time.monotonic()
         raw_clean = [str(m).strip() for m in user_messages if str(m).strip()]
-        max_msgs = 60
-        anchor_first = 4
-        if len(raw_clean) > max_msgs:
-            drop = len(raw_clean) - max_msgs
-            clean = raw_clean[:anchor_first] + raw_clean[anchor_first + drop :]
-        else:
-            drop = 0
-            clean = raw_clean
-        norm_positions: dict[str, int] = {}
+        conv_id = str(conversation_id or "").strip()
+        inc_images = list(user_images) if user_images else []
+        inc_audio = list(user_audio) if user_audio else []
+        inc_positions: dict[str, int] = {}
         if isinstance(user_audio_positions, dict):
             for k, v in list(user_audio_positions.items())[:32]:
                 key = str(k or "").strip().lower()
-                if not key or isinstance(v, bool) or not isinstance(v, int):
-                    continue
-                if drop > 0:
-                    if v >= anchor_first + drop:
-                        v = v - drop
-                    elif v >= anchor_first:
-                        v = anchor_first - 1
-                norm_positions[key] = v
-        payload: dict[str, Any] = {
-            "user_messages": clean,
-            "conversation_id": str(conversation_id or "").strip(),
-            "user_images": list(user_images) if user_images else [],
-            "user_audio": list(user_audio) if user_audio else [],
-            "user_audio_positions": norm_positions,
-            "pre_resolved_audio_refs": [str(r).strip().lower() for r in (pre_resolved_audio_refs or []) if str(r or "").strip()],
-            "preceding_assistant_proposal": str(preceding_assistant_proposal or "").strip()[:1600],
-            "trusted_user_rules": [str(r).strip() for r in (trusted_user_rules or []) if str(r).strip()],
-        }
+                if key and not isinstance(v, bool) and isinstance(v, int):
+                    inc_positions[key] = v
+        inc_preresolved = [str(r).strip().lower() for r in (pre_resolved_audio_refs or []) if str(r or "").strip()]
+        inc_proposal = str(preceding_assistant_proposal or "").strip()[:1600]
+        inc_rules = [str(r).strip() for r in (trusted_user_rules or []) if str(r).strip()]
+
         with self._lock:
             self._maybe_prune_locked(now)
             key = self._key(agent_id, execution_id)
@@ -261,6 +279,78 @@ class ExecutionContextStore:
                 existing = None
             if execution_id.startswith("call:") and existing is not None:
                 return False
+
+            should_merge = False
+            if existing is not None and execution_id.startswith("turn:"):
+                prev = existing[1]
+                prev_conv = str(prev.get("conversation_id") or "").strip()
+                same_conv = (not conv_id) or (not prev_conv) or (conv_id == prev_conv)
+                if same_conv and (
+                    merge_if_active
+                    or (len(raw_clean) == 1 and is_short_affirmative_steer(raw_clean[0]))
+                ):
+                    should_merge = True
+
+            if should_merge and existing is not None:
+                prev = existing[1]
+                prev_msgs = list(prev.get("user_messages") or [])
+                base_offset = len(prev_msgs)
+                combined_msgs = prev_msgs + raw_clean
+                combined_pos = dict(prev.get("user_audio_positions") or {})
+                for k, v in inc_positions.items():
+                    combined_pos[k] = base_offset + max(0, v)
+                clean, norm_positions = self._cap_messages_and_positions(combined_msgs, combined_pos)
+
+                merged_images = list(prev.get("user_images") or [])
+                seen_imgs = {
+                    (str(i.get("mime_type") or i.get("media_type") or ""), str(i.get("data") or ""))
+                    for i in merged_images
+                    if isinstance(i, dict)
+                }
+                for img in inc_images:
+                    if isinstance(img, dict):
+                        sig = (str(img.get("mime_type") or img.get("media_type") or ""), str(img.get("data") or ""))
+                        if sig not in seen_imgs:
+                            seen_imgs.add(sig)
+                            merged_images.append(img)
+
+                merged_audio = list(prev.get("user_audio") or [])
+                seen_aud = {str(a.get("data") or "") for a in merged_audio if isinstance(a, dict)}
+                for aud in inc_audio:
+                    if isinstance(aud, dict):
+                        d = str(aud.get("data") or "")
+                        if d and d not in seen_aud:
+                            seen_aud.add(d)
+                            merged_audio.append(aud)
+
+                merged_preresolved = list(prev.get("pre_resolved_audio_refs") or [])
+                for ref in inc_preresolved:
+                    if ref not in merged_preresolved:
+                        merged_preresolved.append(ref)
+
+                payload: dict[str, Any] = {
+                    "user_messages": clean,
+                    "conversation_id": conv_id or str(prev.get("conversation_id") or ""),
+                    "user_images": merged_images,
+                    "user_audio": merged_audio,
+                    "user_audio_positions": norm_positions,
+                    "pre_resolved_audio_refs": merged_preresolved,
+                    "preceding_assistant_proposal": inc_proposal or str(prev.get("preceding_assistant_proposal") or ""),
+                    "trusted_user_rules": inc_rules or list(prev.get("trusted_user_rules") or []),
+                }
+            else:
+                clean, norm_positions = self._cap_messages_and_positions(raw_clean, inc_positions)
+                payload = {
+                    "user_messages": clean,
+                    "conversation_id": conv_id,
+                    "user_images": inc_images,
+                    "user_audio": inc_audio,
+                    "user_audio_positions": norm_positions,
+                    "pre_resolved_audio_refs": inc_preresolved,
+                    "preceding_assistant_proposal": inc_proposal,
+                    "trusted_user_rules": inc_rules,
+                }
+
             self._contexts[key] = (now + (ttl_seconds or self._ttl), payload)
             self._contexts.move_to_end(key)
             while len(self._contexts) > self._max_items:

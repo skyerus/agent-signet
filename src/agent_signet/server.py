@@ -2219,9 +2219,16 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                         raw_media.append(h)
 
             raw_prompts = body.get("prompts")
-            is_snapshot = isinstance(raw_prompts, list)
+            raw_snapshot = body.get("snapshot")
+            append_mode = str(body.get("append_mode") or "").strip().lower()
+            if append_mode == "incremental" or raw_snapshot is False:
+                is_snapshot = False
+            elif raw_snapshot is True:
+                is_snapshot = True
+            else:
+                is_snapshot = isinstance(raw_prompts, list)
             texts: list[str] = []
-            if is_snapshot:
+            if isinstance(raw_prompts, list):
                 texts = [str(p).strip() for p in raw_prompts if str(p or "").strip()]
             else:
                 single = str(body.get("text") or body.get("prompt") or "").strip()
@@ -2299,7 +2306,18 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             session_id = str(body.get("session_id") or body.get("conversation_id") or "").strip()
             turn_id = str(body.get("turn_id") or "").strip()
             closed = ctx.ledger.close_turn(agent["id"], session_id, turn_id=turn_id)
-            self._send_json(200, {"ok": True, "session_id": session_id, "closed": closed})
+            cleared_turn_context = False
+            if session_id and (closed or not ctx.ledger.has_open_turn(agent["id"], session_id)):
+                cleared_turn_context = ctx.exec_contexts.delete(agent["id"], f"turn:{session_id}")
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "session_id": session_id,
+                    "closed": bool(closed or cleared_turn_context),
+                    "cleared_turn_context": cleared_turn_context,
+                },
+            )
 
         def _handle_intent_link_subagent(self) -> None:
             """Link a subagent session to its root human session so subagents inherit root intent only."""
@@ -2544,7 +2562,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 if user_audio:
                     ctx.prewarm_audio(user_audio)
                 if not user_messages and conversation_id:
-                    ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
+                    ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=True)
                     if ledger_ctx and ledger_ctx["user_messages"]:
                         user_messages = list(ledger_ctx["user_messages"])
                         conversation_id = ledger_ctx["session_id"]
@@ -2554,6 +2572,10 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 ctx_ttl: float | None = None
                 if isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
                     ctx_ttl = min(float(raw_ttl), 600.0)
+                merge_turn_ctx = (
+                    str(body.get("append_mode") or "").strip().lower() == "incremental"
+                    or body.get("merge") is True
+                )
                 registered = ctx.exec_contexts.put(
                     agent["id"],
                     exec_id,
@@ -2566,6 +2588,7 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     preceding_assistant_proposal=preceding_assistant_proposal,
                     trusted_user_rules=trusted_user_rules,
                     ttl_seconds=ctx_ttl,
+                    merge_if_active=merge_turn_ctx,
                 )
                 if not registered:
                     self._reject_intent(agent["id"], "mcp:signet/codemode:signet_execute",
@@ -2640,39 +2663,69 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             # can omit an earlier prompt or mid-turn correction — while allowing a host-signed
             # non-subagent /v1/evaluate that strictly extends the ledger (e.g. if PreInvocation
             # missed or raced ahead of a newly flushed turn) to append its newer verified turns.
+            # Closed-turn boundary (X1-001): once /v1/intent/close-turn has closed a turn,
+            # never rehydrate the closed turn's prompts onto an unhydrated / non-human turn
+            # (or replay without new extending prompts), and always honor explicit
+            # `require_open_turn` / `turn_open_required` semantics.
+            require_open_turn_flag = bool(body.get("require_open_turn") or body.get("turn_open_required"))
             if proof_nonce and conversation_id and not execution_id.startswith("box:"):
                 ledger_ctx = ctx.ledger.get_session_context(agent["id"], conversation_id, require_open_turn=False)
-                if ledger_ctx and ledger_ctx["user_messages"]:
+                if require_open_turn_flag and (ledger_ctx is None or not ledger_ctx.get("turn_open")):
+                    if ledger_ctx is not None and not ledger_ctx.get("turn_open"):
+                        ledger_closed_turn = True
+                    user_messages = []
+                    user_audio = None
+                    pre_resolved_audio_refs = []
+                    ledger_media_refs = []
+                elif ledger_ctx and ledger_ctx["user_messages"]:
                     ledger_msgs = list(ledger_ctx["user_messages"])
                     conversation_id = ledger_ctx["session_id"]
-                    ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
-                    ledger_positions = dict(ledger_ctx.get("media_ref_positions") or {})
+                    turn_is_open = bool(ledger_ctx.get("turn_open"))
                     if ledger_ctx.get("is_subagent"):
-                        user_messages = ledger_msgs
-                        user_audio_positions = ledger_positions
+                        if not turn_is_open and not user_messages:
+                            ledger_closed_turn = True
+                            user_messages = []
+                            user_audio = None
+                            pre_resolved_audio_refs = []
+                            ledger_media_refs = []
+                        else:
+                            ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
+                            user_messages = ledger_msgs
+                            user_audio_positions = dict(ledger_ctx.get("media_ref_positions") or {})
                     else:
                         matched_map, ext_items = compute_snapshot_alignment(ledger_msgs, user_messages)
-                        if matched_map and ext_items:
-                            merged_msgs = ledger_msgs + [txt for _, txt in ext_items]
-                            idx_map = dict(matched_map)
-                            base_off = len(ledger_msgs)
-                            for ext_offset, (orig_i, _) in enumerate(ext_items):
-                                idx_map[orig_i] = base_off + ext_offset
-                            merged_pos = dict(ledger_positions)
-                            for h, pos in user_audio_positions.items():
-                                if pos in idx_map:
-                                    merged_pos[h] = idx_map[pos]
-                                elif h not in merged_pos:
-                                    merged_pos[h] = max(-1, min(pos, len(merged_msgs) - 1))
-                            user_messages = merged_msgs
-                            user_audio_positions = merged_pos
+                        if not turn_is_open and not (matched_map and ext_items):
+                            # Explicitly closed turn: never rehydrate Turn 1's prompts onto an
+                            # unhydrated turn or stale replay with no new verified human prompt.
+                            ledger_closed_turn = True
+                            user_messages = []
+                            user_audio = None
+                            pre_resolved_audio_refs = []
+                            ledger_media_refs = []
                         else:
-                            merged_pos = dict(ledger_positions)
-                            for h, pos in user_audio_positions.items():
-                                if h not in merged_pos and pos in matched_map:
-                                    merged_pos[h] = matched_map[pos]
-                            user_messages = ledger_msgs
-                            user_audio_positions = merged_pos
+                            ledger_media_refs = list(ledger_ctx.get("media_refs") or [])
+                            ledger_positions = dict(ledger_ctx.get("media_ref_positions") or {})
+                            if matched_map and ext_items:
+                                merged_msgs = ledger_msgs + [txt for _, txt in ext_items]
+                                idx_map = dict(matched_map)
+                                base_off = len(ledger_msgs)
+                                for ext_offset, (orig_i, _) in enumerate(ext_items):
+                                    idx_map[orig_i] = base_off + ext_offset
+                                merged_pos = dict(ledger_positions)
+                                for h, pos in user_audio_positions.items():
+                                    if pos in idx_map:
+                                        merged_pos[h] = idx_map[pos]
+                                    elif h not in merged_pos:
+                                        merged_pos[h] = max(-1, min(pos, len(merged_msgs) - 1))
+                                user_messages = merged_msgs
+                                user_audio_positions = merged_pos
+                            else:
+                                merged_pos = dict(ledger_positions)
+                                for h, pos in user_audio_positions.items():
+                                    if h not in merged_pos and pos in matched_map:
+                                        merged_pos[h] = matched_map[pos]
+                                user_messages = ledger_msgs
+                                user_audio_positions = merged_pos
 
             if ledger_media_refs:
                 merged_audio = list(user_audio or [])

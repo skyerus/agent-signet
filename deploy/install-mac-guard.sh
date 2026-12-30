@@ -138,7 +138,7 @@ hooks["agent-signet-guard"] = {
     ],
     "PreToolUse": [
         {
-            "matcher": "run_command|call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_agent_signet_.*|mcp__agent_signet__.*|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|mcp_cua-driver_.*|mcp__cua-driver__.*|browser_.*|computer_use|chrome_input|chrome_handoff",
+            "matcher": "run_command|call_mcp_tool|mcp_agent-signet_.*|mcp__agent-signet__.*|mcp_agent_signet_.*|mcp__agent_signet__.*|mcp_chrome_devtools_.*|mcp__chrome_devtools__.*|mcp_cua_driver_.*|mcp__cua_driver__.*|mcp_cua-driver_.*|mcp__cua-driver__.*|browser_.*|computer_use|chrome_input|cua_observe|cua_browser|cua_desktop|request_purchase_approval|execute_approved_purchase",
             "hooks": [
                 {
                     "type": "command",

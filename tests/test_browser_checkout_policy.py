@@ -279,6 +279,44 @@ class BrowserLeaseRejectionDiagnosticTests(unittest.TestCase):
         self.assertEqual(verify_batch["stage"], "browser_hard_rail")
         self.assertIn("sensitive control", verify_batch["reason"].lower())
 
+    def test_x1_011_chrome_handoff_removed_and_purchase_tools_fast_passed(self) -> None:
+        from agent_signet.browser import READONLY_BROWSER_ACTIONS, is_browser_tool
+
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import adapters.hermes as hermes_adapter
+        import adapters.pretool_hook as pretool_hook
+
+        # Stale deleted chrome_handoff must be absent from allowlists & tool recognition
+        self.assertNotIn("chrome_handoff", READONLY_BROWSER_ACTIONS)
+        self.assertFalse(is_browser_tool("chrome_handoff"))
+        self.assertFalse(pretool_hook._is_hub_browser_tool("chrome_handoff"))
+        self.assertFalse(pretool_hook._is_readonly_chrome_tool("chrome_handoff"))
+        self.assertFalse(pretool_hook._is_readonly_chrome_tool("mcp__riptide_hermes_browser__chrome_handoff"))
+        self.assertFalse(hermes_adapter._is_browser_tool("chrome_handoff"))
+        self.assertFalse(hermes_adapter._is_readonly_browser_tool("chrome_handoff"))
+        self.assertFalse(hermes_adapter._is_readonly_browser_tool("mcp__riptide_hermes_browser__chrome_handoff"))
+
+        # Live purchase mandate tools are recognized and fast-passed across core & adapters
+        for base in ("request_purchase_approval", "execute_approved_purchase"):
+            self.assertIn(base, READONLY_BROWSER_ACTIONS)
+            for name in (
+                base,
+                f"mcp_riptide_hermes_browser_{base}",
+                f"mcp__riptide_hermes_browser__{base}",
+            ):
+                self.assertTrue(is_browser_tool(name), name)
+                self.assertTrue(pretool_hook._is_hub_browser_tool(name), name)
+                self.assertTrue(pretool_hook._is_readonly_chrome_tool(name), name)
+                self.assertTrue(hermes_adapter._is_browser_tool(name), name)
+                self.assertTrue(hermes_adapter._is_readonly_browser_tool(name), name)
+                # Hermes pre_tool_call returns None (allow fast-pass) without Hub round-trip
+                self.assertIsNone(hermes_adapter.pre_tool_call(tool_name=name, args={}), name)
+
+        # Mutating browser actions remain gated (not fast-passed)
+        self.assertFalse(pretool_hook._is_readonly_chrome_tool("mcp__riptide_hermes_browser__cua_browser"))
+        self.assertFalse(hermes_adapter._is_readonly_browser_tool("mcp__riptide_hermes_browser__cua_browser"))
+
 
 if __name__ == "__main__":
     unittest.main()

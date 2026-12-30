@@ -40,6 +40,11 @@ PEER_RPC_LONG_RUNNING_DEFAULT_TIMEOUT = 210.0  # 180s peer turn default + 30s st
 PEER_RPC_TIMEOUT_HEADROOM = 30.0
 PEER_RPC_MIN_TIMEOUT = 0.1
 PEER_RPC_MAX_TIMEOUT = 660.0
+UPSTREAM_POLL_TIMEOUT_MAX = 330.0
+UPSTREAM_POLL_TIMEOUT_HEADROOM = 30.0
+UPSTREAM_POLL_DEFAULT_TOOLS: dict[tuple[str, str], tuple[float, float]] = {
+    ("instagram", "publish_reel"): (180.0, 120.0),
+}
 PEER_RPC_LONG_RUNNING_TOOLS = frozenset(
     {
         "riptide_send_message",
@@ -101,11 +106,13 @@ def resolve_peer_rpc_timeout(
     is_async_nowait = tool_args.get("wait") is False
 
     arg_timeout: float | None = None
+    arg_is_poll = False
     if method == "tools/call" and not is_async_nowait:
-        for key in ("timeout_seconds", "wait_timeout_seconds", "timeout"):
+        for key in ("timeout_seconds", "wait_timeout_seconds", "poll_timeout_seconds", "timeout"):
             parsed = _parse_positive_timeout(tool_args.get(key))
             if parsed is not None:
                 arg_timeout = parsed
+                arg_is_poll = key == "poll_timeout_seconds"
                 break
 
     if cfg_timeout is not None:
@@ -117,6 +124,8 @@ def resolve_peer_rpc_timeout(
 
     if arg_timeout is not None:
         with_headroom = arg_timeout + PEER_RPC_TIMEOUT_HEADROOM
+        if arg_is_poll:
+            with_headroom = min(with_headroom, UPSTREAM_POLL_TIMEOUT_MAX)
         if cfg_timeout is not None:
             effective = max(base, with_headroom)
         elif tool_name in PEER_RPC_LONG_RUNNING_TOOLS:
@@ -127,6 +136,58 @@ def resolve_peer_rpc_timeout(
         effective = base
 
     return max(PEER_RPC_MIN_TIMEOUT, min(effective, PEER_RPC_MAX_TIMEOUT))
+
+
+def resolve_upstream_call_timeout(
+    cfg: dict[str, Any] | None,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    integration_id: str = "",
+    default_timeout: float | None = None,
+    timeout_override: float | None = None,
+) -> float | None:
+    """
+    Compute upstream RPC timeout for HTTP/stdio tools, honoring `poll_timeout_seconds`
+    and long-running polling tools (such as `instagram:publish_reel`) bounded safely up to 330s.
+    """
+    cfg_map = cfg if isinstance(cfg, dict) else {}
+    base = _parse_positive_timeout(cfg_map.get("timeout"))
+    if base is None:
+        base = _parse_positive_timeout(cfg_map.get("timeout_seconds"))
+    if base is None:
+        base = default_timeout
+
+    if timeout_override is not None:
+        ov = max(0.1, float(timeout_override))
+        return max(0.1, min(base, ov)) if base is not None else ov
+
+    if method != "tools/call":
+        return base
+
+    p = params if isinstance(params, dict) else {}
+    tool_name = str(p.get("name") or "").strip()
+    tool_args = p.get("arguments") if isinstance(p.get("arguments"), dict) else {}
+    if tool_args.get("wait") is False:
+        return base
+
+    integ = str(integration_id or "").strip().lower()
+    tlow = tool_name.lower()
+    poll_val = _parse_positive_timeout(tool_args.get("poll_timeout_seconds"))
+    poll_target: float | None = None
+
+    if (integ, tlow) in UPSTREAM_POLL_DEFAULT_TOOLS:
+        default_poll, headroom = UPSTREAM_POLL_DEFAULT_TOOLS[(integ, tlow)]
+        eff_poll = poll_val if poll_val is not None else default_poll
+        poll_target = min(eff_poll + headroom, UPSTREAM_POLL_TIMEOUT_MAX)
+    elif poll_val is not None:
+        poll_target = min(poll_val + UPSTREAM_POLL_TIMEOUT_HEADROOM, UPSTREAM_POLL_TIMEOUT_MAX)
+
+    if poll_target is None:
+        return base
+    if base is None:
+        return poll_target
+    return max(base, poll_target)
 
 
 @dataclass
@@ -1027,12 +1088,22 @@ class UpstreamManager:
             if upstream.get("integration_id") == "supabase"
             else raw_url
         )
-        timeout = float(cfg.get("timeout", 30))
+        base_timeout = float(cfg.get("timeout", 30))
+        resolved_timeout = resolve_upstream_call_timeout(
+            cfg,
+            method,
+            params,
+            integration_id=str(upstream.get("integration_id") or ""),
+            default_timeout=30.0,
+            timeout_override=timeout_override,
+        )
+        timeout = float(resolved_timeout if resolved_timeout is not None else base_timeout)
         retry_on_timeout = True
         if timeout_override is not None:
-            timeout = max(0.1, min(timeout, float(timeout_override)))
             retry_on_timeout = False
         elif method == "tools/list":
+            retry_on_timeout = False
+        elif timeout > base_timeout:
             retry_on_timeout = False
         headers = {
             "Content-Type": "application/json",
@@ -1111,7 +1182,13 @@ class UpstreamManager:
         effective_timeout = (
             max(0.1, float(timeout_override))
             if timeout_override is not None
-            else (_parse_positive_timeout(cfg.get("timeout")) if cfg.get("timeout") is not None else None)
+            else resolve_upstream_call_timeout(
+                cfg,
+                method,
+                params,
+                integration_id=str(upstream.get("integration_id") or ""),
+                default_timeout=None,
+            )
         )
 
         # Per-upstream lock allows distinct stdio servers to boot & initialize concurrently

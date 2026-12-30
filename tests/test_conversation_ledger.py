@@ -487,6 +487,246 @@ class TestConversationLedgerAndTiers(unittest.TestCase):
             urllib.request.urlopen(req_replay, timeout=5)
         self.assertEqual(ctx_rep.exception.code, 403)
 
+    def test_x1_001_close_turn_invalidates_turn_context_and_blocks_closed_ledger_rehydration(self):
+        conv_id = "acp-sess-x1-001"
+
+        # Turn 1 (verified human): appends to ledger AND registers turn:<conv_id> context (600s TTL)
+        st_app, r_app = self._signed_post(
+            "/v1/intent/append",
+            {"session_id": conv_id, "turn_id": "t1", "text": INTENT, "source": "acp", "harness": "hermes"},
+        )
+        self.assertEqual(st_app, 200)
+        self.assertEqual(r_app["seq"], 1)
+
+        st_reg, r_reg = self._signed_post(
+            "/v1/evaluate",
+            {
+                "tool_name": "mcp__agent-signet__signet_execute",
+                "tool_args": {"code": ""},
+                "execution_id": f"turn:{conv_id}",
+                "conversation_id": conv_id,
+                "user_messages": [INTENT],
+                "ttl_seconds": 600,
+            },
+        )
+        self.assertEqual(st_reg, 200)
+        self.assertEqual(r_reg["decision"], "allow")
+        self.assertEqual(self.ctx.exec_contexts.get("demo", f"turn:{conv_id}"), [INTENT])
+
+        # While Turn 1 is open, nested write with unregistered code hash succeeds via turn:<conv_id>/ledger
+        st_open, r_open = self._signed_post(
+            "/v1/evaluate",
+            {"tool_name": TOOL, "tool_args": ARGS, "execution_id": "code-hash-open", "conversation_id": conv_id},
+        )
+        self.assertEqual(st_open, 200)
+        self.assertEqual(r_open["decision"], "allow")
+
+        # Turn 1 ends -> /v1/intent/close-turn closes ledger AND clears turn:<conv_id> from ExecutionContextStore
+        st_close, r_close = self._signed_post(
+            "/v1/intent/close-turn",
+            {"session_id": conv_id, "turn_id": "t1"},
+        )
+        self.assertEqual(st_close, 200)
+        self.assertTrue(r_close["closed"])
+        self.assertTrue(r_close["cleared_turn_context"])
+        self.assertEqual(self.ctx.exec_contexts.get("demo", f"turn:{conv_id}"), [])
+        self.assertFalse(self.ctx.ledger.has_open_turn("demo", conv_id))
+
+        # Turn 2 (non-human / unhydrated ACP turn reusing same session_id):
+        # Neither turn:<conv_id> nor the 12h closed ledger may authorize writes!
+        with patch.object(self.ctx.judge, "evaluate", side_effect=AssertionError("closed turn must not reach judge")):
+            st_nonhuman, r_nonhuman = self._signed_post(
+                "/v1/evaluate",
+                {"tool_name": TOOL, "tool_args": ARGS, "execution_id": "code-hash-turn2", "conversation_id": conv_id},
+            )
+            self.assertEqual(st_nonhuman, 200)
+            self.assertEqual(r_nonhuman["decision"], "deny")
+            self.assertEqual(r_nonhuman["tier"], "unverified_intent")
+            self.assertIn("closed", r_nonhuman["reason"].lower())
+
+            # Replaying Turn 1's exact messages after close-turn with no new prompt also denies
+            st_replay, r_replay = self._signed_post(
+                "/v1/evaluate",
+                {"tool_name": TOOL, "tool_args": ARGS, "conversation_id": conv_id, "user_messages": [INTENT]},
+            )
+            self.assertEqual(st_replay, 200)
+            self.assertEqual(r_replay["decision"], "deny")
+            self.assertEqual(r_replay["tier"], "unverified_intent")
+            self.assertIn("closed", r_replay["reason"].lower())
+
+            # signet_execute with empty user_messages must NOT rehydrate closed ledger prompts
+            st_reg2, _ = self._signed_post(
+                "/v1/evaluate",
+                {
+                    "tool_name": "mcp__agent-signet__signet_execute",
+                    "tool_args": {"code": CODE},
+                    "execution_id": f"turn:{conv_id}",
+                    "conversation_id": conv_id,
+                    "user_messages": [],
+                },
+            )
+            self.assertEqual(st_reg2, 200)
+            self.assertEqual(self.ctx.exec_contexts.get("demo", f"turn:{conv_id}"), [])
+
+        # Turn 2 genuine human prompt re-opens the ledger cleanly
+        st_reopen, r_reopen = self._signed_post(
+            "/v1/intent/append",
+            {"session_id": conv_id, "turn_id": "t2", "text": "Yes, send it now.", "source": "acp", "harness": "hermes"},
+        )
+        self.assertEqual(st_reopen, 200)
+        self.assertEqual(r_reopen["appended"], 1)
+        self._signed_post(
+            "/v1/evaluate",
+            {
+                "tool_name": "mcp__agent-signet__signet_execute",
+                "tool_args": {"code": ""},
+                "execution_id": f"turn:{conv_id}",
+                "conversation_id": conv_id,
+                "user_messages": [INTENT, "Yes, send it now."],
+            },
+        )
+        # Delayed close-turn for stale turn_id="t1" must NOT close active t2 or wipe turn:<conv_id>
+        st_stale, r_stale = self._signed_post(
+            "/v1/intent/close-turn",
+            {"session_id": conv_id, "turn_id": "t1"},
+        )
+        self.assertEqual(st_stale, 200)
+        self.assertFalse(r_stale["closed"])
+        self.assertFalse(r_stale["cleared_turn_context"])
+        self.assertTrue(self.ctx.ledger.has_open_turn("demo", conv_id))
+        self.assertEqual(self.ctx.exec_contexts.get("demo", f"turn:{conv_id}"), [INTENT, "Yes, send it now."])
+
+        st_t2, r_t2 = self._signed_post(
+            "/v1/evaluate",
+            {"tool_name": TOOL, "tool_args": ARGS, "execution_id": "code-hash-t2-ok", "conversation_id": conv_id},
+        )
+        self.assertEqual(st_t2, 200)
+        self.assertEqual(r_t2["decision"], "allow")
+
+        # Explicit require_open_turn / turn_open_required blocks after closing t2 even with extending prompt
+        self._signed_post("/v1/intent/close-turn", {"session_id": conv_id, "turn_id": "t2"})
+        st_req_open, r_req_open = self._signed_post(
+            "/v1/evaluate",
+            {
+                "tool_name": TOOL,
+                "tool_args": ARGS,
+                "conversation_id": conv_id,
+                "user_messages": [INTENT, "Yes, send it now.", "Another prompt"],
+                "require_open_turn": True,
+            },
+        )
+        self.assertEqual(st_req_open, 200)
+        self.assertEqual(r_req_open["decision"], "deny")
+        self.assertIn("closed", r_req_open["reason"].lower())
+
+    def test_x1_001_close_turn_clears_turn_only_exec_context_without_ledger(self):
+        conv_id = "turn-only-sess"
+        self._signed_post(
+            "/v1/evaluate",
+            {
+                "tool_name": "mcp__agent-signet__signet_execute",
+                "tool_args": {"code": ""},
+                "execution_id": f"turn:{conv_id}",
+                "conversation_id": conv_id,
+                "user_messages": [INTENT],
+                "ttl_seconds": 600,
+            },
+        )
+        self.assertEqual(self.ctx.exec_contexts.get("demo", f"turn:{conv_id}"), [INTENT])
+
+        st_close, r_close = self._signed_post("/v1/intent/close-turn", {"session_id": conv_id})
+        self.assertEqual(st_close, 200)
+        self.assertTrue(r_close["closed"])
+        self.assertTrue(r_close["cleared_turn_context"])
+        self.assertEqual(self.ctx.exec_contexts.get("demo", f"turn:{conv_id}"), [])
+
+        st_after, r_after = self._signed_post(
+            "/v1/evaluate",
+            {"tool_name": TOOL, "tool_args": ARGS, "execution_id": "after-close-hash", "conversation_id": conv_id},
+        )
+        self.assertEqual(st_after, 200)
+        self.assertEqual(r_after["decision"], "deny")
+        self.assertEqual(r_after["tier"], "unverified_intent")
+
+    def test_x1_009_short_affirmative_midturn_steers_appended_and_preserve_proposal_and_media(self):
+        from agent_signet.ledger import compute_snapshot_alignment
+
+        # 1. Direct alignment unit checks: repeated short affirmatives are NOT dropped
+        self.assertEqual(compute_snapshot_alignment(("ok", "send email"), ["ok"]), ({}, [(0, "ok")]))
+        self.assertEqual(compute_snapshot_alignment(("send email", "yes"), ["yes"]), ({}, [(0, "yes")]))
+        self.assertEqual(compute_snapshot_alignment(("do it", "draft"), ["do it"]), ({}, [(0, "do it")]))
+        self.assertEqual(compute_snapshot_alignment(("yes",), ["Yes!"]), ({}, [(0, "Yes!")]))
+
+        # Omitted-suffix replays of substantive prompts or multi-turn prefixes remain blocked
+        self.assertEqual(compute_snapshot_alignment((INTENT, "Actually stop, do NOT send"), [INTENT]), ({0: 0}, []))
+        self.assertEqual(compute_snapshot_alignment(("ok", INTENT, "Actually stop"), ["ok", INTENT]), ({0: 0, 1: 1}, []))
+
+        # 2. End-to-end Hub ledger + turn:<conv_id> steer preserving proposal & media
+        conv_id = "steer-sess-x1-009"
+        img = {"mime_type": "image/png", "data": "ZmFrZS1wbmctZGF0YQ=="}
+        proposal = "Confirm sending email to alex@example.com with subject 'Hi'?"
+        st1, r1 = self._signed_post(
+            "/v1/intent/append",
+            {"session_id": conv_id, "turn_id": "t1", "prompts": ["ok", INTENT], "source": "acp", "harness": "hermes"},
+        )
+        self.assertEqual(st1, 200)
+        self.assertEqual(r1["appended"], 2)
+
+        st_reg, _ = self._signed_post(
+            "/v1/evaluate",
+            {
+                "tool_name": "mcp__agent-signet__signet_execute",
+                "tool_args": {"code": ""},
+                "execution_id": f"turn:{conv_id}",
+                "conversation_id": conv_id,
+                "user_messages": ["ok", INTENT],
+                "user_images": [img],
+                "preceding_assistant_proposal": proposal,
+                "trusted_user_rules": ["Always confirm recipient before sending."],
+                "ttl_seconds": 600,
+            },
+        )
+        self.assertEqual(st_reg, 200)
+
+        # Mid-turn steer arrives as prompts=["ok"] (matching existing[0]) and updates turn:<conv_id> with empty proposal/media
+        st_steer, r_steer = self._signed_post(
+            "/v1/intent/append",
+            {"session_id": conv_id, "prompts": ["ok"], "source": "acp", "harness": "hermes"},
+        )
+        self.assertEqual(st_steer, 200)
+        self.assertEqual(r_steer["appended"], 1)
+        snap = self.ctx.ledger.get_session_context("demo", conv_id, require_open_turn=True)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap["user_messages"], ["ok", INTENT, "ok"])
+
+        st_reg_steer, _ = self._signed_post(
+            "/v1/evaluate",
+            {
+                "tool_name": "mcp__agent-signet__signet_execute",
+                "tool_args": {"code": ""},
+                "execution_id": f"turn:{conv_id}",
+                "conversation_id": conv_id,
+                "user_messages": ["ok"],
+                "preceding_assistant_proposal": "",
+                "ttl_seconds": 600,
+            },
+        )
+        self.assertEqual(st_reg_steer, 200)
+        ctx_after = self.ctx.exec_contexts.get_context("demo", f"turn:{conv_id}")
+        self.assertEqual(ctx_after["user_messages"], ["ok", INTENT, "ok"])
+        self.assertEqual(ctx_after["preceding_assistant_proposal"], proposal)
+        self.assertEqual(ctx_after["user_images"], [img])
+        self.assertEqual(ctx_after["trusted_user_rules"], ["Always confirm recipient before sending."])
+
+        # Explicit snapshot=False / append_mode="incremental" appends even repeated non-short text
+        st_inc, r_inc = self._signed_post(
+            "/v1/intent/append",
+            {"session_id": conv_id, "prompts": [INTENT], "snapshot": False, "source": "acp"},
+        )
+        self.assertEqual(st_inc, 200)
+        self.assertEqual(r_inc["appended"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
