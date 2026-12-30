@@ -11,13 +11,17 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    scrub_secrets,
+    serve_mcp_stdio,
+    validate_header_value,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
 
@@ -37,9 +41,7 @@ def _rw(name: str, description: str, properties: dict[str, Any] | None = None, r
     schema: dict[str, Any] = {"type": "object", "properties": properties or {}}
     if required:
         schema["required"] = required
-    ann: dict[str, Any] = {"readOnlyHint": False}
-    if destructive:
-        ann["destructiveHint"] = True
+    ann: dict[str, Any] = {"readOnlyHint": False, "destructiveHint": bool(destructive)}
     return {"name": name, "description": description, "annotations": ann, "inputSchema": schema}
 
 
@@ -157,15 +159,15 @@ TOOLS: list[dict[str, Any]] = [
     _rw("create_invoice", "Create a new FreeAgent invoice (`invoice` payload).", {"invoice": {"type": "object"}}, ["invoice"]),
     _rw("update_invoice", "Update an existing FreeAgent invoice by ID or URL.", {**_ID_PROP, "invoice": {"type": "object"}}, ["id", "invoice"]),
     _rw("delete_invoice", "Delete a FreeAgent invoice by ID or URL.", _ID_PROP, ["id"], destructive=True),
-    _rw("send_invoice_email", "Email an invoice via FreeAgent (`invoice.email` payload).", {**_ID_PROP, "email": {"type": "object"}}, ["id", "email"]),
-    _rw("transition_invoice_status", "Transition an invoice status (mark_as_sent, mark_as_draft, mark_as_cancelled, mark_as_scheduled).", {**_ID_PROP, "transition": {"type": "string", "enum": ["mark_as_sent", "mark_as_draft", "mark_as_cancelled", "mark_as_scheduled"]}}, ["id", "transition"]),
+    _rw("send_invoice_email", "Email an invoice via FreeAgent (`invoice.email` payload).", {**_ID_PROP, "email": {"type": "object"}}, ["id", "email"], destructive=True),
+    _rw("transition_invoice_status", "Transition an invoice status (mark_as_sent, mark_as_draft, mark_as_cancelled, mark_as_scheduled).", {**_ID_PROP, "transition": {"type": "string", "enum": ["mark_as_sent", "mark_as_draft", "mark_as_cancelled", "mark_as_scheduled"]}}, ["id", "transition"], destructive=True),
     _rw("create_credit_note", "Create a new sales credit note.", {"credit_note": {"type": "object"}}, ["credit_note"]),
     _rw("update_credit_note", "Update an existing sales credit note by ID or URL.", {**_ID_PROP, "credit_note": {"type": "object"}}, ["id", "credit_note"]),
     _rw("delete_credit_note", "Delete a sales credit note by ID or URL.", _ID_PROP, ["id"], destructive=True),
     _rw("create_estimate", "Create a new estimate/quote.", {"estimate": {"type": "object"}}, ["estimate"]),
     _rw("update_estimate", "Update an existing estimate by ID or URL.", {**_ID_PROP, "estimate": {"type": "object"}}, ["id", "estimate"]),
     _rw("delete_estimate", "Delete an estimate by ID or URL.", _ID_PROP, ["id"], destructive=True),
-    _rw("send_estimate_email", "Email an estimate via FreeAgent.", {**_ID_PROP, "email": {"type": "object"}}, ["id", "email"]),
+    _rw("send_estimate_email", "Email an estimate via FreeAgent.", {**_ID_PROP, "email": {"type": "object"}}, ["id", "email"], destructive=True),
     _rw("create_bill", "Create a new supplier bill.", {"bill": {"type": "object"}}, ["bill"]),
     _rw("update_bill", "Update an existing supplier bill by ID or URL.", {**_ID_PROP, "bill": {"type": "object"}}, ["id", "bill"]),
     _rw("delete_bill", "Delete a supplier bill by ID or URL.", _ID_PROP, ["id"], destructive=True),
@@ -195,7 +197,7 @@ TOOLS: list[dict[str, Any]] = [
     _rw("update_note", "Update an existing note by ID or URL.", {**_ID_PROP, "note": {"type": "object"}}, ["id", "note"]),
     _rw("delete_note", "Delete a note by ID or URL.", _ID_PROP, ["id"], destructive=True),
     _rw("delete_attachment", "Delete an attachment by ID or URL.", _ID_PROP, ["id"], destructive=True),
-    _rw("api_mutate", "Perform a write/mutating FreeAgent v2 API request (POST, PUT, DELETE) on any relative path (e.g. /invoices, /expenses, /bank_transaction_explanations).", {"method": {"type": "string", "enum": ["POST", "PUT", "DELETE"]}, "path": {"type": "string"}, "query": {"type": "object"}, "body": {"type": "object"}, "api_version": {"type": "string"}}, ["method", "path"]),
+    _rw("api_mutate", "Perform a write/mutating FreeAgent v2 API request (POST, PUT, DELETE) on any relative path (e.g. /invoices, /expenses, /bank_transaction_explanations).", {"method": {"type": "string", "enum": ["POST", "PUT", "DELETE"]}, "path": {"type": "string"}, "query": {"type": "object"}, "body": {"type": "object"}, "api_version": {"type": "string"}}, ["method", "path"], destructive=True),
 ]
 
 
@@ -204,16 +206,19 @@ def _extract_id(value: Any, field_name: str = "id") -> str:
     m = FREEAGENT_RESOURCE_URL_RE.match(raw)
     if m:
         raw = m.group(1)
-    if not raw or not SAFE_SEGMENT_RE.match(raw) or raw in (".", ".."):
+    if not raw or not SAFE_SEGMENT_RE.match(raw):
         raise ValueError(f"Invalid FreeAgent {field_name}: {value!r}")
-    return raw
+    return validate_id(raw, field_name)
 
 
 def _normalize_path(path: Any) -> str:
     raw = str(path or "").strip()
     if not raw:
         raise ValueError("FreeAgent API path is required.")
-    if "://" in raw or raw.startswith("//") or any(ch in raw for ch in ("\r", "\n", "\t", " ")):
+    if "://" in raw or raw.startswith("//") or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        raise ValueError(f"Invalid FreeAgent API path: {raw!r}")
+    low = raw.lower()
+    if "%2e" in low or "%2f" in low or "%5c" in low or "\\" in raw:
         raise ValueError(f"Invalid FreeAgent API path: {raw!r}")
     if not raw.startswith("/"):
         raw = "/" + raw
@@ -221,7 +226,7 @@ def _normalize_path(path: Any) -> str:
     if parsed.scheme or parsed.netloc:
         raise ValueError(f"Invalid FreeAgent API path: {raw!r}")
     parts = [p for p in parsed.path.split("/") if p]
-    if any(p in (".", "..") for p in parts):
+    if any(p in (".", "..") or ".." in p for p in parts):
         raise ValueError(f"Path traversal not allowed in FreeAgent API path: {raw!r}")
     return raw
 
@@ -256,7 +261,7 @@ def _fa_request(
         "User-Agent": "Agent-Signet-FreeAgent-MCP/0.2",
     }
     if api_version and str(api_version).strip():
-        headers["X-Api-Version"] = str(api_version).strip()
+        headers["X-Api-Version"] = validate_header_value(api_version, "api_version")
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -586,34 +591,21 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"isError": True, "content": [{"type": "text", "text": f"Unknown FreeAgent tool: {name}"}]}
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=True)}]}
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:400]
+        tok = os.environ.get("access_token", "").strip()
+        detail = scrub_secrets(exc.read().decode("utf-8", errors="replace")[:400], extra_secrets=[tok] if tok else ())
         return {"isError": True, "content": [{"type": "text", "text": f"FreeAgent HTTP {exc.code}: {detail}"}]}
     except Exception as exc:
-        return {"isError": True, "content": [{"type": "text", "text": f"FreeAgent error: {exc}"}]}
+        tok = os.environ.get("access_token", "").strip()
+        return {"isError": True, "content": [{"type": "text", "text": f"FreeAgent error: {scrub_secrets(str(exc), extra_secrets=[tok] if tok else ())}"}]}
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "signet-freeagent", "version": "0.2.0"}}
-        elif method == "tools/list":
-            res = {"tools": TOOLS}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {})
-        else:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n")
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-freeagent",
+        server_version="0.2.0",
+        tools=TOOLS,
+        call_handler=_handle_call,
+    )
 
 
 if __name__ == "__main__":

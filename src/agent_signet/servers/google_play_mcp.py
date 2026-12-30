@@ -48,16 +48,21 @@ import os
 import platform
 import re
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    resolve_safe_upload_path,
+    scrub_secrets,
+    serve_mcp_stdio,
+    validate_https_url,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
 
@@ -296,7 +301,7 @@ TOOLS: list[dict[str, Any]] = [
             "If the signed .aab lives on a remote laptop/workstation rather than the Hub host, use "
             "create_bundle_upload_session + curl PUT + commit_bundle_edit instead."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -340,7 +345,7 @@ TOOLS: list[dict[str, Any]] = [
             "upload_url on https://androidpublisher.googleapis.com/upload/androidpublisher/v3/... so the agent can "
             "stream the local .aab directly via curl PUT with zero credentials, then finalize with commit_bundle_edit."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -359,7 +364,7 @@ TOOLS: list[dict[str, Any]] = [
             "Assign an uploaded bundle inside an open Google Play edit (from create_bundle_upload_session) to a track "
             "and commit the edit."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -401,7 +406,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "assign_track_release",
         "description": "Create or update a release on a Google Play track for existing uploaded versionCodes.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -443,7 +448,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "update_testers",
         "description": "Update tester Google Groups for a Google Play testing track (internal, alpha, beta).",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -472,7 +477,7 @@ TOOLS: list[dict[str, Any]] = [
             "Create/update a Play subscription (listings, basePlans). Use convert_region_prices for regional currencies "
             "(AR->USD) and matching regions_version (default 2022/02)."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -502,7 +507,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "activate_base_plan",
         "description": "Activate a draft or inactive subscription base plan so it becomes purchasable.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -517,7 +522,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "deactivate_base_plan",
         "description": "Deactivate an active subscription base plan so new users cannot purchase it.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -535,7 +540,7 @@ TOOLS: list[dict[str, Any]] = [
             "Create/update a subscription offer (1-2 phases: trial, relativeDiscount, or price < pro-rata base plan; "
             "AR->USD). Regional currencies must match Google Play requirements."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -570,7 +575,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "activate_subscription_offer",
         "description": "Activate a draft or inactive subscription offer.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -586,7 +591,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "deactivate_subscription_offer",
         "description": "Deactivate an active subscription offer.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -602,7 +607,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "acknowledge_subscription_purchase",
         "description": "Acknowledge a Google Play subscription purchase token via purchases.subscriptions.acknowledge.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -619,7 +624,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Update Play app details (language, contact email/phone/website); omits changesNotSentForReview unless required."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -647,7 +652,7 @@ TOOLS: list[dict[str, Any]] = [
             "Create or update a localized Google Play store listing (title, shortDescription, fullDescription, video); "
             "omits changesNotSentForReview unless required."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -677,29 +682,21 @@ def _b64url(data: bytes) -> str:
 
 
 def _scrub(text: str, secrets: list[str] | None = None) -> str:
-    out = text
-    for sec in secrets or []:
-        if sec and len(sec) >= 6 and sec in out:
-            out = out.replace(sec, "[REDACTED]")
-    out = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", out, flags=re.IGNORECASE)
-    out = re.sub(r"(\"private_key\"\s*:\s*\")[^\"]+(\")", r"\1[REDACTED]\2", out)
-    out = re.sub(r"(\"access_token\"\s*:\s*\")[^\"]+(\")", r"\1[REDACTED]\2", out)
-    out = re.sub(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----)", r"\1[REDACTED]\2", out)
-    return out
+    return scrub_secrets(text, extra_secrets=secrets or ())
 
 
 def _validate_package_name(raw: Any) -> str:
     pkg = str(raw or "").strip()
     if not pkg or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", pkg):
         raise ValueError("Invalid package_name: expected Android applicationId such as com.rack.android.")
-    return pkg
+    return validate_id(pkg, "package_name")
 
 
 def _validate_id(raw: Any, field: str, allow_dash: bool = False) -> str:
-    val = str(raw or "").strip()
+    val = validate_id(raw, field, allow_dash=allow_dash)
     if allow_dash and val == "-":
         return val
-    if not val or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", val):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", val):
         raise ValueError(f"Invalid {field}.")
     return val
 
@@ -1187,9 +1184,10 @@ def _exchange_service_account_token(sa: dict[str, Any]) -> str:
     client_email = str(sa.get("client_email") or "").strip()
     private_key = str(sa.get("private_key") or "").strip()
     token_uri = str(sa.get("token_uri") or DEFAULT_TOKEN_URI).strip()
-    parsed_uri = urllib.parse.urlparse(token_uri)
-    if parsed_uri.scheme != "https" or not (parsed_uri.hostname or "").endswith(".googleapis.com"):
-        raise RuntimeError("Service account token_uri must be an https://*.googleapis.com URL.")
+    try:
+        token_uri = validate_https_url(token_uri, "token_uri", allow_hosts=(".googleapis.com",))
+    except ValueError as exc:
+        raise RuntimeError("Service account token_uri must be an https://*.googleapis.com URL.") from exc
 
     fingerprint = f"{client_email}:{token_uri}"
     now = time.time()
@@ -1261,11 +1259,13 @@ def _resolve_bearer_token() -> tuple[str, list[str]]:
 def _validate_play_upload_url(url: str) -> str:
     s = str(url or "").strip()
     parsed = urllib.parse.urlparse(s)
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname not in ALLOWED_UPLOAD_HOSTS
-        or not parsed.path.startswith("/upload/androidpublisher/v3/")
-    ):
+    try:
+        validate_https_url(s, "upload_url", allow_hosts=ALLOWED_UPLOAD_HOSTS)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Unexpected Google Play upload Location URL host/path: {parsed.scheme}://{parsed.netloc}{parsed.path}"
+        ) from exc
+    if not parsed.path.startswith("/upload/androidpublisher/v3/"):
         raise RuntimeError(
             f"Unexpected Google Play upload Location URL host/path: {parsed.scheme}://{parsed.netloc}{parsed.path}"
         )
@@ -1674,6 +1674,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             purchase_token = str(args.get("purchase_token") or "").strip()
             if not purchase_token:
                 raise ValueError("purchase_token is required.")
+            purchase_token = validate_id(purchase_token, "purchase_token")
             secrets.append(purchase_token)
             data = _api_request(
                 "GET",
@@ -1692,7 +1693,11 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             aab_path_raw = str(args.get("aab_path") or "").strip()
             if not aab_path_raw:
                 raise ValueError("aab_path is required.")
-            aab_path = Path(aab_path_raw).expanduser().resolve()
+            aab_path = resolve_safe_upload_path(
+                aab_path_raw,
+                allowed_exts=(".aab",),
+                must_exist=False,
+            )
             if not aab_path.is_file() or aab_path.suffix.lower() != ".aab":
                 parent = aab_path.parent
                 if parent.is_dir():
@@ -2019,6 +2024,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             purchase_token = str(args.get("purchase_token") or "").strip()
             if not purchase_token:
                 raise ValueError("purchase_token is required.")
+            purchase_token = validate_id(purchase_token, "purchase_token")
             secrets.append(purchase_token)
             body = {"developerPayload": str(args["developer_payload"])} if args.get("developer_payload") else {}
             data = _api_request(
@@ -2115,33 +2121,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "signet-google-play", "version": "0.1.0"},
-            }
-        elif method == "tools/list":
-            res = {"tools": TOOLS}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {})
-        else:
-            sys.stdout.write(
-                json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n"
-            )
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-google-play",
+        server_version="0.1.0",
+        tools=TOOLS,
+        call_handler=_handle_call,
+    )
 
 
 if __name__ == "__main__":

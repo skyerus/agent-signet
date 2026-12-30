@@ -41,12 +41,18 @@ import hashlib
 import json
 import os
 import re
-import sys
 import urllib.error
 import urllib.parse
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    scrub_secrets,
+    serve_mcp_stdio,
+    validate_header_value,
+    validate_https_url,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=6, idle_ttl_seconds=60.0)
 
@@ -389,7 +395,7 @@ TOOLS: list[dict[str, Any]] = [
             "(`curl -sS -X PUT -H 'Content-Type: video/mp4' --upload-file <path> <upload_url>`) without exposing OAuth tokens. "
             "When `publish_at` is set, privacy_status is automatically set to 'private' as required by YouTube scheduling."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -444,7 +450,7 @@ TOOLS: list[dict[str, Any]] = [
             "Start a credential-free resumable upload session to set a custom JPEG or PNG thumbnail "
             "on an existing YouTube video via thumbnails.set."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -461,7 +467,7 @@ TOOLS: list[dict[str, Any]] = [
             "Safely update metadata and/or privacy/schedule settings on an existing YouTube video. "
             "Fetches the current snippet and status first and merges only the fields you provide so unspecified fields are preserved."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -485,7 +491,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_comment",
         "description": "Post a top-level comment on a YouTube video or Short via commentThreads.insert.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -498,7 +504,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "reply_to_comment",
         "description": "Post a reply under an existing YouTube top-level comment thread via comments.insert.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -530,7 +536,7 @@ TOOLS: list[dict[str, Any]] = [
             "Returns upload_url on https://www.googleapis.com/upload/youtube/v3/... so the agent can stream the local "
             "caption/subtitle file directly via curl PUT with zero OAuth credentials exposed."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -603,16 +609,12 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def _scrub(text: str, secrets: list[str]) -> str:
-    out = str(text)
-    for sec in secrets:
-        if sec and len(sec) >= 6:
-            out = out.replace(sec, "[REDACTED]")
-    return out
+    return scrub_secrets(text, extra_secrets=secrets)
 
 
 def _validate_id(val: Any, label: str) -> str:
-    s = str(val or "").strip()
-    if not s or not _ID_RE.fullmatch(s):
+    s = validate_id(val, label)
+    if not _ID_RE.fullmatch(s):
         raise ValueError(f"Invalid {label}: expected non-empty alphanumeric/._- identifier.")
     return s
 
@@ -634,11 +636,13 @@ def _validate_iso_ts(val: Any, label: str) -> str:
 def _validate_youtube_upload_url(url: str) -> str:
     s = str(url or "").strip()
     parsed = urllib.parse.urlparse(s)
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname not in ALLOWED_UPLOAD_HOSTS
-        or not parsed.path.startswith("/upload/youtube/v3/")
-    ):
+    try:
+        validate_https_url(s, "upload_url", allow_hosts=ALLOWED_UPLOAD_HOSTS)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Unexpected YouTube upload Location URL host/path: {parsed.scheme}://{parsed.netloc}{parsed.path}"
+        ) from exc
+    if not parsed.path.startswith("/upload/youtube/v3/"):
         raise RuntimeError(f"Unexpected YouTube upload Location URL host/path: {parsed.scheme}://{parsed.netloc}{parsed.path}")
     return s
 
@@ -698,9 +702,7 @@ def _api_request(
     extra_headers: dict[str, str] | None = None,
     timeout: float = 45.0,
 ) -> tuple[int, dict[str, str], Any]:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_API_HOSTS:
-        raise ValueError(f"Refused request to non-YouTube Google API host: {parsed.netloc}")
+    url = validate_https_url(url, "url", allow_hosts=ALLOWED_API_HOSTS)
 
     full_url = url
     if query:
@@ -1262,8 +1264,8 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("privacy_status must be 'private', 'unlisted', or 'public'.")
             effective_privacy = "private" if publish_at else raw_privacy
 
-            mime_type = str(args.get("mime_type") or "video/mp4").strip()
-            if not mime_type or "/" not in mime_type or any(c in mime_type for c in ("\r", "\n", " ")):
+            mime_type = validate_header_value(args.get("mime_type") or "video/mp4", "mime_type")
+            if "/" not in mime_type or any(c.isspace() for c in mime_type):
                 raise ValueError("Invalid mime_type.")
 
             snippet: dict[str, Any] = {
@@ -1513,8 +1515,8 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if len(track_name) > 150:
                 raise ValueError("name must be 150 characters or fewer.")
             is_draft = bool(args.get("is_draft", False))
-            mime_type = str(args.get("mime_type") or "application/octet-stream").strip()
-            if not mime_type or "/" not in mime_type or any(c in mime_type for c in ("\r", "\n", " ")):
+            mime_type = validate_header_value(args.get("mime_type") or "application/octet-stream", "mime_type")
+            if "/" not in mime_type or any(c.isspace() for c in mime_type):
                 raise ValueError("Invalid mime_type.")
 
             q: dict[str, Any] = {"uploadType": "resumable", "part": "snippet"}
@@ -1591,33 +1593,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "signet-youtube", "version": "0.1.0"},
-            }
-        elif method == "tools/list":
-            res = {"tools": TOOLS}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {})
-        else:
-            sys.stdout.write(
-                json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n"
-            )
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-youtube",
+        server_version="0.1.0",
+        tools=TOOLS,
+        call_handler=_handle_call,
+    )
 
 
 if __name__ == "__main__":

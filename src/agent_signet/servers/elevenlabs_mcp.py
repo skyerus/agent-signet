@@ -20,22 +20,32 @@ import hashlib
 import json
 import os
 import re
-import sys
-import tempfile
 import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    NoRedirectHandler,
+    ensure_secure_dir,
+    prune_cache_dir,
+    scrub_secrets,
+    secure_cache_dir,
+    serve_mcp_stdio,
+    validate_https_url,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
+_NO_REDIRECT_HANDLER = NoRedirectHandler
 
 BASE = "https://api.elevenlabs.io/v1"
 DEFAULT_MODEL = "eleven_multilingual_v2"
 DEFAULT_OUTPUT_FORMAT = "mp3_44100_192"
-CACHE_DIR = Path(tempfile.gettempdir()) / "agent-signet-elevenlabs-cache"
+CACHE_DIR = secure_cache_dir("agent-signet-elevenlabs-cache", create=False)
+_CACHE_MAX_FILES = 64
+_CACHE_MAX_BYTES = 256 * 1024 * 1024
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -70,7 +80,7 @@ TOOLS: list[dict[str, Any]] = [
             "Generate studio-quality voiceover audio with ElevenLabs and cache it in the Hub by media_id. "
             "Consumes character quota; optionally returns inline base64 when return_inline_b64=true and size fits."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -119,9 +129,7 @@ def _api_key() -> str:
 
 
 def _scrub_key(text: str, key: str) -> str:
-    if key and key in text:
-        text = text.replace(key, "[REDACTED]")
-    return text
+    return scrub_secrets(text, extra_secrets=[key] if key else ())
 
 
 def _api_request(
@@ -132,13 +140,26 @@ def _api_request(
     timeout: int = 90,
 ) -> tuple[bytes, dict[str, str]]:
     key = _api_key()
-    url = BASE + (path if path.startswith("/") else "/" + path)
+    url = validate_https_url(
+        BASE + (path if path.startswith("/") else "/" + path),
+        "url",
+        allow_hosts=("api.elevenlabs.io",),
+    )
     headers = {"Accept": accept, "xi-api-key": key}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=timeout)
+    resp = _HTTP_POOL.request(
+        url,
+        method=method,
+        headers=headers,
+        body=data,
+        timeout=timeout,
+        max_redirects=0,
+    )
+    if 300 <= resp.status < 400:
+        raise RuntimeError(f"ElevenLabs HTTP {resp.status} redirect blocked to prevent API-key leakage.")
     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
     return resp.body, resp_headers
 
@@ -226,8 +247,9 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("text is required.")
             if not voice_id or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", voice_id):
                 raise ValueError("A valid ElevenLabs voice_id is required.")
+            voice_id = validate_id(voice_id, "voice_id")
 
-            model_id = str(args.get("model_id") or DEFAULT_MODEL).strip()
+            model_id = validate_id(str(args.get("model_id") or DEFAULT_MODEL).strip(), "model_id")
             output_format = str(args.get("output_format") or DEFAULT_OUTPUT_FORMAT).strip()
             if not re.fullmatch(r"[a-z0-9_]{3,32}", output_format):
                 raise ValueError("Invalid output_format.")
@@ -254,12 +276,25 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             path = f"/text-to-speech/{urllib.parse.quote(voice_id, safe='')}?output_format={urllib.parse.quote(output_format, safe='')}"
             raw, resp_headers = _api_request("POST", path, body=payload, accept="audio/mpeg", timeout=120)
 
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_dir = ensure_secure_dir(CACHE_DIR)
             ext, mime = _ext_and_mime(output_format, resp_headers.get("content-type", ""))
             media_id = hashlib.sha256(raw).hexdigest()[:24]
             meta = {"media_id": media_id, "ext": ext, "mime_type": mime, "output_format": output_format, "size_bytes": len(raw)}
-            (CACHE_DIR / f"{media_id}.{ext}").write_bytes(raw)
-            (CACHE_DIR / f"{media_id}.json").write_text(json.dumps(meta), encoding="utf-8")
+            audio_file = cache_dir / f"{media_id}.{ext}"
+            meta_file = cache_dir / f"{media_id}.json"
+            audio_file.write_bytes(raw)
+            meta_file.write_text(json.dumps(meta), encoding="utf-8")
+            try:
+                os.chmod(audio_file, 0o600)
+                os.chmod(meta_file, 0o600)
+            except OSError:
+                pass
+            prune_cache_dir(
+                cache_dir,
+                max_files=_CACHE_MAX_FILES,
+                max_bytes=_CACHE_MAX_BYTES,
+                keep_names={audio_file.name, meta_file.name},
+            )
 
             data = {
                 "media_id": media_id,
@@ -278,11 +313,13 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             media_id = str(args.get("media_id") or "").strip()
             if not re.fullmatch(r"[a-f0-9]{16,64}", media_id):
                 raise ValueError("Invalid media_id.")
+            media_id = validate_id(media_id, "media_id")
             meta_path = CACHE_DIR / f"{media_id}.json"
             if not meta_path.is_file():
                 raise FileNotFoundError(f"media_id not found in Hub cache: {media_id}")
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            audio_path = CACHE_DIR / f"{media_id}.{meta['ext']}"
+            ext = validate_id(str(meta.get("ext") or "mp3"), "ext")
+            audio_path = CACHE_DIR / f"{media_id}.{ext}"
             raw = audio_path.read_bytes()
             offset = max(0, int(args.get("offset_bytes") or 0))
             max_bytes = max(1, min(int(args.get("max_bytes") or 196608), 262144))
@@ -309,27 +346,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "signet-elevenlabs", "version": "0.1.0"}}
-        elif method == "tools/list":
-            res = {"tools": TOOLS}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {})
-        else:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n")
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-elevenlabs",
+        server_version="0.1.0",
+        tools=TOOLS,
+        call_handler=_handle_call,
+    )
 
 
 if __name__ == "__main__":

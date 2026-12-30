@@ -43,7 +43,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -51,6 +50,13 @@ from pathlib import Path
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    resolve_safe_upload_path,
+    scrub_secrets,
+    serve_mcp_stdio,
+    validate_https_url,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
 
@@ -278,7 +284,7 @@ TOOLS: list[dict[str, Any]] = [
             "direct binary Reel uploads (upload_type='resumable' + upload_resumable_video) are only supported "
             "on Facebook Login for Business tokens (graph.facebook.com)."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -321,7 +327,7 @@ TOOLS: list[dict[str, Any]] = [
             "Upload a local MP4/MOV video file for an Instagram Reel directly to a Meta rupload.facebook.com "
             "resumable upload URI returned by create_media_container(upload_type='resumable')."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -335,7 +341,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "publish_media_container",
         "description": "Publish a finished Instagram media container (creation_id) live to the account.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -354,7 +360,7 @@ TOOLS: list[dict[str, Any]] = [
             "agents; `local_video_path` (resumable upload) works ONLY for Facebook Login (graph.facebook.com) "
             "accounts when the file exists on the Hub host itself."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -402,7 +408,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "reply_to_comment",
         "description": "Post a public reply under an Instagram comment.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -415,7 +421,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_comment",
         "description": "Post a top-level comment on one of the account's Instagram posts or Reels.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -428,7 +434,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "set_comment_visibility",
         "description": "Hide or unhide a comment on an Instagram post or Reel.",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -453,7 +459,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "send_message",
         "description": "Send an Instagram Direct Message reply to a recipient_id (requires instagram_business_manage_messages).",
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -471,7 +477,7 @@ TOOLS: list[dict[str, Any]] = [
             "(recipient.comment_id). Allows 1 private reply per comment within 7 days; requires "
             "instagram_business_manage_comments and instagram_business_manage_messages."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -486,16 +492,12 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def _scrub(text: str, secrets: list[str]) -> str:
-    out = str(text)
-    for sec in secrets:
-        if sec and len(sec) >= 6:
-            out = out.replace(sec, "[REDACTED]")
-    return out
+    return scrub_secrets(text, extra_secrets=secrets)
 
 
 def _validate_id(val: Any, label: str) -> str:
-    s = str(val or "").strip()
-    if not s or not _ID_RE.fullmatch(s):
+    s = validate_id(val, label)
+    if not _ID_RE.fullmatch(s):
         raise ValueError(f"Invalid {label}: expected non-empty alphanumeric/._- identifier.")
     return s
 
@@ -510,11 +512,7 @@ def _validate_fields(raw: Any, default: str) -> str:
 
 
 def _validate_https_url(val: Any, label: str) -> str:
-    s = str(val or "").strip()
-    parsed = urllib.parse.urlparse(s)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise ValueError(f"{label} must be a valid https:// URL.")
-    return s
+    return validate_https_url(val, label)
 
 
 def _parse_credentials_from_env() -> tuple[str, str, str, str]:
@@ -867,10 +865,12 @@ def _normalize_insights(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _upload_resumable_file(upload_uri: str, local_video_path: str, *, token: str, offset: int = 0) -> dict[str, Any]:
-    parsed = urllib.parse.urlparse(str(upload_uri or "").strip())
-    if parsed.scheme != "https" or parsed.hostname != RUPLOAD_HOST:
-        raise ValueError(f"upload_uri must be an https://{RUPLOAD_HOST}/... URL returned by Meta.")
-    fpath = Path(str(local_video_path or "").strip()).expanduser()
+    clean_uri = validate_https_url(upload_uri, "upload_uri", allow_hosts=(RUPLOAD_HOST,))
+    fpath = resolve_safe_upload_path(
+        local_video_path,
+        allowed_exts=(".mp4", ".mov", ".m4v"),
+        must_exist=False,
+    )
     if not fpath.is_file():
         raise FileNotFoundError(f"Local video file not found: {fpath}")
     file_size = fpath.stat().st_size
@@ -894,7 +894,7 @@ def _upload_resumable_file(upload_uri: str, local_video_path: str, *, token: str
         "User-Agent": "Agent-Signet-Instagram-MCP/0.1",
     }
     resp = _HTTP_POOL.request(
-        upload_uri.strip(),
+        clean_uri,
         method="POST",
         headers=headers,
         body=payload,
@@ -1302,7 +1302,11 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         "This account uses Instagram Login (graph.instagram.com), which requires a public HTTPS 'video_url' "
                         "(stage the video to a public HTTPS URL such as Supabase Storage and pass video_url instead)."
                     )
-                local_path_obj = Path(local_video_path).expanduser()
+                local_path_obj = resolve_safe_upload_path(
+                    local_video_path,
+                    allowed_exts=(".mp4", ".mov", ".m4v"),
+                    must_exist=False,
+                )
                 if not local_path_obj.is_file():
                     raise FileNotFoundError(
                         f"local_video_path not found on Agent Signet Hub host: {local_path_obj}. "
@@ -1531,33 +1535,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "signet-instagram", "version": "0.1.0"},
-            }
-        elif method == "tools/list":
-            res = {"tools": TOOLS}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {})
-        else:
-            sys.stdout.write(
-                json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n"
-            )
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-instagram",
+        server_version="0.1.0",
+        tools=TOOLS,
+        call_handler=_handle_call,
+    )
 
 
 if __name__ == "__main__":

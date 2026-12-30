@@ -19,8 +19,6 @@ import hashlib
 import json
 import os
 import re
-import sys
-import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,12 +26,24 @@ from pathlib import Path
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    NoRedirectHandler,
+    ensure_secure_dir,
+    prune_cache_dir,
+    scrub_secrets,
+    secure_cache_dir,
+    serve_mcp_stdio,
+    validate_https_url,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=60.0)
 
 BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_MODEL = "veo-3.1-fast-generate-preview"
-CACHE_DIR = Path(tempfile.gettempdir()) / "agent-signet-veo-cache"
+CACHE_DIR = secure_cache_dir("agent-signet-veo-cache", create=False)
+_CACHE_MAX_FILES = 32
+_CACHE_MAX_BYTES = 1024 * 1024 * 1024
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -53,7 +63,7 @@ TOOLS: list[dict[str, Any]] = [
             "Generate a video with Google Veo 3.1 (text-to-video or first/last frame interpolation). "
             "Incurs paid API usage; returns a long-running operation_name for poll_video."
         ),
-        "annotations": {"readOnlyHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -116,48 +126,44 @@ def _api_key() -> str:
 
 
 def _scrub_key(text: str, key: str) -> str:
-    if key and key in text:
-        text = text.replace(key, "[REDACTED]")
-    return re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", text)
+    return scrub_secrets(text, extra_secrets=[key] if key else ())
 
 
 def _api_json(method: str, path: str, body: dict[str, Any] | None = None, timeout: int = 60) -> Any:
     key = _api_key()
-    url = path if path.startswith("https://") else BASE + (path if path.startswith("/") else "/" + path)
+    raw_path = str(path or "").strip()
+    if "://" in raw_path or raw_path.startswith("//"):
+        url = validate_https_url(raw_path, "url", allow_hosts=(".googleapis.com",))
+    else:
+        url = validate_https_url(
+            BASE + (raw_path if raw_path.startswith("/") else "/" + raw_path),
+            "url",
+            allow_hosts=(".googleapis.com",),
+        )
     headers = {"Accept": "application/json", "x-goog-api-key": key}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    resp = _HTTP_POOL.request(url, method=method, headers=headers, body=data, timeout=timeout)
+    resp = _HTTP_POOL.request(
+        url,
+        method=method,
+        headers=headers,
+        body=data,
+        timeout=timeout,
+        max_redirects=0,
+    )
+    if 300 <= resp.status < 400:
+        raise RuntimeError(f"Google Veo HTTP {resp.status} redirect blocked to prevent API-key leakage.")
     raw = resp.body.decode("utf-8")
     return json.loads(raw) if raw.strip() else {"status": resp.status}
 
 
-class _KeyPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Preserve x-goog-api-key strictly on trusted Google API redirect hosts."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            host = (urllib.parse.urlparse(newurl).hostname or "").lower()
-            if host.endswith(".googleapis.com") or host == "generativelanguage.googleapis.com":
-                key = req.get_header("X-goog-api-key")
-                if key:
-                    new_req.add_header("x-goog-api-key", key)
-            else:
-                new_req.remove_header("X-goog-api-key")
-        return new_req
-
-
 def _download_bytes(video_uri: str) -> tuple[bytes, str]:
-    parsed = urllib.parse.urlparse(video_uri)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or not (host.endswith(".googleapis.com") or host == "generativelanguage.googleapis.com"):
-        raise ValueError("video_uri must be an https://*.googleapis.com URL returned by poll_video.")
+    clean_uri = validate_https_url(video_uri, "video_uri", allow_hosts=(".googleapis.com",))
     key = _api_key()
-    opener = urllib.request.build_opener(_KeyPreservingRedirectHandler())
-    req = urllib.request.Request(video_uri, headers={"x-goog-api-key": key}, method="GET")
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    req = urllib.request.Request(clean_uri, headers={"x-goog-api-key": key}, method="GET")
     with opener.open(req, timeout=120) as resp:
         mime = resp.headers.get_content_type() or "video/mp4"
         return resp.read(), mime
@@ -189,7 +195,10 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             data: Any = {"count": len(models), "models": models}
 
         elif name == "generate_video":
-            model = str(args.get("model") or DEFAULT_MODEL).strip().removeprefix("models/")
+            model = validate_id(
+                str(args.get("model") or DEFAULT_MODEL).strip().removeprefix("models/"),
+                "model",
+            )
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("prompt is required.")
@@ -231,9 +240,10 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
 
         elif name == "poll_video":
-            op = str(args.get("operation_name") or "").strip().lstrip("/")
-            if not op:
+            raw_op = str(args.get("operation_name") or "").strip()
+            if not raw_op:
                 raise ValueError("operation_name is required.")
+            op = validate_id(raw_op.lstrip("/"), "operation_name", allow_slash=True)
             res = _api_json("GET", f"/{op}")
             done = bool(res.get("done", False))
             videos = []
@@ -253,14 +263,15 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
 
         elif name == "download_video":
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_dir = ensure_secure_dir(CACHE_DIR)
             media_id = str(args.get("media_id") or "").strip()
             video_uri = str(args.get("video_uri") or "").strip()
             mime = "video/mp4"
             if media_id:
                 if not re.fullmatch(r"[a-f0-9]{16,64}", media_id):
                     raise ValueError("Invalid media_id.")
-                cached = CACHE_DIR / f"{media_id}.mp4"
+                media_id = validate_id(media_id, "media_id")
+                cached = cache_dir / f"{media_id}.mp4"
                 if not cached.is_file():
                     raise FileNotFoundError(f"media_id not found in Hub cache: {media_id}")
                 raw = cached.read_bytes()
@@ -269,7 +280,18 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError("Provide video_uri (or cached media_id).")
                 raw, mime = _download_bytes(video_uri)
                 media_id = hashlib.sha256(raw).hexdigest()[:24]
-                (CACHE_DIR / f"{media_id}.mp4").write_bytes(raw)
+                out_file = cache_dir / f"{media_id}.mp4"
+                out_file.write_bytes(raw)
+                try:
+                    os.chmod(out_file, 0o600)
+                except OSError:
+                    pass
+                prune_cache_dir(
+                    cache_dir,
+                    max_files=_CACHE_MAX_FILES,
+                    max_bytes=_CACHE_MAX_BYTES,
+                    keep_names={out_file.name},
+                )
 
             offset = max(0, int(args.get("offset_bytes") or 0))
             max_bytes = max(0, min(int(args.get("max_bytes") or 0), 262144))
@@ -297,27 +319,12 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "signet-google-veo", "version": "0.1.0"}}
-        elif method == "tools/list":
-            res = {"tools": TOOLS}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {})
-        else:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n")
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-google-veo",
+        server_version="0.1.0",
+        tools=TOOLS,
+        call_handler=_handle_call,
+    )
 
 
 if __name__ == "__main__":

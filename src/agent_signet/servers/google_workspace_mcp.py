@@ -23,14 +23,19 @@ import argparse
 import json
 import os
 import re
-import sys
 import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
+from agent_signet.servers._stdio_common import (
+    scrub_secrets,
+    serve_mcp_stdio,
+    validate_header_value,
+    validate_https_url,
+    validate_id,
+)
 
 _HTTP_POOL = HTTPConnectionPool(max_per_host=8, idle_ttl_seconds=60.0)
 
@@ -120,7 +125,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "drive_create_folder",
             "description": "Create a new folder in Google Drive.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -141,7 +146,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
                 "Returns a single-file, credential-free `upload_url` so the caller can stream the file directly via "
                 "HTTP PUT (`curl -X PUT -H 'Content-Type: <mime_type>' --upload-file <path> <upload_url>`) without exposing OAuth tokens."
             ),
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -160,7 +165,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "drive_upload_text",
             "description": "Directly create a small text/markdown/JSON/CSV/HTML file in Google Drive in a single call.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -183,7 +188,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
                 "webViewLink and direct webContentLink download/media delivery URL (note: for short-lived Hub-signed "
                 "private downloads without making a file public, use drive_create_download_session)."
             ),
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -203,7 +208,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "drive_move_or_rename",
             "description": "Rename a Google Drive file/folder and/or move it between parent folders.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -221,7 +226,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "drive_trash_file",
             "description": "Move a Google Drive file or folder to Trash (recoverable).",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": True},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -253,7 +258,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "docs_create",
             "description": "Create a new Google Doc with optional initial text body.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -269,7 +274,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "docs_append_text",
             "description": "Append text to the end of an existing Google Doc.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -302,7 +307,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "sheets_append_rows",
             "description": "Append rows to a Google Sheet range.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -320,7 +325,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "sheets_update_range",
             "description": "Overwrite cell values in a specific Google Sheet range.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -366,7 +371,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "calendar_create_event",
             "description": "Create an event on a Google Calendar.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -404,7 +409,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "tasks_create",
             "description": "Create a new task in Google Tasks.",
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -445,7 +450,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
                 "Generic Alignment-Judge-gated POST/PATCH/PUT/DELETE request to any Google REST API endpoint "
                 "under https://*.googleapis.com/ using the connected OAuth token."
             ),
-            "annotations": {"readOnlyHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": True},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -463,21 +468,12 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
 
 def _validate_google_url(url: str) -> str:
     """Enforce strict HTTPS googleapis.com host allowlist to prevent SSRF / token exfiltration."""
-    u = str(url or "").strip()
-    parsed = urllib.parse.urlparse(u)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https":
-        raise ValueError("Only https:// Google API URLs are permitted.")
-    if parsed.username or parsed.password:
-        raise ValueError("Credentials in URL authority are not permitted.")
-    if not (host == "googleapis.com" or host.endswith(".googleapis.com")):
-        raise ValueError(f"Refusing non-googleapis.com host: {host or '(empty)'}")
-    return u
+    return validate_https_url(url, "url", allow_hosts=(".googleapis.com",))
 
 
 def _validate_id(value: str, field_name: str = "id") -> str:
-    v = str(value or "").strip()
-    if not v or not SAFE_ID_RE.match(v) or ".." in v or "/" in v or "\\" in v:
+    v = validate_id(value, field_name)
+    if not SAFE_ID_RE.match(v):
         raise ValueError(f"Invalid {field_name}: {value!r}")
     return v
 
@@ -598,15 +594,16 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
     try:
         # --- Account ---
         if name == "get_account_info":
+            tok = os.environ.get("access_token", "").strip()
             out: dict[str, Any] = {"granted_scopes": os.environ.get("scope", "").split()}
             try:
                 out["userinfo"] = _google_json("GET", OAUTH_USERINFO_API)
             except Exception as exc:
-                out["userinfo_error"] = str(exc)
+                out["userinfo_error"] = scrub_secrets(str(exc), extra_secrets=[tok] if tok else ())
             try:
                 out["drive"] = _google_json("GET", f"{DRIVE_API}/about", query={"fields": "user,storageQuota"})
             except Exception as exc:
-                out["drive_error"] = str(exc)
+                out["drive_error"] = scrub_secrets(str(exc), extra_secrets=[tok] if tok else ())
             data: Any = out
 
         # --- Google Drive ---
@@ -706,10 +703,10 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
             )
 
         elif name == "drive_create_upload_session":
-            fname = str(args.get("name") or "").strip()
-            mtype = str(args.get("mime_type") or "").strip()
-            if not fname or not mtype:
-                raise ValueError("'name' and 'mime_type' are required.")
+            fname = validate_header_value(args.get("name"), "name")
+            mtype = validate_header_value(args.get("mime_type"), "mime_type")
+            if any(ch.isspace() for ch in mtype):
+                raise ValueError("Invalid mime_type: whitespace is not allowed.")
             meta_body = {"name": fname, "mimeType": mtype}
             folder_id = str(args.get("folder_id") or "").strip()
             if folder_id:
@@ -755,11 +752,11 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
             }
 
         elif name == "drive_upload_text":
-            fname = str(args.get("name") or "").strip()
+            fname = validate_header_value(args.get("name"), "name")
             content = str(args.get("content") if args.get("content") is not None else "")
-            mtype = str(args.get("mime_type") or "text/plain").strip()
-            if not fname:
-                raise ValueError("'name' is required.")
+            mtype = validate_header_value(args.get("mime_type") or "text/plain", "mime_type")
+            if any(ch.isspace() for ch in mtype) or "/" not in mtype:
+                raise ValueError(f"Invalid mime_type: {mtype!r}")
             target_mime = "application/vnd.google-apps.document" if args.get("convert_to_google_doc") else mtype
             meta_body = {"name": fname, "mimeType": target_mime}
             if args.get("folder_id"):
@@ -959,7 +956,7 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
             data = {"count": len(items), "calendars": items}
 
         elif name == "calendar_list_events":
-            cid = str(args.get("calendar_id") or "primary").strip()
+            cid = _validate_id(str(args.get("calendar_id") or "primary").strip(), "calendar_id")
             q_cal: dict[str, Any] = {
                 "singleEvents": True,
                 "orderBy": "startTime",
@@ -991,7 +988,7 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
             data = {"count": len(events), "calendar_id": cid, "events": events}
 
         elif name == "calendar_create_event":
-            cid = str(args.get("calendar_id") or "primary").strip()
+            cid = _validate_id(str(args.get("calendar_id") or "primary").strip(), "calendar_id")
             summary = str(args.get("summary") or "").strip()
             start = str(args.get("start") or "").strip()
             end = str(args.get("end") or "").strip()
@@ -1017,7 +1014,8 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
 
         # --- Google Tasks ---
         elif name == "tasks_list":
-            tl_id = str(args.get("tasklist_id") or "").strip()
+            raw_tl = str(args.get("tasklist_id") or "").strip()
+            tl_id = _validate_id(raw_tl, "tasklist_id") if raw_tl else ""
             show_done = bool(args.get("show_completed", False))
             if tl_id:
                 res = _google_json(
@@ -1042,7 +1040,7 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
             title = str(args.get("title") or "").strip()
             if not title:
                 raise ValueError("'title' is required.")
-            tl_id = str(args.get("tasklist_id") or "@default").strip()
+            tl_id = _validate_id(str(args.get("tasklist_id") or "@default").strip(), "tasklist_id")
             t_body: dict[str, Any] = {"title": title}
             if args.get("notes"):
                 t_body["notes"] = str(args["notes"])
@@ -1074,10 +1072,12 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
 
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=True)}]}
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:600]
+        tok = os.environ.get("access_token", "").strip()
+        detail = scrub_secrets(exc.read().decode("utf-8", errors="replace")[:600], extra_secrets=[tok] if tok else ())
         return {"isError": True, "content": [{"type": "text", "text": f"Google API HTTP {exc.code}: {detail}"}]}
     except Exception as exc:
-        return {"isError": True, "content": [{"type": "text", "text": f"Google Workspace error: {exc}"}]}
+        tok = os.environ.get("access_token", "").strip()
+        return {"isError": True, "content": [{"type": "text", "text": f"Google Workspace error: {scrub_secrets(str(exc), extra_secrets=[tok] if tok else ())}"}]}
 
 
 def select_tools(products: list[str] | None = None) -> list[dict[str, Any]]:
@@ -1099,34 +1099,12 @@ def main(argv: list[str] | None = None) -> int:
     products = [p.strip() for p in ns.products.split(",") if p.strip()] if ns.products else None
     tools = select_tools(products)
     allowed_names = {t["name"] for t in tools}
-
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
-        if "id" not in req or rid is None or str(method or "").startswith("notifications/"):
-            continue
-        if method == "initialize":
-            res: Any = {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "signet-google-workspace", "version": "0.1.0"},
-            }
-        elif method == "tools/list":
-            res = {"tools": tools}
-        elif method == "tools/call":
-            res = _handle_call(str(params.get("name") or ""), params.get("arguments") or {}, allowed_names)
-        else:
-            sys.stdout.write(
-                json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}) + "\n"
-            )
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
-        sys.stdout.flush()
-    return 0
+    return serve_mcp_stdio(
+        server_name="signet-google-workspace",
+        server_version="0.1.0",
+        tools=tools,
+        call_handler=lambda n, a: _handle_call(n, a, allowed_names),
+    )
 
 
 if __name__ == "__main__":
