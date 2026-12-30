@@ -35,6 +35,7 @@ REQUIRED_MCP_NODE_BINS="${REQUIRED_MCP_NODE_BINS:-mcp-server-supabase netlify-mc
 SYSTEMD_UNITS="${SYSTEMD_UNITS:-agent-signet.service hermes-gateway.service}"
 HEALTHZ_URL="${HEALTHZ_URL:-http://127.0.0.1:8787/healthz}"
 HEALTHZ_TIMEOUT="${HEALTHZ_TIMEOUT:-15}"
+HEALTHZ_INTERVAL="${HEALTHZ_INTERVAL:-1}"
 KEEP_BACKUPS="${KEEP_BACKUPS:-3}"
 
 TAR_STDIN=0
@@ -70,17 +71,25 @@ Options:
 EOF
 }
 
+require_opt_arg() {
+  if [ "$#" -lt 2 ] || [ -z "${2-}" ]; then
+    echo "ERROR: Option $1 requires a non-empty argument." >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --tar-stdin) TAR_STDIN=1; shift ;;
-    --tarball) TARBALL="$2"; shift 2 ;;
-    --source-dir) SOURCE_DIR="$2"; shift 2 ;;
+    --tarball) require_opt_arg "$1" "${2-}"; TARBALL="$2"; shift 2 ;;
+    --source-dir) require_opt_arg "$1" "${2-}"; SOURCE_DIR="$2"; shift 2 ;;
     --verify-only) VERIFY_ONLY=1; shift ;;
-    --code-dir) SIGNET_CODE_DIR="$2"; shift 2 ;;
-    --mcp-node-dir) MCP_NODE_PERSIST_DIR="$2"; shift 2 ;;
-    --required-bins) REQUIRED_MCP_NODE_BINS="$2"; shift 2 ;;
-    --restart-units) SYSTEMD_UNITS="$2"; shift 2 ;;
-    --healthz-url) HEALTHZ_URL="$2"; shift 2 ;;
+    --code-dir) require_opt_arg "$1" "${2-}"; SIGNET_CODE_DIR="$2"; shift 2 ;;
+    --mcp-node-dir) require_opt_arg "$1" "${2-}"; MCP_NODE_PERSIST_DIR="$2"; shift 2 ;;
+    --required-bins) require_opt_arg "$1" "${2-}"; REQUIRED_MCP_NODE_BINS="$2"; shift 2 ;;
+    --restart-units) require_opt_arg "$1" "${2-}"; SYSTEMD_UNITS="$2"; shift 2 ;;
+    --healthz-url) require_opt_arg "$1" "${2-}"; HEALTHZ_URL="$2"; shift 2 ;;
     --no-restart) NO_RESTART=1; shift ;;
     --skip-healthz) SKIP_HEALTHZ=1; shift ;;
     --no-chown) NO_CHOWN=1; shift ;;
@@ -180,7 +189,8 @@ ensure_persistent_mcp_node() {
   # 2. If persistent dir still does not exist (or is missing bins), rescue from newest backup if present
   if ! dir_has_all_bins "$MCP_NODE_PERSIST_DIR"; then
     local cand
-    for cand in $(ls -1dt "${CODE_PARENT}/${CODE_BASE}.bak."*/mcp-node 2>/dev/null || true); do
+    while IFS= read -r cand; do
+      [ -n "$cand" ] || continue
       if [ -d "$cand" ] && [ ! -L "$cand" ] && dir_has_all_bins "$cand"; then
         echo "==> Rescuing mcp-node from backup: ${cand} -> ${MCP_NODE_PERSIST_DIR}"
         if [ -e "$MCP_NODE_PERSIST_DIR" ]; then
@@ -189,7 +199,7 @@ ensure_persistent_mcp_node() {
         cp -a "$cand" "$MCP_NODE_PERSIST_DIR"
         break
       fi
-    done
+    done < <(ls -1dt "${CODE_PARENT}/${CODE_BASE}.bak."*/mcp-node 2>/dev/null || true)
   fi
 
   # 3. Verify persistent directory has all required binaries
@@ -221,12 +231,13 @@ prune_old_backups() {
   fi
   local idx=0
   local bak
-  for bak in $(ls -1dt "${CODE_PARENT}/${CODE_BASE}.bak."* 2>/dev/null || true); do
+  while IFS= read -r bak; do
+    [ -n "$bak" ] || continue
     idx=$((idx + 1))
     if [ "$idx" -gt "$keep" ]; then
       rm -rf "$bak"
     fi
-  done
+  done < <(ls -1dt "${CODE_PARENT}/${CODE_BASE}.bak."* 2>/dev/null || true)
 }
 
 # Always ensure persistent mcp-node is migrated and valid BEFORE staging or swapping!
@@ -251,19 +262,19 @@ mkdir -p "$STAGE_DIR"
 
 echo "==> Staging release into ${STAGE_DIR}"
 if [ "$TAR_STDIN" -eq 1 ]; then
-  tar -xf - -C "$STAGE_DIR"
+  tar --no-same-owner --no-same-permissions -xf - -C "$STAGE_DIR"
 elif [ -n "$TARBALL" ]; then
   if [ ! -f "$TARBALL" ]; then
     echo "ERROR: Tarball not found: ${TARBALL}" >&2
     exit 1
   fi
-  tar -xf "$TARBALL" -C "$STAGE_DIR"
+  tar --no-same-owner --no-same-permissions -xf "$TARBALL" -C "$STAGE_DIR"
 elif [ -n "$SOURCE_DIR" ]; then
   if [ ! -d "$SOURCE_DIR" ]; then
     echo "ERROR: Source directory not found: ${SOURCE_DIR}" >&2
     exit 1
   fi
-  (cd "$SOURCE_DIR" && tar -cf - --exclude='.git' --exclude='__pycache__' --exclude='mcp-node' .) | tar -xf - -C "$STAGE_DIR"
+  (cd "$SOURCE_DIR" && tar -cf - --exclude='.git' --exclude='__pycache__' --exclude='mcp-node' .) | tar --no-same-owner --no-same-permissions -xf - -C "$STAGE_DIR"
 fi
 
 # Validate expected Agent Signet release layout before swapping
@@ -296,42 +307,72 @@ if ! mv "$STAGE_DIR" "$SIGNET_CODE_DIR"; then
   exit 1
 fi
 
+restart_units() {
+  if [ "$NO_RESTART" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
+    local unit
+    for unit in $SYSTEMD_UNITS; do
+      if [ "$unit" = "agent-signet.service" ]; then
+        echo "==> Restarting ${unit}"
+        systemctl restart "$unit"
+      elif systemctl list-unit-files "$unit" >/dev/null 2>&1 && systemctl is-active --quiet "$unit"; then
+        echo "==> Restarting active unit ${unit}"
+        systemctl restart "$unit"
+      fi
+    done
+  fi
+}
+
+rollback_deploy() {
+  echo "==> Rolling back ${SIGNET_CODE_DIR} from ${BACKUP_DIR}" >&2
+  if [ -e "$BACKUP_DIR" ]; then
+    local failed_dir="${CODE_PARENT}/${CODE_BASE}.failed.${TS}.$$"
+    if [ -e "$SIGNET_CODE_DIR" ] || [ -L "$SIGNET_CODE_DIR" ]; then
+      mv "$SIGNET_CODE_DIR" "$failed_dir" || true
+    fi
+    mv "$BACKUP_DIR" "$SIGNET_CODE_DIR"
+    rm -rf "$failed_dir" || true
+    restart_units || true
+  else
+    echo "WARNING: Backup directory ${BACKUP_DIR} not found; manual rollback required." >&2
+  fi
+}
+
 echo "==> Post-swap verification of ${SIGNET_CODE_DIR}/mcp-node"
-if [ ! -L "${SIGNET_CODE_DIR}/mcp-node" ]; then
-  echo "ERROR: Expected ${SIGNET_CODE_DIR}/mcp-node to be a symlink to ${MCP_NODE_PERSIST_DIR}." >&2
+if [ ! -L "${SIGNET_CODE_DIR}/mcp-node" ] || ! verify_mcp_node_dir "${SIGNET_CODE_DIR}/mcp-node"; then
+  echo "ERROR: Post-swap mcp-node verification failed; rolling back." >&2
+  rollback_deploy
   exit 1
 fi
-verify_mcp_node_dir "${SIGNET_CODE_DIR}/mcp-node"
-
-prune_old_backups
 
 if [ "$NO_RESTART" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
-  for unit in $SYSTEMD_UNITS; do
-    if [ "$unit" = "agent-signet.service" ]; then
-      echo "==> Restarting ${unit}"
-      systemctl restart "$unit"
-    elif systemctl list-unit-files "$unit" >/dev/null 2>&1 && systemctl is-active --quiet "$unit"; then
-      echo "==> Restarting active unit ${unit}"
-      systemctl restart "$unit"
-    fi
-  done
+  if ! restart_units; then
+    echo "ERROR: Service restart failed; rolling back." >&2
+    rollback_deploy
+    exit 1
+  fi
 
   if [ "$SKIP_HEALTHZ" -eq 0 ] && command -v curl >/dev/null 2>&1; then
     echo "==> Waiting for Hub health check: ${HEALTHZ_URL}"
     ok=0
-    for _ in $(seq 1 "$HEALTHZ_TIMEOUT"); do
+    for attempt in $(seq 1 "$HEALTHZ_TIMEOUT"); do
       if body="$(curl -fsS --max-time 3 "$HEALTHZ_URL" 2>/dev/null)"; then
         echo "  [ok] ${body}"
         ok=1
         break
       fi
-      sleep 1
+      if [ "$attempt" -lt "$HEALTHZ_TIMEOUT" ] && [ "$HEALTHZ_INTERVAL" != "0" ]; then
+        sleep "$HEALTHZ_INTERVAL"
+      fi
     done
     if [ "$ok" -ne 1 ]; then
-      echo "ERROR: Hub did not become healthy at ${HEALTHZ_URL} within ${HEALTHZ_TIMEOUT}s." >&2
+      echo "ERROR: Hub did not become healthy at ${HEALTHZ_URL} within ${HEALTHZ_TIMEOUT}s; rolling back." >&2
+      rollback_deploy
       exit 1
     fi
   fi
 fi
+
+# Prune old backups ONLY after swap and /healthz verification succeed
+prune_old_backups
 
 echo "Deploy complete: ${SIGNET_CODE_DIR} (mcp-node -> $(readlink "${SIGNET_CODE_DIR}/mcp-node"))"

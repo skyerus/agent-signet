@@ -1998,6 +1998,7 @@ class BrowserObservationStore:
         )
         with self._lock:
             self._prune_locked(now)
+            pages_url_changed_pids: set[str] = set()
             if pages:
                 # Replace with authoritative live page list so closed/reused tabs cannot stay poisoned
                 clean_pages = {_normalize_page_id(k): v for k, v in pages.items()}
@@ -2006,7 +2007,7 @@ class BrowserObservationStore:
                 for sc, old_pid in list(self._obs.keys()):
                     if sc == scope and old_pid.isdigit() and old_pid not in clean_pages:
                         self._obs.pop((sc, old_pid), None)
-                # Sync URLs on every live tab; invalidate stale DOM elements if a tab navigated
+                # Sync URLs on every live tab; invalidate stale DOM elements and screenshots if a tab navigated
                 for tab_pid, pinfo in clean_pages.items():
                     tab_url = str(pinfo.get("url") or "").strip()
                     if not tab_url:
@@ -2020,6 +2021,15 @@ class BrowserObservationStore:
                             tab_obs.elements = {}
                             tab_obs.title = ""
                             tab_obs.snapshot_id = ""
+                            tab_obs.screenshot_b64 = ""
+                            tab_obs.screenshot_mime = ""
+                            tab_obs.screenshot_sha256 = ""
+                            tab_obs.captured_at = 0.0
+                            tab_obs.capture_seq = 0
+                            tab_obs.compressed_b64 = ""
+                            tab_obs.compressed_mime = ""
+                            tab_obs.compressed_for_sha256 = ""
+                            pages_url_changed_pids.add(tab_pid)
                         tab_obs.url = tab_url
                         tab_obs.updated_at = now
                         self._obs.move_to_end((scope, tab_pid))
@@ -2047,7 +2057,7 @@ class BrowserObservationStore:
                 self._obs.move_to_end((scope, pid))
             self._expired_meta.pop((scope, pid), None)
 
-            url_changed = False
+            url_changed = pid in pages_url_changed_pids
             if url:
                 if obs.url and not _urls_match(obs.url, url):
                     url_changed = True
@@ -2519,11 +2529,19 @@ class BrowserObservationStore:
 def _is_sensitive_upload_path(path_str: str) -> bool:
     expanded = os.path.expanduser(path_str)
     home = str(Path.home())
-    cands = {path_str, expanded}
-    if expanded.startswith(home):
-        cands.add("~" + expanded[len(home) :])
+    cands: set[str] = {path_str, expanded}
+    for fn in (os.path.normpath, os.path.abspath, os.path.realpath):
+        try:
+            variant = fn(expanded)
+            if variant:
+                cands.add(variant)
+        except OSError:
+            pass
+    for cand in list(cands):
+        if cand.startswith(home):
+            cands.add("~" + cand[len(home) :])
     for cand in cands:
-        norm = cand.replace("\\", "/").lower()
+        norm = re.sub(r"/+", "/", cand.replace("\\", "/")).lower()
         for frag in SENSITIVE_UPLOAD_FRAGMENTS:
             if frag in norm or norm.endswith(frag.rstrip("/")):
                 return True

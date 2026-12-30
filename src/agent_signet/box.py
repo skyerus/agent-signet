@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .host_auth import host_headers
+from .http_pool import HTTPConnectionPool
 
 
 def _unwrap_user_envelope(text: str) -> str:
@@ -95,15 +96,7 @@ class HubIntentClient:
 
     def _post_signed(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
-        prev = os.environ.get("SIGNET_HOST_KEY_FILE")
-        try:
-            os.environ["SIGNET_HOST_KEY_FILE"] = self.host_key_file
-            proof = host_headers(path, data)
-        finally:
-            if prev is None:
-                os.environ.pop("SIGNET_HOST_KEY_FILE", None)
-            else:
-                os.environ["SIGNET_HOST_KEY_FILE"] = prev
+        proof = host_headers(path, data, env={"SIGNET_HOST_KEY_FILE": self.host_key_file})
         req = urllib.request.Request(
             self.hub_url + path,
             data=data,
@@ -279,6 +272,66 @@ class HostPromptProxy:
                     pass
 
 
+class _BoxBridgeHttpClient:
+    """Thread-isolated Hub HTTP client for HostMcpBridgeServer (zero process-global os.environ mutation)."""
+
+    def __init__(
+        self,
+        hub_url: str,
+        token: str,
+        *,
+        host_key_file: str,
+        box_session_id: str = "",
+    ) -> None:
+        self._hub_url = hub_url.rstrip("/")
+        self._token = token
+        self._host_key_file = host_key_file
+        self._box_session_id = box_session_id.strip()
+        self._pool = HTTPConnectionPool(max_per_host=4, idle_ttl_seconds=45.0)
+
+    def set_box_session_id(self, session_id: str) -> None:
+        self._box_session_id = session_id.strip()
+
+    def close(self) -> None:
+        self._pool.close_all()
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 200.0,
+    ) -> dict[str, Any]:
+        effective_payload = payload
+        if path == "/v1/evaluate" and isinstance(payload, dict) and self._box_session_id:
+            effective_payload = dict(payload)
+            effective_payload["execution_id"] = f"box:{self._box_session_id}"
+            effective_payload.pop("conversation_id", None)
+        body = json.dumps(effective_payload).encode("utf-8") if effective_payload is not None else None
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._token}",
+            "Connection": "keep-alive",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            if path == "/v1/evaluate":
+                env_map = {"SIGNET_HOST_KEY_FILE": self._host_key_file} if self._host_key_file else {}
+                headers.update(host_headers(path, body, env=env_map))
+        resp = self._pool.request(
+            f"{self._hub_url}{path}",
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            raise_for_status=False,
+        )
+        if resp.status >= 400:
+            detail = resp.body.decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"HTTP {resp.status}: {detail}")
+        return json.loads(resp.body.decode("utf-8")) if resp.body else {}
+
+
 class HostMcpBridgeServer:
     """
     Host-side MCP server that accepts connections from the zero-secret `box_mcp_shim.py`
@@ -395,6 +448,13 @@ class HostMcpBridgeServer:
                     return
 
             bridge = CodeModeBridge(self.hub_url, self.token)
+            bridge._http.close()
+            box_http = _BoxBridgeHttpClient(
+                self.hub_url,
+                self.token,
+                host_key_file=self.host_key_file,
+            )
+            bridge._http = box_http
             for raw_line in reader:
                 line = raw_line.strip()
                 if not line:
@@ -438,25 +498,16 @@ class HostMcpBridgeServer:
                                 "content": [{"type": "text", "text": "No active host-authenticated session bound to this container."}],
                             }
                         else:
-                            # Strip any untrusted container-supplied ticket/meta; bind strictly to host ledger session!
+                            # Strip any untrusted container-supplied ticket/meta; bind strictly to host ledger session
+                            # via the thread-isolated `_BoxBridgeHttpClient` (zero process-global os.environ mutation).
                             clean_args: dict[str, Any] = {"code": str(cargs.get("code") or "")}
                             if isinstance(cargs.get("intent"), str) and cargs["intent"].strip():
                                 clean_args["intent"] = cargs["intent"].strip()[:400]
-                            prev_key = os.environ.get("SIGNET_HOST_KEY_FILE")
-                            prev_box = os.environ.get("SIGNET_BOX_SESSION_ID")
+                            box_http.set_box_session_id(sid)
                             try:
-                                os.environ["SIGNET_HOST_KEY_FILE"] = self.host_key_file
-                                os.environ["SIGNET_BOX_SESSION_ID"] = sid
                                 result = bridge.handle_execute(clean_args, meta=None)
                             finally:
-                                if prev_key is None:
-                                    os.environ.pop("SIGNET_HOST_KEY_FILE", None)
-                                else:
-                                    os.environ["SIGNET_HOST_KEY_FILE"] = prev_key
-                                if prev_box is None:
-                                    os.environ.pop("SIGNET_BOX_SESSION_ID", None)
-                                else:
-                                    os.environ["SIGNET_BOX_SESSION_ID"] = prev_box
+                                box_http.set_box_session_id("")
                     else:
                         result = {"isError": True, "content": [{"type": "text", "text": f"Unknown Code Mode tool: {name}"}]}
                     resp = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
@@ -468,9 +519,12 @@ class HostMcpBridgeServer:
         finally:
             if bridge is not None:
                 try:
-                    bridge._http.close()
+                    bridge.close()
                 except Exception:
-                    pass
+                    try:
+                        bridge._http.close()
+                    except Exception:
+                        pass
             try:
                 reader.close()
                 writer.close()

@@ -224,11 +224,15 @@ CREATE TABLE IF NOT EXISTS mcp_telemetry (
     latency_ms INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
+DROP INDEX IF EXISTS idx_audit_log_ts;
 CREATE INDEX IF NOT EXISTS idx_escalations_status_created ON escalations(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_escalations_created_at ON escalations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_purchase_mandates_status_created ON purchase_mandates(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_purchase_mandates_created_at ON purchase_mandates(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_touchid_keys_agent_active ON touchid_keys(agent_id, active);
 CREATE INDEX IF NOT EXISTS idx_peers_enabled_last_seen ON peers(enabled, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_host_nonces_expires ON host_nonces(expires_at);
+CREATE INDEX IF NOT EXISTS idx_mcp_feedback_ts ON mcp_feedback(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_feedback_status_ts ON mcp_feedback(status, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_telemetry_ts ON mcp_telemetry(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_telemetry_type_ts ON mcp_telemetry(event_type, ts DESC);
@@ -659,6 +663,7 @@ class SignetStore:
             )
             self._conn.commit()
             self._agent_auth_cache.clear()
+            self._agent_grants_canon_cache.pop(agent_id, None)
         return self.get_agent(agent_id), token  # type: ignore
 
     def update_agent_assurance_tier(self, agent_id: str, assurance_tier: str) -> dict[str, Any] | None:
@@ -1137,17 +1142,14 @@ class SignetStore:
             return ok
 
     def cached_agent_grants_canon(self, agent: dict[str, Any]) -> str:
-        """Return canonical JSON for agent grants, cached per data_version + agent_id."""
-        aid = str(agent["id"])
-        with self._lock:
-            self._refresh_caches_if_db_changed_locked()
-            cached = self._agent_grants_canon_cache.get(aid)
-            if cached is not None:
-                return cached
-        canon = json.dumps(agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        with self._lock:
-            self._agent_grants_canon_cache[aid] = canon
-        return canon
+        """Return canonical JSON for the exact grants on `agent`.
+
+        Computes directly from `agent['grants']` without writing back to an
+        agent-ID-only cache outside `_lock`, eliminating lock-gap cache
+        resurrection and `create_agent` staleness hazards during policy
+        integrity verification.
+        """
+        return json.dumps(agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
     def authenticate_agent(self, raw_token: str) -> dict[str, Any] | None:
         if not raw_token:
@@ -1163,9 +1165,6 @@ class SignetStore:
                 return None
             agent = self._row_to_agent(row)
             self._agent_auth_cache[t_hash] = agent
-            self._agent_grants_canon_cache[agent["id"]] = json.dumps(
-                agent.get("grants") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=True
-            )
             return dict(agent)
 
     def list_agents(self) -> list[dict[str, Any]]:

@@ -235,14 +235,17 @@ class HTTPConnectionPool:
         body: bytes | None,
         timeout: float,
     ) -> PooledHTTPResponse:
+        is_non_idempotent = method.upper() in ("POST", "PATCH", "DELETE")
         for attempt in range(2):
             conn, reused = self._acquire(key, timeout)
+            response_started = False
             try:
                 if conn.sock is None:
                     conn.connect()
                     self._configure_socket(conn, timeout)
                 conn.request(method, target, body=body, headers=headers)
                 http_resp = conn.getresponse()
+                response_started = True
                 data = http_resp.read()
                 status = http_resp.status
                 reason = http_resp.reason
@@ -256,16 +259,22 @@ class HTTPConnectionPool:
             except TimeoutError:
                 self._close_quietly(conn)
                 raise
+            except (BrokenPipeError, http.client.RemoteDisconnected):
+                self._close_quietly(conn)
+                # Stale keep-alive socket closed before response began -> safe single retry
+                if reused and attempt == 0 and not response_started:
+                    continue
+                raise
             except (
                 http.client.HTTPException,
-                BrokenPipeError,
                 ConnectionResetError,
                 ConnectionAbortedError,
                 OSError,
             ):
                 self._close_quietly(conn)
-                # Only retry transparently when a reused keep-alive connection went stale!
-                if reused and attempt == 0:
+                # Never retry non-idempotent methods (POST/PATCH/DELETE) on arbitrary post-write
+                # HTTPException / ConnectionResetError / OSError where the server may have executed.
+                if reused and attempt == 0 and not is_non_idempotent:
                     continue
                 raise
         raise RuntimeError("HTTP connection pool exhausted retry attempts")

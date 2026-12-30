@@ -8,6 +8,7 @@ import re
 import select
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -348,6 +349,7 @@ class UpstreamManager:
         self._demo_instances: dict[str, BuiltinDemoUpstream] = {}
         self._stdio_procs: dict[str, _StdioEntry] = {}
         self._upstream_locks: dict[str, threading.Lock] = {}
+        self._account_refresh_locks: dict[str, threading.Lock] = {}
         self._http_sessions: dict[str, str] = {}
         self._tool_cache: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._supabase_storage = SupabaseStorageManager()
@@ -377,6 +379,26 @@ class UpstreamManager:
                 lk = threading.Lock()
                 self._upstream_locks[uid] = lk
             return lk
+
+    def _get_account_refresh_lock(self, account_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._account_refresh_locks.get(account_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._account_refresh_locks[account_id] = lk
+            return lk
+
+    def _log_refresh_failure(self, account_id: str, provider: str, kind: str, exc: Exception) -> None:
+        msg = str(exc) or exc.__class__.__name__
+        msg = re.sub(r"(?i)(access_token|refresh_token|client_secret|authorization)=([^&\s]+)", r"\1=[REDACTED]", msg)
+        msg = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[REDACTED]", msg)
+        detail = f"{kind} refresh failed for account '{account_id}' ({provider or 'unknown'}): {msg[:240]}"
+        try:
+            self._store.record_audit("hub", "oauth_refresh_error", f"account:{account_id}", "error", detail, "upstreams", 0)
+        except Exception:
+            pass
+        if os.environ.get("SIGNET_QUIET") != "1":
+            print(f"[signet-upstreams] {detail}", file=sys.stderr, flush=True)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[str]) -> None:
@@ -468,16 +490,33 @@ class UpstreamManager:
                     token_url = self._discover_token_url(issuer)
                     if token_url:
                         secrets_data["token_url"] = token_url
-            if refresh_token and token_url and (not expires_at or time.time() >= (expires_at - 60)):
-                try:
-                    self._refresh_oauth2(acct, secrets_data)
-                except Exception:
-                    pass
-            elif self._should_refresh_instagram_token(acct, secrets_data):
-                try:
-                    self._refresh_instagram_long_lived(acct, secrets_data)
-                except Exception:
-                    pass
+            needs_oauth_refresh = bool(refresh_token and token_url and (not expires_at or time.time() >= (expires_at - 60)))
+            needs_ig_refresh = (not needs_oauth_refresh) and self._should_refresh_instagram_token(acct, secrets_data)
+            if needs_oauth_refresh or needs_ig_refresh:
+                with self._get_account_refresh_lock(account_id):
+                    # Re-read account under the per-account lock so concurrent callers reuse a freshly rotated token.
+                    fresh_acct = self._store.get_account(account_id, include_secrets=True)
+                    if fresh_acct:
+                        acct = fresh_acct
+                        secrets_data = dict(fresh_acct["secrets"])
+                        if not secrets_data.get("token_url") and token_url:
+                            secrets_data["token_url"] = token_url
+                    fresh_expires = float(secrets_data.get("expires_at") or 0)
+                    fresh_refresh = str(secrets_data.get("refresh_token") or "")
+                    fresh_token_url = str(secrets_data.get("token_url") or token_url or "")
+                    if fresh_refresh and fresh_token_url and (not fresh_expires or time.time() >= (fresh_expires - 60)):
+                        secrets_data["token_url"] = fresh_token_url
+                        try:
+                            self._refresh_oauth2(acct, secrets_data)
+                        except Exception as exc:
+                            self._log_refresh_failure(account_id, str(acct.get("provider") or ""), "oauth2", exc)
+                    elif self._should_refresh_instagram_token(acct, secrets_data):
+                        try:
+                            self._refresh_instagram_long_lived(acct, secrets_data)
+                        except Exception as exc:
+                            self._log_refresh_failure(
+                                account_id, str(acct.get("provider") or ""), "instagram_long_lived", exc
+                            )
             access_token = str(secrets_data.get("access_token") or "")
             headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
             env = {k: str(v) for k, v in secrets_data.items() if isinstance(v, (str, int, float))}
@@ -485,10 +524,18 @@ class UpstreamManager:
 
         if auth_type == "bearer":
             if self._should_refresh_instagram_token(acct, secrets_data):
-                try:
-                    self._refresh_instagram_long_lived(acct, secrets_data)
-                except Exception:
-                    pass
+                with self._get_account_refresh_lock(account_id):
+                    fresh_acct = self._store.get_account(account_id, include_secrets=True)
+                    if fresh_acct:
+                        acct = fresh_acct
+                        secrets_data = dict(fresh_acct["secrets"])
+                    if self._should_refresh_instagram_token(acct, secrets_data):
+                        try:
+                            self._refresh_instagram_long_lived(acct, secrets_data)
+                        except Exception as exc:
+                            self._log_refresh_failure(
+                                account_id, str(acct.get("provider") or ""), "instagram_long_lived", exc
+                            )
             token = str(secrets_data.get("token") or secrets_data.get("access_token") or "")
             env = {str(k): str(v) for k, v in secrets_data.items() if isinstance(v, (str, int, float))}
             if token:
@@ -1034,6 +1081,32 @@ class UpstreamManager:
             return True
         return False
 
+    @staticmethod
+    def _is_http_session_expired(exc: Exception) -> bool:
+        """Return True ONLY for explicit HTTP MCP session-expiry responses (404 or session-invalid 400)."""
+        if not isinstance(exc, urllib.error.HTTPError):
+            return False
+        if exc.code == 404:
+            return True
+        if exc.code == 400:
+            body_text = ""
+            fp = getattr(exc, "fp", None)
+            if fp is not None:
+                try:
+                    pos = fp.tell() if hasattr(fp, "tell") else None
+                    raw = fp.read()
+                    if pos is not None and hasattr(fp, "seek"):
+                        fp.seek(pos)
+                    if isinstance(raw, (bytes, bytearray)):
+                        body_text = raw.decode("utf-8", errors="replace")
+                    elif isinstance(raw, str):
+                        body_text = raw
+                except Exception:
+                    body_text = ""
+            haystack = f"{exc.reason or ''} {body_text}".lower()
+            return "session" in haystack
+        return False
+
     def _http_rpc_url(
         self,
         session_key: str,
@@ -1043,15 +1116,16 @@ class UpstreamManager:
         params: dict[str, Any],
         timeout: float,
         *,
-        retry_on_timeout: bool = True,
+        retry_on_timeout: bool = False,
     ) -> dict[str, Any]:
+        del retry_on_timeout  # Never retry timeouts or parsed JSON-RPC errors; only explicit session expiry.
         with self._lock:
             sid = self._http_sessions.get(session_key, "")
         if not sid:
             try:
                 sid = self._ensure_http_session(session_key, url, headers, timeout)
             except Exception as exc:
-                if not retry_on_timeout and self._is_timeout_error(exc):
+                if self._is_timeout_error(exc):
                     raise
                 sid = ""
 
@@ -1064,12 +1138,16 @@ class UpstreamManager:
                     self._http_sessions[session_key] = new_sid
             return result
         except Exception as exc:
-            if not retry_on_timeout and self._is_timeout_error(exc):
+            # Retry/re-init ONLY on explicit HTTP session-expiry (404 or session-invalid 400).
+            # NEVER retry on TimeoutError, parsed JSON-RPC errors, or arbitrary upstream failures.
+            if not self._is_http_session_expired(exc):
                 raise
-            # Session may have expired on the remote MCP server; re-initialize once and retry
+            with self._lock:
+                self._http_sessions.pop(session_key, None)
             sid = self._ensure_http_session(session_key, url, headers, timeout)
             call_headers = {**headers, **({"Mcp-Session-Id": sid} if sid else {})}
-            result, _ = self._http_post_raw(url, call_headers, body, timeout)
+            retry_body = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params}
+            result, _ = self._http_post_raw(url, call_headers, retry_body, timeout)
             return result
 
     def _http_rpc(

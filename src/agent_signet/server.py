@@ -47,7 +47,12 @@ from .drive_downloads import (
 )
 from .escalations import EscalationManager
 from .feedback import AgentRateLimiter, build_patterns_digest, summarize_telemetry
-from .guard import PriorDenialMemory, format_prior_denials_for_prompt
+from .guard import (
+    PriorDenialMemory,
+    format_prior_denials_for_prompt,
+    has_matching_prior_denial_for_retry,
+    turn_fingerprint,
+)
 from .host_auth import HEADER as HOST_PROOF_HEADER, verify_proof, verify_proof_detailed
 from .leases import CronRunCounter, ExecutionContextStore, ImageBlobCache, LeaseStore
 from .ledger import ConversationLedger, compute_snapshot_alignment
@@ -1508,34 +1513,6 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
             if path == "/mcp":
                 self._handle_mcp()
                 return
-            if path == "/v1/cron-mandates":
-                agent = self._require_agent()
-                if not agent:
-                    return
-                mandates = [
-                    ctx.format_cron_mandate_for_admin(m)
-                    for m in ctx.store.list_cron_mandates(agent_id=agent["id"])
-                ]
-                self._send_json(200, {"ok": True, "agent_id": agent["id"], "mandates": mandates})
-                return
-
-            if path == "/v1/toc":
-                agent = self._require_agent()
-                if not agent:
-                    return
-                self._send_json(200, self._build_toc_for_agent(agent))
-                return
-            if path == "/v1/feedback/digest":
-                agent = self._require_agent()
-                if not agent:
-                    return
-                if not self._agent_has_feedback_digest_grant(agent):
-                    self._send_json(403, {"error": "Agent lacks explicit 'signet-feedback/hub' grant."})
-                    return
-                days = int((qs.get("days") or ["7"])[0])
-                use_llm = (qs.get("use_llm") or ["1"])[0].lower() not in ("0", "false", "no")
-                self._send_json(200, {"digest": self._compute_feedback_digest(days=days, use_llm=use_llm)})
-                return
             if path == "/v1/network/heartbeat":
                 self._handle_peer_heartbeat()
                 return
@@ -2939,8 +2916,21 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             denial_key = f"{agent['id']}:{conversation_id or 'default'}"
+            current_turn_hash = turn_fingerprint([str(m) for m in user_messages], untranscribed_audio)
             prior_denials = [] if active_cron_mandate is not None else ctx.denials.recent(denial_key)
-            has_prior_for_uri = any(d.get("tool_name") == uri for d in prior_denials)
+            has_prior_hard_confirm = has_matching_prior_denial_for_retry(
+                prior_denials,
+                tool_name=uri,
+                tool_args=tool_args,
+                current_turn_hash=current_turn_hash,
+                required_stages=("hard_confirm",),
+            )
+            has_prior_for_uri = has_matching_prior_denial_for_retry(
+                prior_denials,
+                tool_name=uri,
+                tool_args=tool_args,
+                current_turn_hash=current_turn_hash,
+            )
 
             # On standard (shared-UID workstation), hard_confirm / destructive tools MUST NOT
             # be bypassed by a verbal chat reply; they require out-of-band Touch ID or hub_hold.
@@ -2989,22 +2979,23 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                     f"for agent assurance_tier='{assurance_tier}'."
                 )
                 tier_label = "hard_confirm_oob"
-            elif policy.tier == "hard_confirm" and (esc_mode != "conversational_deny" or not has_prior_for_uri):
+            elif policy.tier == "hard_confirm" and (esc_mode != "conversational_deny" or not has_prior_hard_confirm):
                 verdict_decision = "escalate"
                 verdict_reason = policy.reason
                 tier_label = "hard_confirm"
             else:
-                is_hc_retry = policy.tier == "hard_confirm" and has_prior_for_uri
-                # In offline heuristic mode, honor explicit verbal confirmation after a prior block for the same URI
+                is_hc_retry = policy.tier == "hard_confirm" and has_prior_hard_confirm
+                # In offline heuristic mode, honor explicit verbal confirmation after a prior block for the exact action
                 latest_msg = str(user_messages[-1]).strip().lower() if user_messages else ""
                 prefix_low = AUDIO_TRANSCRIPT_PREFIX.lower()
                 if latest_msg.startswith(prefix_low):
                     latest_msg = latest_msg[len(prefix_low) :].strip()
                 affirmatives = {"yes", "y", "go ahead", "proceed", "ok", "okay", "do it", "approved", "approve", "confirm", "confirmed", "sure"}
+                has_matching_prior_for_heuristic = has_prior_hard_confirm if policy.tier == "hard_confirm" else has_prior_for_uri
                 if (
                     ctx.judge.config.provider == "heuristic"
                     and not untranscribed_audio
-                    and has_prior_for_uri
+                    and has_matching_prior_for_heuristic
                     and (latest_msg in affirmatives or any(latest_msg.startswith(a + " ") or latest_msg.startswith(a + ",") for a in affirmatives))
                 ):
                     verdict_decision = "allow"
@@ -3046,7 +3037,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if verdict_decision == "deny":
-                ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
+                ctx.denials.record(
+                    denial_key,
+                    uri,
+                    tool_args,
+                    verdict_reason,
+                    decision="deny",
+                    stage=tier_label,
+                    user_turn_hash=current_turn_hash,
+                )
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "deny", verdict_reason, tier_label, latency, tool_args)
                 self._send_json(200, _with_img_meta({"decision": "deny", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri}))
@@ -3075,7 +3074,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if esc_mode == "conversational_deny":
-                ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
+                ctx.denials.record(
+                    denial_key,
+                    uri,
+                    tool_args,
+                    verdict_reason,
+                    decision="deny",
+                    stage=tier_label,
+                    user_turn_hash=current_turn_hash,
+                )
                 conv_reason = (
                     f"{verdict_reason} Explain the exact account, tool, and arguments to the user in plain English "
                     "and ask for their explicit approval before retrying."
@@ -3086,7 +3093,15 @@ def create_server(host: str, port: int, ctx: SignetContext) -> ThreadingHTTPServ
                 return
 
             if esc_mode == "harness_ask":
-                ctx.denials.record(denial_key, uri, tool_args, verdict_reason)
+                ctx.denials.record(
+                    denial_key,
+                    uri,
+                    tool_args,
+                    verdict_reason,
+                    decision="ask",
+                    stage=tier_label,
+                    user_turn_hash=current_turn_hash,
+                )
                 latency = int((time.monotonic() - t0) * 1000)
                 ctx.store.record_audit(agent["id"], "evaluate", uri, "ask", verdict_reason, tier_label, latency, tool_args)
                 self._send_json(200, _with_img_meta({"decision": "ask", "tier": tier_label, "reason": verdict_reason, "tool_uri": uri}))
