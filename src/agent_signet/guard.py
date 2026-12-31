@@ -356,7 +356,7 @@ def _check_vps_ssh_hard_rails(cmd: str, _depth: int = 0) -> str | None:
             if not remote_cmd_tokens and not is_request_flow:
                 return (
                     f"Bare '{prog}' without an explicit remote command opens an unaudited interactive/stdin shell "
-                    "and requires explicit confirmation."
+                    f"and requires explicit confirmation (pass an explicit remote command argument, e.g. `{prog} '<command>'`)."
                 )
             if seg_piped_in or stdin_redirected:
                 remote_joined = " ".join(remote_cmd_tokens).strip()
