@@ -192,28 +192,24 @@ def _read_image_file_b64(file_path: str, max_bytes: int = 8 * 1024 * 1024) -> tu
     return "", ""
 
 
+_POSTTOOL_CHROME_RE = re.compile(
+    r"^(?:mcp__(?:chrome[_-]devtools)(?:[_-][0-9a-f]{6,16})?__|mcp_(?:chrome[_-]devtools)(?:[_-][0-9a-f]{8,16})?_)(.+)$",
+    re.IGNORECASE,
+)
+_POSTTOOL_CUA_RE = re.compile(
+    r"^(?:mcp__(?:cua[_-]driver|cua|riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{6,16})?__|mcp_(?:cua[_-]driver|cua|riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{8,16})?_)(.+)$",
+    re.IGNORECASE,
+)
+
+
 def _strip_browser_prefix(name: str) -> tuple[str, str]:
     low = (name or "").strip().lower()
-    for prefix in (
-        "mcp_chrome_devtools_",
-        "mcp__chrome_devtools__",
-        "mcp_chrome-devtools_",
-        "mcp__chrome-devtools__",
-    ):
-        if low.startswith(prefix):
-            return "chrome_devtools", low[len(prefix) :]
-    for prefix in (
-        "mcp_cua_driver_",
-        "mcp__cua_driver__",
-        "mcp_cua-driver_",
-        "mcp__cua-driver__",
-        "mcp_cua_",
-        "mcp__cua__",
-        "mcp_riptide_hermes_browser_",
-        "mcp__riptide_hermes_browser__",
-    ):
-        if low.startswith(prefix):
-            return "cua_driver", low[len(prefix) :]
+    m = _POSTTOOL_CHROME_RE.match(low)
+    if m is not None:
+        return "chrome_devtools", m.group(1)
+    m = _POSTTOOL_CUA_RE.match(low)
+    if m is not None:
+        return "cua_driver", m.group(1)
     if low in ("cua_observe", "cua_browser", "cua_desktop"):
         return "cua_driver", low
     return "", ""

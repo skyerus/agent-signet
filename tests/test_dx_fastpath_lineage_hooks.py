@@ -552,5 +552,138 @@ class TestFastHookStartupAndLoopbackHTTP(unittest.TestCase):
         self.assertTrue(hasattr(pretool_mod.urllib.request, "urlopen"))
 
 
+class TestHashedBrowserMcpAndStageASinglePass(unittest.TestCase):
+    def test_hashed_browser_mcp_server_names_recognized_across_core_and_adapters(self) -> None:
+        from agent_signet import browser, guard, purchases
+        import adapters.hermes as hermes_mod
+        import adapters.posttool_hook as posttool_mod
+        import adapters.pretool_hook as pretool_mod
+
+        readonly_cases = [
+            ("mcp__chrome_devtools_f62ba713__take_snapshot", "chrome_devtools", "take_snapshot"),
+            ("mcp__chrome_devtools_926d64e1__wait_for", "chrome_devtools", "wait_for"),
+            ("mcp__chrome-devtools-f62ba713__select_page", "chrome_devtools", "select_page"),
+            ("mcp_chrome_devtools_deadbeef_take_screenshot", "chrome_devtools", "take_screenshot"),
+            ("mcp__cua_driver_12345678__get_window_state", "cua_driver", "get_window_state"),
+            ("mcp__cua-driver_abcdef12__get_browser_state", "cua_driver", "get_browser_state"),
+            ("mcp__riptide_hermes_browser_abcd1234__cua_observe", "cua_driver", "cua_observe"),
+        ]
+        mutating_cases = [
+            ("mcp__chrome_devtools_f62ba713__click", "chrome_devtools", "click"),
+            ("mcp__chrome_devtools_f62ba713__fill_form", "chrome_devtools", "fill_form"),
+            ("mcp__chrome_devtools_f62ba713__navigate_page", "chrome_devtools", "navigate_page"),
+            ("mcp__cua_driver_12345678__click", "cua_driver", "click"),
+            ("mcp__riptide_hermes_browser_abcd1234__cua_browser", "cua_driver", "cua_browser"),
+            ("mcp__riptide_hermes_browser_abcd1234__computer_use", "hermes_browser", "computer_use"),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="signet-hashed-browser-") as td:
+            engine = LocalGuardEngine(Path(td) / "guard.json", judge_config=JudgeConfig(provider="heuristic"))
+            try:
+                for tool_name, expected_driver, expected_action in readonly_cases:
+                    self.assertTrue(browser.is_browser_tool(tool_name), tool_name)
+                    self.assertEqual(browser._strip_browser_prefix(tool_name), (expected_driver, expected_action))
+                    self.assertTrue(pretool_mod._is_readonly_chrome_tool(tool_name), tool_name)
+                    if expected_driver == "chrome_devtools":
+                        self.assertTrue(pretool_mod._is_chrome_devtools_tool(tool_name), tool_name)
+                        self.assertEqual(posttool_mod._strip_browser_prefix(tool_name), ("chrome_devtools", expected_action))
+                    else:
+                        self.assertEqual(posttool_mod._strip_browser_prefix(tool_name), ("cua_driver", expected_action))
+                        self.assertTrue(hermes_mod._is_browser_tool(tool_name), tool_name)
+                        self.assertTrue(hermes_mod._is_readonly_browser_tool(tool_name), tool_name)
+
+                    # Read-only browser calls hit BrowserJudgeEngine 0ms fast-path (no LLM judge)
+                    res = engine.evaluate(tool_name=tool_name, tool_args={}, user_messages=["Check TestFlight"])
+                    self.assertEqual(res["stage"], "browser_fast_path_readonly", (tool_name, res))
+                    self.assertEqual(res["decision"], "auto_approve", (tool_name, res))
+
+                for tool_name, expected_driver, expected_action in mutating_cases:
+                    self.assertTrue(browser.is_browser_tool(tool_name), tool_name)
+                    self.assertEqual(browser._strip_browser_prefix(tool_name), (expected_driver, expected_action))
+                    self.assertFalse(pretool_mod._is_readonly_chrome_tool(tool_name), tool_name)
+                    res = engine.evaluate(tool_name=tool_name, tool_args={"uid": "1_1"}, user_messages=["Click submit"])
+                    # Must stay inside BrowserJudgeEngine (never fall through to generic guard_judge)
+                    self.assertTrue(
+                        str(res["stage"]).startswith("browser_"),
+                        f"{tool_name} bypassed BrowserJudgeEngine: {res}",
+                    )
+
+                # Non-browser tools must never falsely match
+                for non_browser in ("chrome_handoff", "mcp__other_f62ba713__click", "mcp__pique_world__list"):
+                    self.assertFalse(browser.is_browser_tool(non_browser), non_browser)
+
+                # Hashed Signet hub server detection
+                self.assertTrue(pretool_mod._is_signet_hub_tool("mcp__agent-signet_deadbeef__signet_execute", "agent-signet"))
+                self.assertTrue(pretool_mod._is_signet_hub_tool("mcp__agent_signet_12345678__signet_search", "agent-signet"))
+
+                # Purchase normalization strips hashed prefixes
+                self.assertEqual(purchases._normalize_action_tool("mcp__riptide_hermes_browser_abcd1234__cua_browser"), "cua_browser")
+                self.assertEqual(purchases._normalize_action_tool("mcp_cua_driver_12345678_cua_desktop"), "cua_desktop")
+
+                # Hashed browser/signet servers cannot be allowlisted in guard.json
+                for disallowed in (
+                    "chrome_devtools_f62ba713",
+                    "chrome-devtools-926d64e1",
+                    "cua_driver_12345678",
+                    "riptide_hermes_browser_abcd1234",
+                    "agent-signet_deadbeef",
+                ):
+                    with self.assertRaises(ValueError, msg=f"Should reject {disallowed}"):
+                        guard.validate_allowed_mcp_server_name(disallowed)
+            finally:
+                engine.close()
+
+    def test_stage_a_single_pass_mixed_paths_and_symlink_skill_root(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="signet-stagea-mixed-") as td:
+            home = Path(td).resolve()
+            ws = home / ".t3" / "scratch" / "s1"
+            ws.mkdir(parents=True)
+            (ws / "local.txt").write_text("hi\n", encoding="utf-8")
+
+            real_skills = home / "real-skills" / "demo"
+            real_skills.mkdir(parents=True)
+            (real_skills / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+            sym_skills_root = home / ".gemini" / "config" / "skills"
+            sym_skills_root.parent.mkdir(parents=True)
+            sym_skills_root.symlink_to(home / "real-skills")
+
+            repo = home / "web" / "proj"
+            _init_git_repo(repo)
+            (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+            engine = LocalGuardEngine(home / ".agent-signet" / "guard.json", judge_config=JudgeConfig(provider="heuristic"))
+            try:
+                with mock.patch("pathlib.Path.home", return_value=home):
+                    # Symlinked skill root itself still fast-passes SKILL.md
+                    v_skill = engine._stage_a_fast_path(
+                        "read_file",
+                        {"Path": str(sym_skills_root / "demo" / "SKILL.md")},
+                        [str(ws)],
+                    )
+                    self.assertIsNotNone(v_skill)
+                    assert v_skill is not None
+                    self.assertEqual(v_skill["stage"], "fast_path_skill_doc_read")
+
+                    # Multi-path read combining workspace + ~/web repo returns local_repo tier
+                    v_mix = engine._stage_a_fast_path(
+                        "read_file",
+                        {"Path": str(ws / "local.txt"), "FilePath": str(repo / "app.py")},
+                        [str(ws)],
+                    )
+                    self.assertIsNotNone(v_mix)
+                    assert v_mix is not None
+                    self.assertEqual(v_mix["stage"], "fast_path_local_repo_read")
+
+                    # Multi-path read combining workspace + .env MUST fail closed to Stage B
+                    v_bad = engine._stage_a_fast_path(
+                        "read_file",
+                        {"Path": str(ws / "local.txt"), "FilePath": str(repo / ".env")},
+                        [str(ws)],
+                    )
+                    self.assertIsNone(v_bad)
+            finally:
+                engine.close()
+
+
 if __name__ == "__main__":
     unittest.main()

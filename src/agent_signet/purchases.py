@@ -168,13 +168,18 @@ def _clean_text(value: Any, *, field: str, max_len: int, required: bool = False)
     return text
 
 
+_ACTION_TOOL_PREFIX_RE = re.compile(
+    r"^mcp_(?:riptide[_-]hermes[_-]browser|cua[_-]driver|cua)(?:[_-][0-9a-f]{8,16})?_(.+)$",
+    re.IGNORECASE,
+)
+
+
 def _normalize_action_tool(tool_name: str) -> str:
     clean = _clean_text(tool_name, field="action_tool", max_len=128, required=True)
     base = clean.split("__")[-1]
-    for prefix in ("mcp_riptide_hermes_browser_", "mcp_cua_driver_", "mcp_cua-driver_", "mcp_cua_"):
-        if base.startswith(prefix):
-            base = base[len(prefix) :]
-            break
+    m = _ACTION_TOOL_PREFIX_RE.match(base)
+    if m is not None:
+        base = m.group(1)
     if base not in ALLOWED_ACTION_TOOLS:
         raise ValueError(f"Unsupported checkout action tool '{clean}'")
     return base
