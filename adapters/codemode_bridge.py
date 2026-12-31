@@ -33,6 +33,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import secrets
 import select
 import socket
@@ -836,7 +837,7 @@ _allowed_builtin_names = (
     "enumerate", "filter", "float", "frozenset", "hash", "hex", "int", "isinstance", "iter",
     "len", "list", "map", "max", "min", "next", "oct", "ord", "pow", "range", "repr",
     "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip",
-    "Exception", "StopIteration", "ValueError", "KeyError", "TypeError", "RuntimeError", "IndexError",
+    "Exception", "StopIteration", "AssertionError", "ValueError", "KeyError", "TypeError", "RuntimeError", "IndexError",
 )
 _safe_builtins = {k: getattr(builtins, k) for k in _allowed_builtin_names}
 _safe_builtins["print"] = _safe_print
@@ -872,7 +873,7 @@ def _run_sandbox(code_obj, env_dict, exec_fn, out_buf, write_fn, flush_fn, dumps
         write_fn(dumps_fn({"rpc": "done", "ok": False, "error": str(exc), "stdout": out_buf.getvalue()}, ensure_ascii=True) + "\n")
         flush_fn()
     except Exception:
-        write_fn(dumps_fn({"rpc": "done", "ok": False, "error": fmt_exc_fn(limit=6), "stdout": out_buf.getvalue()}, ensure_ascii=True) + "\n")
+        write_fn(dumps_fn({"rpc": "done", "ok": False, "error": fmt_exc_fn(limit=-6), "stdout": out_buf.getvalue()}, ensure_ascii=True) + "\n")
         flush_fn()
 
 _compiled = _real_compile(_code, "<signet_execute>", "exec")
@@ -894,6 +895,107 @@ del _k
 
 _runner(*_runner_args)
 """
+
+_SANDBOX_FRAME_RE = re.compile(r'^  File "<signet_execute>", line (\d+), in .+$')
+_RUNNER_FRAME_RE = re.compile(r'^  File "<string>", line \d+, in .+$')
+_MAX_TRACEBACK_SNIPPET_CHARS = 240
+
+
+def _format_traceback_snippet(
+    text: str,
+    max_len: int = _MAX_TRACEBACK_SNIPPET_CHARS,
+    *,
+    collapse_whitespace: bool = False,
+) -> str:
+    cleaned = " ".join(text.strip().split()) if collapse_whitespace else text.strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 15].rstrip() + "... [truncated]"
+
+
+def _extract_assertion_expression(code: str, lineno: int, code_lines: list[str]) -> str:
+    """Return the failing `assert` test expression covering `lineno`, or empty string if not an `assert`."""
+    try:
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError:
+        return ""
+    matches: list[tuple[int, ast.Assert]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            start = getattr(node, "lineno", 0) or 0
+            end = getattr(node, "end_lineno", start) or start
+            if start <= lineno <= end:
+                matches.append((end - start, node))
+    if not matches:
+        return ""
+    min_span = min(span for span, _ in matches)
+    narrowest = [node for span, node in matches if span == min_span]
+    if len(narrowest) == 1:
+        target = narrowest[0]
+        seg = ast.get_source_segment(code, target.test)
+        if seg:
+            return _format_traceback_snippet(seg, collapse_whitespace=True)
+        try:
+            return _format_traceback_snippet(ast.unparse(target.test), collapse_whitespace=True)
+        except Exception:
+            pass
+    if 1 <= lineno <= len(code_lines):
+        return _format_traceback_snippet(code_lines[lineno - 1])
+    return ""
+
+
+def _enrich_sandbox_traceback(code: str, err_text: str) -> str:
+    """Attach failing `<signet_execute>` source lines and bare `AssertionError` expression context."""
+    if not code or not err_text or '  File "<signet_execute>", line ' not in err_text:
+        return err_text
+
+    code_lines = code.splitlines()
+    tb_lines = err_text.splitlines()
+    out_lines: list[str] = []
+    section_last_lineno: int | None = None
+    expecting_exc_line = False
+    i = 0
+    n = len(tb_lines)
+    while i < n:
+        line = tb_lines[i]
+        if _RUNNER_FRAME_RE.match(line):
+            i += 1
+            while i < n and tb_lines[i].startswith("    "):
+                i += 1
+            continue
+        m = _SANDBOX_FRAME_RE.match(line)
+        if m:
+            lineno = int(m.group(1))
+            section_last_lineno = lineno
+            expecting_exc_line = True
+            out_lines.append(line)
+            has_src = (i + 1 < n) and tb_lines[i + 1].startswith("    ")
+            if not has_src and 1 <= lineno <= len(code_lines):
+                src_line = code_lines[lineno - 1].strip()
+                if src_line:
+                    out_lines.append(f"    {_format_traceback_snippet(src_line)}")
+            i += 1
+            continue
+        if line.startswith("    ") and expecting_exc_line:
+            out_lines.append(line)
+            i += 1
+            continue
+        if expecting_exc_line and line == "AssertionError" and section_last_lineno is not None:
+            expr = _extract_assertion_expression(code, section_last_lineno, code_lines)
+            out_lines.append(f"AssertionError: {expr}" if expr else line)
+            section_last_lineno = None
+            expecting_exc_line = False
+            i += 1
+            continue
+        if line.strip() == "Traceback (most recent call last):":
+            section_last_lineno = None
+            expecting_exc_line = False
+        elif line.strip():
+            expecting_exc_line = False
+        out_lines.append(line)
+        i += 1
+
+    return "\n".join(out_lines)
 
 
 def _format_syntax_error_hint(code: str, exc: SyntaxError) -> str:
@@ -2190,7 +2292,8 @@ class CodeModeBridge:
                                 }
                             )
                         return {"content": [{"type": "text", "text": stdout or "(no output)"}]}
-                    err_text = str(msg.get("error") or "Execution failed")
+                    raw_err = str(msg.get("error") or "Execution failed")
+                    err_text = _enrich_sandbox_traceback(code, raw_err)
                     self._emit_telemetry(
                         {
                             "event_type": "execute_error",

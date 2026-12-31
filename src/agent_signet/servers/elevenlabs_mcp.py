@@ -77,8 +77,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "text_to_speech",
         "description": (
-            "Generate studio-quality voiceover audio with ElevenLabs and cache it in the Hub by media_id. "
-            "Consumes character quota; optionally returns inline base64 when return_inline_b64=true and size fits."
+            "Generate studio-quality voiceover audio with ElevenLabs (requires explicit user approval; consumes character quota). "
+            "Caches audio in the Hub by media_id; optionally returns inline base64 when return_inline_b64=true and size fits."
         ),
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {
