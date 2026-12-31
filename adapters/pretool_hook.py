@@ -241,16 +241,22 @@ READONLY_CUA_ACTIONS = frozenset(
 )
 
 
+_CHROME_DEVTOOLS_TOOL_RE = re.compile(
+    r"^(?:mcp__(?:chrome[_-]devtools)(?:[_-][0-9a-f]{6,16})?__|mcp_(?:chrome[_-]devtools)(?:[_-][0-9a-f]{8,16})?_)(.+)$",
+    re.IGNORECASE,
+)
+_CUA_DRIVER_TOOL_RE = re.compile(
+    r"^(?:mcp__(?:cua[_-]driver|cua)(?:[_-][0-9a-f]{6,16})?__|mcp_(?:cua[_-]driver|cua)(?:[_-][0-9a-f]{8,16})?_)(.+)$",
+    re.IGNORECASE,
+)
+_HERMES_BROWSER_TOOL_RE = re.compile(
+    r"^(?:mcp__(?:riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{6,16})?__|mcp_(?:riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{8,16})?_)(.+)$",
+    re.IGNORECASE,
+)
+
+
 def _is_chrome_devtools_tool(tool_name: str) -> bool:
-    low = (tool_name or "").strip().lower()
-    return low.startswith(
-        (
-            "mcp_chrome_devtools_",
-            "mcp__chrome_devtools__",
-            "mcp_chrome-devtools_",
-            "mcp__chrome-devtools__",
-        )
-    )
+    return _CHROME_DEVTOOLS_TOOL_RE.match((tool_name or "").strip()) is not None
 
 
 def _normalize_page_id(raw: Any) -> str:
@@ -980,30 +986,19 @@ READONLY_HERMES_BROWSER_ACTIONS = frozenset(
 
 
 def _is_readonly_chrome_tool(tool_name: str) -> bool:
-    low = (tool_name or "").strip().lower()
+    raw = (tool_name or "").strip()
+    low = raw.lower()
     if low in READONLY_HERMES_BROWSER_ACTIONS:
         return True
-    for prefix in (
-        "mcp_chrome_devtools_",
-        "mcp__chrome_devtools__",
-        "mcp_chrome-devtools_",
-        "mcp__chrome-devtools__",
-    ):
-        if low.startswith(prefix):
-            return low[len(prefix) :] in READONLY_CHROME_ACTIONS
-    for prefix in (
-        "mcp_cua_driver_",
-        "mcp__cua_driver__",
-        "mcp_cua-driver_",
-        "mcp__cua-driver__",
-        "mcp_cua_",
-        "mcp__cua__",
-    ):
-        if low.startswith(prefix):
-            return low[len(prefix) :] in READONLY_CUA_ACTIONS
-    for prefix in ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__"):
-        if low.startswith(prefix) and low[len(prefix) :] in READONLY_HERMES_BROWSER_ACTIONS:
-            return True
+    m = _CHROME_DEVTOOLS_TOOL_RE.match(raw)
+    if m is not None:
+        return m.group(1).lower() in READONLY_CHROME_ACTIONS
+    m = _CUA_DRIVER_TOOL_RE.match(raw)
+    if m is not None:
+        return m.group(1).lower() in READONLY_CUA_ACTIONS
+    m = _HERMES_BROWSER_TOOL_RE.match(raw)
+    if m is not None:
+        return m.group(1).lower() in READONLY_HERMES_BROWSER_ACTIONS
     return False
 
 
@@ -2322,25 +2317,23 @@ def _is_signet_hub_tool(tool_name: str, server_filter: str) -> bool:
         f"mcp__{norm}__",
         f"mcp_{norm}_",
     )
-    return any(tool_name.startswith(p) for p in prefixes)
+    if any(tool_name.startswith(p) for p in prefixes):
+        return True
+    if tool_name.startswith("mcp__"):
+        esc_a = re.escape(server_filter)
+        esc_b = re.escape(norm)
+        if re.match(rf"^mcp__(?:{esc_a}|{esc_b})(?:[_-][0-9a-f]{{6,16}})?__", tool_name, re.IGNORECASE):
+            return True
+    return False
 
 
 def _is_cua_driver_mcp_tool(tool_name: str) -> bool:
-    low = (tool_name or "").strip().lower()
-    return low.startswith(
-        (
-            "mcp_cua_driver_",
-            "mcp__cua_driver__",
-            "mcp_cua-driver_",
-            "mcp__cua-driver__",
-            "mcp_cua_",
-            "mcp__cua__",
-        )
-    )
+    return _CUA_DRIVER_TOOL_RE.match((tool_name or "").strip()) is not None
 
 
 def _is_hub_browser_tool(tool_name: str) -> bool:
-    low = (tool_name or "").strip().lower()
+    raw = (tool_name or "").strip()
+    low = raw.lower()
     return low in (
         "computer_use",
         "chrome_input",
@@ -2349,9 +2342,7 @@ def _is_hub_browser_tool(tool_name: str) -> bool:
         "cua_desktop",
         "request_purchase_approval",
         "execute_approved_purchase",
-    ) or low.startswith(
-        ("mcp_riptide_hermes_browser_", "mcp__riptide_hermes_browser__")
-    )
+    ) or _HERMES_BROWSER_TOOL_RE.match(raw) is not None
 
 
 def _eval_local_guard(

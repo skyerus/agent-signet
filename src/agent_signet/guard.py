@@ -690,21 +690,74 @@ def _extract_paths(tool_args: dict[str, Any]) -> list[str]:
 
 
 _HOME_RESOLVED = Path.home().resolve()
+_SEP = os.sep
+_PROTECTED_PATH_PATTERNS_LOWER = tuple((p.lower(), p.lower().rstrip("/")) for p in PROTECTED_PATH_PATTERNS)
+_PROTECTED_WRITE_PATH_PATTERNS_LOWER = tuple((p.lower(), p.lower().rstrip("/")) for p in PROTECTED_WRITE_PATH_PATTERNS)
+
+
+def _resolve_home_pair() -> tuple[str, str]:
+    raw_home = str(Path.home())
+    try:
+        res_home = os.path.realpath(raw_home)
+    except Exception:
+        res_home = str(_HOME_RESOLVED)
+    return raw_home, res_home
+
+
+def _str_inside(target: str, root: str) -> bool:
+    if target == root:
+        return True
+    if root.endswith(_SEP):
+        return target.startswith(root)
+    return target.startswith(root + _SEP)
+
+
+def _rel_parts_under(target: str, root: str) -> tuple[str, ...] | None:
+    if target == root:
+        return ()
+    prefix = root if root.endswith(_SEP) else (root + _SEP)
+    if not target.startswith(prefix):
+        return None
+    tail = target[len(prefix) :]
+    return tuple(part for part in tail.split(_SEP) if part)
+
+
+def _build_path_ctx(path_str: str, raw_home: str, res_home: str) -> tuple[str, str, tuple[str, ...]]:
+    """Expand & realpath `path_str` once and return `(expanded, resolved_str, normalized_lower_candidates)`."""
+    expanded = os.path.expanduser(path_str)
+    cands: list[str] = [path_str]
+    if expanded != path_str:
+        cands.append(expanded)
+    if raw_home and expanded.startswith(raw_home):
+        tilde_exp = "~" + expanded[len(raw_home) :]
+        if tilde_exp not in cands:
+            cands.append(tilde_exp)
+    try:
+        resolved_str = os.path.realpath(expanded)
+    except Exception:
+        resolved_str = expanded
+    if resolved_str not in cands:
+        cands.append(resolved_str)
+    if res_home and resolved_str.startswith(res_home):
+        tilde_res = "~" + resolved_str[len(res_home) :]
+        if tilde_res not in cands:
+            cands.append(tilde_res)
+    norm_cands = tuple(c.replace("\\", "/").lower() for c in cands)
+    return expanded, resolved_str, norm_cands
 
 
 def _path_candidates(path_str: str) -> tuple[str, ...]:
+    raw_home, res_home = _resolve_home_pair()
     expanded = os.path.expanduser(path_str)
-    home = str(Path.home())
     cands: list[str] = [path_str, expanded]
-    if expanded.startswith(home):
-        cands.append("~" + expanded[len(home) :])
+    if raw_home and expanded.startswith(raw_home):
+        cands.append("~" + expanded[len(raw_home) :])
     try:
-        resolved = str(Path(expanded).resolve())
+        resolved = os.path.realpath(expanded)
         if resolved not in cands:
             cands.append(resolved)
-        resolved_home = str(Path.home().resolve())
-        if resolved.startswith(resolved_home):
-            tilde_res = "~" + resolved[len(resolved_home) :]
+        if res_home and resolved.startswith(res_home):
+            tilde_res = "~" + resolved[len(res_home) :]
             if tilde_res not in cands:
                 cands.append(tilde_res)
     except Exception:
@@ -748,31 +801,40 @@ def _command_references_protected_path(cmd: str) -> str | None:
     return None
 
 
-def _is_protected_path(path_str: str) -> bool:
-    for cand in _path_candidates(path_str):
-        norm = cand.replace("\\", "/").lower()
-        for pat in PROTECTED_PATH_PATTERNS:
-            pat_low = pat.lower()
+def _is_protected_norm(norm_cands: tuple[str, ...]) -> bool:
+    for norm in norm_cands:
+        for pat_low, pat_stripped in _PROTECTED_PATH_PATTERNS_LOWER:
             if pat_low == ".token":
                 if norm.endswith(".token") or "/.token" in norm or ".token/" in norm:
                     return True
                 continue
-            if pat_low in norm or norm.endswith(pat_low.rstrip("/")):
+            if pat_low in norm or norm.endswith(pat_stripped):
                 return True
     return False
 
 
-def _is_protected_write_path(path_str: str) -> bool:
-    for cand in _path_candidates(path_str):
-        norm = cand.replace("\\", "/").lower()
-        for pat in PROTECTED_WRITE_PATH_PATTERNS:
-            if pat in norm or norm.endswith(pat.rstrip("/")):
+def _is_protected_path(path_str: str) -> bool:
+    raw_home, res_home = _resolve_home_pair()
+    _, _, norm_cands = _build_path_ctx(path_str, raw_home, res_home)
+    return _is_protected_norm(norm_cands)
+
+
+def _is_protected_write_norm(norm_cands: tuple[str, ...]) -> bool:
+    for norm in norm_cands:
+        for pat_low, pat_stripped in _PROTECTED_WRITE_PATH_PATTERNS_LOWER:
+            if pat_low in norm or norm.endswith(pat_stripped):
                 return True
         if "/.t3/userdata/providers/antigravity/" in norm and (
             norm.endswith("/config/agents.md") or "/config/rules/" in norm
         ):
             return True
     return False
+
+
+def _is_protected_write_path(path_str: str) -> bool:
+    raw_home, res_home = _resolve_home_pair()
+    _, _, norm_cands = _build_path_ctx(path_str, raw_home, res_home)
+    return _is_protected_write_norm(norm_cands)
 
 
 _SENSITIVE_READ_FRAGMENTS = (
@@ -783,6 +845,7 @@ _SENSITIVE_READ_FRAGMENTS = (
     "/.docker/config.json",
     "/.kube/config",
 )
+_SENSITIVE_READ_FRAGMENTS_LOWER = tuple((f, f.rstrip("/")) for f in _SENSITIVE_READ_FRAGMENTS)
 _SENSITIVE_READ_BASENAMES = frozenset(
     {
         ".env",
@@ -803,23 +866,30 @@ _SENSITIVE_READ_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
 _SAFE_ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 
-def _is_sensitive_read_secret_path(path_str: str) -> bool:
-    """Return True if a path points to credentials, private keys, env secrets, or protected rules."""
-    if _is_protected_path(path_str) or _is_protected_write_path(path_str):
+def _is_sensitive_read_secret_norm(norm_cands: tuple[str, ...], *, protected_checked: bool = False) -> bool:
+    if not protected_checked and _is_protected_norm(norm_cands):
         return True
-    for cand in _path_candidates(path_str):
-        norm = cand.replace("\\", "/").lower()
-        for frag in _SENSITIVE_READ_FRAGMENTS:
-            if frag in norm or norm.endswith(frag.rstrip("/")):
+    if _is_protected_write_norm(norm_cands):
+        return True
+    for norm in norm_cands:
+        for frag, frag_stripped in _SENSITIVE_READ_FRAGMENTS_LOWER:
+            if frag in norm or norm.endswith(frag_stripped):
                 return True
         base = norm.rsplit("/", 1)[-1]
         if base in _SENSITIVE_READ_BASENAMES:
             return True
         if base.startswith(".env.") and base not in _SAFE_ENV_EXAMPLES:
             return True
-        if any(base.endswith(suf) for suf in _SENSITIVE_READ_SUFFIXES):
+        if base.endswith(_SENSITIVE_READ_SUFFIXES):
             return True
     return False
+
+
+def _is_sensitive_read_secret_path(path_str: str) -> bool:
+    """Return True if a path points to credentials, private keys, env secrets, or protected rules."""
+    raw_home, res_home = _resolve_home_pair()
+    _, _, norm_cands = _build_path_ctx(path_str, raw_home, res_home)
+    return _is_sensitive_read_secret_norm(norm_cands)
 
 
 _HARNESS_MCP_VARIANTS = frozenset({"antigravity", "antigravity-cli", "antigravity-acp"})
@@ -842,42 +912,35 @@ _DISALLOWED_MCP_SCHEMA_FILENAMES = frozenset(
 _DIR_READ_TOOLS = frozenset({"list_dir", "find_by_name", "grep_search"})
 
 
-def _extract_mcp_schema_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+def _extract_mcp_schema_rel_parts_str(
+    resolved_str: str,
+    res_home: str,
+    *,
+    resolved_art_str: str = "",
+) -> tuple[str, ...] | None:
     """Return path components relative to a trusted harness `<appDataDir>/mcp` root, or None."""
-    try:
-        home = Path.home().resolve()
-    except Exception:
-        home = _HOME_RESOLVED
-
-    roots: list[Path] = []
+    roots: list[str] = []
     for base_dotdir in (".gemini", ".riptide-antigravity"):
         for variant in _HARNESS_MCP_VARIANTS:
-            roots.append(home / base_dotdir / variant / "mcp")
+            roots.append(os.path.join(res_home, base_dotdir, variant, "mcp"))
 
-    if artifact_dir:
-        try:
-            art = Path(os.path.expanduser(artifact_dir)).resolve()
-            if art.parent.name == "brain" and len(art.parents) >= 2:
-                roots.append(art.parents[1] / "mcp")
-        except Exception:
-            pass
+    if resolved_art_str:
+        art_parent = os.path.dirname(resolved_art_str)
+        if os.path.basename(art_parent) == "brain":
+            app_data = os.path.dirname(art_parent)
+            if app_data and app_data != art_parent:
+                roots.append(os.path.join(app_data, "mcp"))
 
     for mcp_root in roots:
-        if resolved == mcp_root:
-            return ()
-        try:
-            return resolved.relative_to(mcp_root).parts
-        except ValueError:
-            continue
+        rel = _rel_parts_under(resolved_str, mcp_root)
+        if rel is not None:
+            return rel
 
-    # T3 Code Antigravity provider dirs: ~/.t3/userdata/providers/antigravity/<provider-id>/<variant>/mcp/...
-    t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
-    try:
-        t3_rel = resolved.relative_to(t3_agy_root).parts
-    except ValueError:
-        t3_rel = ()
+    t3_agy_root = os.path.join(res_home, ".t3", "userdata", "providers", "antigravity")
+    t3_rel = _rel_parts_under(resolved_str, t3_agy_root)
     if (
-        len(t3_rel) >= 3
+        t3_rel is not None
+        and len(t3_rel) >= 3
         and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(t3_rel[0])
         and t3_rel[1] in _HARNESS_MCP_VARIANTS
         and t3_rel[2] == "mcp"
@@ -887,28 +950,33 @@ def _extract_mcp_schema_rel_parts(resolved: Path, *, artifact_dir: str = "") -> 
     return None
 
 
-def _is_safe_mcp_schema_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
-    """Allowlist read-only access to non-secret harness MCP tool schema files (`instructions.md`, `<tool>.json`)."""
-    if not path_str or _is_sensitive_read_secret_path(path_str):
-        return False
-    try:
-        resolved = Path(os.path.expanduser(path_str)).resolve()
-    except Exception:
-        return False
-    if _is_sensitive_read_secret_path(str(resolved)):
-        return False
+def _extract_mcp_schema_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+    _, res_home = _resolve_home_pair()
+    resolved_art_str = ""
+    if artifact_dir:
+        try:
+            resolved_art_str = os.path.realpath(os.path.expanduser(artifact_dir))
+        except Exception:
+            resolved_art_str = ""
+    return _extract_mcp_schema_rel_parts_str(str(resolved), res_home, resolved_art_str=resolved_art_str)
 
-    rel_parts = _extract_mcp_schema_rel_parts(resolved, artifact_dir=artifact_dir)
+
+def _is_safe_mcp_schema_resolved(
+    resolved_str: str,
+    res_home: str,
+    *,
+    tool_name: str = "",
+    resolved_art_str: str = "",
+) -> bool:
+    rel_parts = _extract_mcp_schema_rel_parts_str(resolved_str, res_home, resolved_art_str=resolved_art_str)
     if rel_parts is None:
         return False
 
-    # Directory listing/search of `<appDataDir>/mcp` or `<appDataDir>/mcp/<server>`
     if len(rel_parts) == 0:
         return tool_name in _DIR_READ_TOOLS
     if len(rel_parts) == 1:
         return tool_name in _DIR_READ_TOOLS and bool(_SAFE_MCP_SCHEMA_NAME_RE.fullmatch(rel_parts[0]))
 
-    # Flat schema file read: `<appDataDir>/mcp/<server>/<instructions.md | <tool>.json>`
     if len(rel_parts) == 2:
         server_name, file_name = rel_parts
         if not _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(server_name):
@@ -923,68 +991,93 @@ def _is_safe_mcp_schema_path(path_str: str, *, tool_name: str = "", artifact_dir
     return False
 
 
+def _is_safe_mcp_schema_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
+    """Allowlist read-only access to non-secret harness MCP tool schema files (`instructions.md`, `<tool>.json`)."""
+    if not path_str:
+        return False
+    raw_home, res_home = _resolve_home_pair()
+    _, resolved_str, norm_cands = _build_path_ctx(path_str, raw_home, res_home)
+    if _is_sensitive_read_secret_norm(norm_cands):
+        return False
+    resolved_art_str = ""
+    if artifact_dir:
+        try:
+            resolved_art_str = os.path.realpath(os.path.expanduser(artifact_dir))
+        except Exception:
+            resolved_art_str = ""
+    return _is_safe_mcp_schema_resolved(
+        resolved_str,
+        res_home,
+        tool_name=tool_name,
+        resolved_art_str=resolved_art_str,
+    )
+
+
 _SAFE_SKILL_READ_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".toml"})
 
 
-def _extract_skill_read_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+def _extract_skill_read_rel_parts_str(
+    resolved_str: str,
+    res_home: str,
+    *,
+    resolved_art_str: str = "",
+) -> tuple[str, ...] | None:
     """Return path components relative to a trusted harness skill-documentation root, or None."""
-    try:
-        home = Path.home().resolve()
-    except Exception:
-        home = _HOME_RESOLVED
-
-    roots: list[Path] = [
-        home / ".gemini" / "config" / "skills",
-        home / ".codex" / "skills",
-        home / ".agents" / "skills",
-        home / ".local" / "share" / "skyerus-skills" / "skills",
-        home / "web" / "skills" / "skills",
+    roots: list[str] = [
+        os.path.join(res_home, ".gemini", "config", "skills"),
+        os.path.join(res_home, ".codex", "skills"),
+        os.path.join(res_home, ".agents", "skills"),
+        os.path.join(res_home, ".local", "share", "skyerus-skills", "skills"),
+        os.path.join(res_home, "web", "skills", "skills"),
     ]
     for base_dotdir in (".gemini", ".riptide-antigravity"):
         for variant in _HARNESS_MCP_VARIANTS:
-            roots.append(home / base_dotdir / variant / "builtin" / "skills")
+            roots.append(os.path.join(res_home, base_dotdir, variant, "builtin", "skills"))
 
-    if artifact_dir:
-        try:
-            art = Path(os.path.expanduser(artifact_dir)).resolve()
-            if art.parent.name == "brain" and len(art.parents) >= 2:
-                roots.append(art.parents[1] / "builtin" / "skills")
-        except Exception:
-            pass
+    if resolved_art_str:
+        art_parent = os.path.dirname(resolved_art_str)
+        if os.path.basename(art_parent) == "brain":
+            app_data = os.path.dirname(art_parent)
+            if app_data and app_data != art_parent:
+                roots.append(os.path.join(app_data, "builtin", "skills"))
 
     for skill_root in roots:
-        try:
-            res_root = skill_root.resolve()
-        except Exception:
-            res_root = skill_root
-        if resolved == res_root:
-            return ()
-        try:
-            return resolved.relative_to(res_root).parts
-        except ValueError:
-            continue
+        rel = _rel_parts_under(resolved_str, skill_root)
+        if rel is not None:
+            return rel
+        # Handle symlinked skill root directories without resolving nonexistent paths
+        if os.path.islink(skill_root):
+            try:
+                res_root = os.path.realpath(skill_root)
+            except Exception:
+                res_root = skill_root
+            if res_root != skill_root:
+                rel = _rel_parts_under(resolved_str, res_root)
+                if rel is not None:
+                    return rel
 
     # Repo-local canonical skills dirs: ~/web/<repo>/.agents/skills/...
-    web_root = home / "web"
-    try:
-        web_rel = resolved.relative_to(web_root.resolve()).parts
-    except Exception:
-        web_rel = ()
+    web_root = os.path.join(res_home, "web")
+    web_rel = _rel_parts_under(resolved_str, web_root)
+    if web_rel is None and os.path.islink(web_root):
+        try:
+            web_rel = _rel_parts_under(resolved_str, os.path.realpath(web_root))
+        except Exception:
+            web_rel = None
     if (
-        len(web_rel) >= 3
+        web_rel is not None
+        and len(web_rel) >= 3
         and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(web_rel[0])
         and web_rel[1] == ".agents"
         and web_rel[2] == "skills"
     ):
         return web_rel[3:]
 
-    t3_agy_root = home / ".t3" / "userdata" / "providers" / "antigravity"
-    try:
-        t3_rel = resolved.relative_to(t3_agy_root).parts
-    except ValueError:
-        t3_rel = ()
+    t3_agy_root = os.path.join(res_home, ".t3", "userdata", "providers", "antigravity")
+    t3_rel = _rel_parts_under(resolved_str, t3_agy_root)
     if (
-        len(t3_rel) >= 4
+        t3_rel is not None
+        and len(t3_rel) >= 4
         and _SAFE_MCP_SCHEMA_NAME_RE.fullmatch(t3_rel[0])
         and t3_rel[1] in _HARNESS_MCP_VARIANTS
         and t3_rel[2] == "builtin"
@@ -995,30 +1088,60 @@ def _extract_skill_read_rel_parts(resolved: Path, *, artifact_dir: str = "") -> 
     return None
 
 
-def _is_safe_skill_read_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
-    """Allowlist read-only access to non-secret harness skill documentation files."""
-    if not path_str or _is_sensitive_read_secret_path(path_str):
-        return False
-    try:
-        resolved = Path(os.path.expanduser(path_str)).resolve()
-    except Exception:
-        return False
-    if _is_sensitive_read_secret_path(str(resolved)):
-        return False
+def _extract_skill_read_rel_parts(resolved: Path, *, artifact_dir: str = "") -> tuple[str, ...] | None:
+    _, res_home = _resolve_home_pair()
+    resolved_art_str = ""
+    if artifact_dir:
+        try:
+            resolved_art_str = os.path.realpath(os.path.expanduser(artifact_dir))
+        except Exception:
+            resolved_art_str = ""
+    return _extract_skill_read_rel_parts_str(str(resolved), res_home, resolved_art_str=resolved_art_str)
 
-    rel_parts = _extract_skill_read_rel_parts(resolved, artifact_dir=artifact_dir)
+
+def _is_safe_skill_read_resolved(
+    resolved_str: str,
+    res_home: str,
+    *,
+    tool_name: str = "",
+    resolved_art_str: str = "",
+) -> bool:
+    rel_parts = _extract_skill_read_rel_parts_str(resolved_str, res_home, resolved_art_str=resolved_art_str)
     if rel_parts is None:
         return False
     if any(not part or part.startswith(".") for part in rel_parts):
         return False
 
-    if len(rel_parts) == 0 or resolved.is_dir():
+    if len(rel_parts) == 0 or os.path.isdir(resolved_str):
         return tool_name in _DIR_READ_TOOLS
 
     file_low = rel_parts[-1].lower()
     if file_low in _DISALLOWED_MCP_SCHEMA_FILENAMES:
         return False
-    return Path(file_low).suffix in _SAFE_SKILL_READ_EXTS
+    _, ext = os.path.splitext(file_low)
+    return ext in _SAFE_SKILL_READ_EXTS
+
+
+def _is_safe_skill_read_path(path_str: str, *, tool_name: str = "", artifact_dir: str = "") -> bool:
+    """Allowlist read-only access to non-secret harness skill documentation files."""
+    if not path_str:
+        return False
+    raw_home, res_home = _resolve_home_pair()
+    _, resolved_str, norm_cands = _build_path_ctx(path_str, raw_home, res_home)
+    if _is_sensitive_read_secret_norm(norm_cands):
+        return False
+    resolved_art_str = ""
+    if artifact_dir:
+        try:
+            resolved_art_str = os.path.realpath(os.path.expanduser(artifact_dir))
+        except Exception:
+            resolved_art_str = ""
+    return _is_safe_skill_read_resolved(
+        resolved_str,
+        res_home,
+        tool_name=tool_name,
+        resolved_art_str=resolved_art_str,
+    )
 
 
 _READ_PAGINATION_CACHE_KEYS = frozenset(
@@ -1090,77 +1213,82 @@ def _inside_any_workspace(path_str: str, workspace_roots: list[str]) -> bool:
     if not workspace_roots:
         return False
     try:
-        target = Path(os.path.expanduser(path_str)).resolve()
+        target = os.path.realpath(os.path.expanduser(path_str))
     except Exception:
         return False
     for ws_str in workspace_roots:
         if not ws_str:
             continue
         try:
-            ws = Path(os.path.expanduser(ws_str)).resolve()
-            if target == ws or ws in target.parents:
+            ws = os.path.realpath(os.path.expanduser(ws_str))
+            if _str_inside(target, ws):
                 return True
         except Exception:
             continue
     return False
 
 
-def _resolve_git_common_dir(path: Path) -> Path | None:
-    """Resolve the canonical `.git` common dir for a Git repo or linked worktree, or None."""
-    try:
-        home = Path.home().resolve()
-    except Exception:
-        home = _HOME_RESOLVED
-    try:
-        cur = path.resolve()
-    except Exception:
-        return None
-    # For new/uncreated files (e.g. write_file in a worktree), walk up to the nearest existing dir.
-    while not cur.exists():
-        parent = cur.parent
+def _resolve_git_common_dir_str(resolved_str: str, res_home: str) -> str | None:
+    """Resolve the canonical `.git` common dir string for a Git repo or linked worktree, or None."""
+    cur = resolved_str
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
         if parent == cur:
             return None
         cur = parent
-    if cur.is_file():
-        cur = cur.parent
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
     while True:
-        if cur == home or cur.parent == cur:
+        parent = os.path.dirname(cur)
+        if cur == res_home or parent == cur:
             return None
-        dot_git = cur / ".git"
-        if dot_git.exists() and not dot_git.is_symlink():
-            if dot_git.is_dir():
+        dot_git = os.path.join(cur, ".git")
+        if os.path.lexists(dot_git) and not os.path.islink(dot_git):
+            if os.path.isdir(dot_git):
                 try:
-                    return dot_git.resolve(strict=True)
+                    return os.path.realpath(dot_git, strict=True)
                 except OSError:
                     return None
-            if dot_git.is_file():
+            if os.path.isfile(dot_git):
                 try:
-                    raw = dot_git.read_bytes()[:4096].decode("utf-8", errors="replace").strip()
+                    with open(dot_git, "rb") as fh:
+                        raw = fh.read(4096).decode("utf-8", errors="replace").strip()
                 except OSError:
                     return None
                 if raw.startswith("gitdir:"):
                     gd_raw = raw.split(":", 1)[1].strip()
                     if gd_raw:
-                        gd_path = Path(gd_raw)
-                        if not gd_path.is_absolute():
-                            gd_path = cur / gd_path
+                        gd_path = gd_raw if os.path.isabs(gd_raw) else os.path.join(cur, gd_raw)
                         try:
-                            gd_res = gd_path.resolve(strict=True)
+                            gd_res = os.path.realpath(gd_path, strict=True)
                         except OSError:
                             return None
+                        wt_parent = os.path.dirname(gd_res)
+                        git_parent = os.path.dirname(wt_parent)
                         if (
-                            gd_res.is_dir()
-                            and gd_res.parent.name == "worktrees"
-                            and gd_res.parent.parent.name == ".git"
-                            and gd_res.parent.parent.is_dir()
-                            and not gd_res.parent.parent.is_symlink()
+                            os.path.isdir(gd_res)
+                            and os.path.basename(wt_parent) == "worktrees"
+                            and os.path.basename(git_parent) == ".git"
+                            and os.path.isdir(git_parent)
+                            and not os.path.islink(git_parent)
                         ):
                             try:
-                                return gd_res.parent.parent.resolve(strict=True)
+                                return os.path.realpath(git_parent, strict=True)
                             except OSError:
                                 return None
                 return None
-        cur = cur.parent
+        cur = parent
+
+
+def _resolve_git_common_dir(path: Path) -> Path | None:
+    """Resolve the canonical `.git` common dir for a Git repo or linked worktree, or None."""
+    _, res_home = _resolve_home_pair()
+    try:
+        resolved_str = os.path.realpath(str(path))
+    except Exception:
+        return None
+    common = _resolve_git_common_dir_str(resolved_str, res_home)
+    return Path(common) if common is not None else None
 
 
 def _inside_workspace_or_linked_worktree(path_str: str, workspace_roots: list[str]) -> bool:
@@ -1168,12 +1296,13 @@ def _inside_workspace_or_linked_worktree(path_str: str, workspace_roots: list[st
         return True
     if not workspace_roots:
         return False
-    ws_common_dirs: set[Path] = set()
+    _, res_home = _resolve_home_pair()
+    ws_common_dirs: set[str] = set()
     for ws_str in workspace_roots:
         if not ws_str:
             continue
         try:
-            ws_git = _resolve_git_common_dir(Path(os.path.expanduser(ws_str)))
+            ws_git = _resolve_git_common_dir_str(os.path.realpath(os.path.expanduser(ws_str)), res_home)
         except Exception:
             ws_git = None
         if ws_git is not None:
@@ -1181,7 +1310,7 @@ def _inside_workspace_or_linked_worktree(path_str: str, workspace_roots: list[st
     if not ws_common_dirs:
         return False
     try:
-        target_git = _resolve_git_common_dir(Path(os.path.expanduser(path_str)))
+        target_git = _resolve_git_common_dir_str(os.path.realpath(os.path.expanduser(path_str)), res_home)
     except Exception:
         return False
     return target_git is not None and target_git in ws_common_dirs
@@ -1215,41 +1344,49 @@ _LOCAL_WEB_REPO_BLOCKED_SUFFIXES = (
 )
 
 
-def _is_safe_local_web_repo_read(path_str: str) -> bool:
-    """Allowlist read-only access to non-secret source/docs inside local Git repos under ~/web/."""
-    if not path_str or _is_sensitive_read_secret_path(path_str):
+def _is_safe_local_web_repo_resolved(resolved_str: str, res_home: str) -> bool:
+    if not os.path.exists(resolved_str):
         return False
-    try:
-        resolved = Path(os.path.expanduser(path_str)).resolve()
-    except Exception:
-        return False
-    if not resolved.exists() or _is_sensitive_read_secret_path(str(resolved)):
-        return False
-    norm = str(resolved).replace("\\", "/").lower()
+    norm = resolved_str.replace("\\", "/").lower()
     if "/.git/" in norm or norm.endswith("/.git"):
         return False
-    base = resolved.name.lower()
+    base = os.path.basename(resolved_str).lower()
     if base in _LOCAL_WEB_REPO_BLOCKED_BASENAMES:
         return False
-    if any(base.endswith(suf) for suf in _LOCAL_WEB_REPO_BLOCKED_SUFFIXES):
+    if base.endswith(_LOCAL_WEB_REPO_BLOCKED_SUFFIXES):
         return False
-    try:
-        web_root = (Path.home().resolve() / "web").resolve()
-    except Exception:
-        web_root = _HOME_RESOLVED / "web"
-    if resolved == web_root or web_root not in resolved.parents:
+    web_root = os.path.join(res_home, "web")
+    if os.path.islink(web_root):
+        try:
+            web_root = os.path.realpath(web_root)
+        except Exception:
+            pass
+    if resolved_str == web_root or not _str_inside(resolved_str, web_root):
         return False
-    return _resolve_git_common_dir(resolved) is not None
+    return _resolve_git_common_dir_str(resolved_str, res_home) is not None
+
+
+def _is_safe_local_web_repo_read(path_str: str) -> bool:
+    """Allowlist read-only access to non-secret source/docs inside local Git repos under ~/web/."""
+    if not path_str:
+        return False
+    raw_home, res_home = _resolve_home_pair()
+    _, resolved_str, norm_cands = _build_path_ctx(path_str, raw_home, res_home)
+    if _is_sensitive_read_secret_norm(norm_cands):
+        return False
+    return _is_safe_local_web_repo_resolved(resolved_str, res_home)
+
+
+def _is_dotfile_in_home_str(resolved_str: str, res_home: str) -> bool:
+    return os.path.dirname(resolved_str) == res_home and os.path.basename(resolved_str).startswith(".")
 
 
 def _is_dotfile_in_home(path_str: str) -> bool:
     try:
-        target = Path(os.path.expanduser(path_str)).resolve()
-        if target.parent == _HOME_RESOLVED and target.name.startswith("."):
-            return True
+        target = os.path.realpath(os.path.expanduser(path_str))
+        return _is_dotfile_in_home_str(target, str(_HOME_RESOLVED))
     except Exception:
-        pass
-    return False
+        return False
 
 
 _MUTATING_MCP_TOKENS = frozenset(
@@ -1360,6 +1497,7 @@ def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> boo
 
 
 _MCP_SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_MCP_SERVER_HASH_SUFFIX_RE = re.compile(r"[_-][0-9a-f]{6,16}$")
 
 DISALLOWED_ALLOWLIST_MCP_SERVERS = frozenset(
     {
@@ -1382,8 +1520,10 @@ def validate_allowed_mcp_server_name(raw: str) -> str:
         raise ValueError(
             "Invalid MCP server name (expected 1-64 chars of [a-z0-9_-], starting with a letter or digit)."
         )
-    if name in DISALLOWED_ALLOWLIST_MCP_SERVERS or name.replace("_", "-") in DISALLOWED_ALLOWLIST_MCP_SERVERS:
-        raise ValueError(f"MCP server '{name}' cannot be added to allowed_mcp_servers.")
+    base_name = _MCP_SERVER_HASH_SUFFIX_RE.sub("", name)
+    for cand in (name, name.replace("_", "-"), base_name, base_name.replace("_", "-")):
+        if cand in DISALLOWED_ALLOWLIST_MCP_SERVERS:
+            raise ValueError(f"MCP server '{name}' cannot be added to allowed_mcp_servers.")
     return name
 
 
@@ -1801,21 +1941,29 @@ class LocalGuardEngine:
         artifact_dir: str = "",
     ) -> dict[str, Any] | None:
         paths = _extract_paths(tool_args)
+        raw_home = ""
+        res_home = ""
+        path_ctxs: list[tuple[str, str, tuple[str, ...]]] = []
 
         # 1. Hard local safety rails (never auto-approve)
-        for p in paths:
-            if _is_protected_path(p):
-                return {
-                    "decision": "ask",
-                    "stage": "hard_rail",
-                    "reason": f"Protected credential/config path ({p}) requires explicit user confirmation.",
-                }
-            if tool_name in WORKSPACE_WRITE_TOOLS and _is_protected_write_path(p):
-                return {
-                    "decision": "ask",
-                    "stage": "hard_rail",
-                    "reason": f"Protected trusted user-rule path ({p}) requires explicit user confirmation to modify.",
-                }
+        if paths:
+            raw_home, res_home = _resolve_home_pair()
+            is_write_tool = tool_name in WORKSPACE_WRITE_TOOLS
+            for p in paths:
+                _, resolved_str, norm_cands = _build_path_ctx(p, raw_home, res_home)
+                if _is_protected_norm(norm_cands):
+                    return {
+                        "decision": "ask",
+                        "stage": "hard_rail",
+                        "reason": f"Protected credential/config path ({p}) requires explicit user confirmation.",
+                    }
+                if is_write_tool and _is_protected_write_norm(norm_cands):
+                    return {
+                        "decision": "ask",
+                        "stage": "hard_rail",
+                        "reason": f"Protected trusted user-rule path ({p}) requires explicit user confirmation to modify.",
+                    }
+                path_ctxs.append((p, resolved_str, norm_cands))
 
         if tool_name in SHELL_COMMAND_TOOLS:
             cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or tool_args.get("cmd") or "")
@@ -1866,79 +2014,140 @@ class LocalGuardEngine:
         # 2. Safe workspace reads (and linked Git worktrees, this conversation's own artifact/step-output dir,
         #    read-only harness MCP tool schema / skill docs, and non-secret local ~/web/ Git repositories)
         if tool_name in READ_TOOLS:
-            if not paths:
+            if not path_ctxs:
                 if tool_name == "list_resources":
                     return {"decision": "allow", "stage": "fast_path_read", "reason": "Pathless resource-listing read fast-pass."}
                 return None  # No verified path extracted -> fail closed to Stage B
-            if all(_inside_any_workspace(p, workspace_roots) for p in paths):
+
+            resolved_ws: list[str] = []
+            for ws_str in workspace_roots:
+                if not ws_str:
+                    continue
+                try:
+                    resolved_ws.append(os.path.realpath(os.path.expanduser(ws_str)))
+                except Exception:
+                    continue
+
+            resolved_art_str = ""
+            if artifact_dir:
+                try:
+                    resolved_art_str = os.path.realpath(os.path.expanduser(artifact_dir))
+                except Exception:
+                    resolved_art_str = ""
+
+            ws_common_dirs: set[str] | None = None
+            max_tier = 0
+            for _, resolved_str, norm_cands in path_ctxs:
+                if any(_str_inside(resolved_str, ws) for ws in resolved_ws):
+                    continue
+                is_sensitive = _is_sensitive_read_secret_norm(norm_cands, protected_checked=True)
+                if not is_sensitive and resolved_ws:
+                    if ws_common_dirs is None:
+                        ws_common_dirs = set()
+                        for ws in resolved_ws:
+                            ws_git = _resolve_git_common_dir_str(ws, res_home)
+                            if ws_git is not None:
+                                ws_common_dirs.add(ws_git)
+                    if ws_common_dirs:
+                        target_git = _resolve_git_common_dir_str(resolved_str, res_home)
+                        if target_git is not None and target_git in ws_common_dirs:
+                            if max_tier < 1:
+                                max_tier = 1
+                            continue
+                if resolved_art_str and _str_inside(resolved_str, resolved_art_str):
+                    if max_tier < 2:
+                        max_tier = 2
+                    continue
+                if not is_sensitive:
+                    if _is_safe_mcp_schema_resolved(
+                        resolved_str, res_home, tool_name=tool_name, resolved_art_str=resolved_art_str
+                    ):
+                        if max_tier < 3:
+                            max_tier = 3
+                        continue
+                    if _is_safe_skill_read_resolved(
+                        resolved_str, res_home, tool_name=tool_name, resolved_art_str=resolved_art_str
+                    ):
+                        if max_tier < 4:
+                            max_tier = 4
+                        continue
+                    if _is_safe_local_web_repo_resolved(resolved_str, res_home):
+                        if max_tier < 5:
+                            max_tier = 5
+                        continue
+                return None  # Outside-workspace read -> Stage B
+
+            if max_tier == 0:
                 return {"decision": "allow", "stage": "fast_path_read", "reason": "In-workspace read fast-pass."}
-            if all(
-                _inside_workspace_or_linked_worktree(p, workspace_roots) and not _is_sensitive_read_secret_path(p)
-                for p in paths
-            ):
-                return {
-                    "decision": "allow",
-                    "stage": "fast_path_read",
-                    "reason": "Linked Git worktree read fast-pass.",
-                }
-            if artifact_dir and all(_inside_any_workspace(p, workspace_roots + [artifact_dir]) for p in paths):
+            if max_tier == 1:
+                return {"decision": "allow", "stage": "fast_path_read", "reason": "Linked Git worktree read fast-pass."}
+            if max_tier == 2:
                 return {
                     "decision": "auto_approve",
                     "stage": "fast_path_artifact_read",
                     "reason": "Conversation artifact / truncated step-output read fast-pass.",
                 }
-            base_roots = workspace_roots + ([artifact_dir] if artifact_dir else [])
-            if all(
-                _inside_any_workspace(p, base_roots)
-                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
-                for p in paths
-            ):
+            if max_tier == 3:
                 return {
                     "decision": "auto_approve",
                     "stage": "fast_path_mcp_schema_read",
                     "reason": "Read-only harness MCP tool schema/instructions fast-pass.",
                 }
-            if all(
-                _inside_any_workspace(p, base_roots)
-                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
-                or _is_safe_skill_read_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
-                for p in paths
-            ):
+            if max_tier == 4:
                 return {
                     "decision": "auto_approve",
                     "stage": "fast_path_skill_doc_read",
                     "reason": "Read-only harness skill documentation fast-pass.",
                 }
-            if all(
-                _inside_any_workspace(p, base_roots)
-                or _is_safe_mcp_schema_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
-                or _is_safe_skill_read_path(p, tool_name=tool_name, artifact_dir=artifact_dir)
-                or _is_safe_local_web_repo_read(p)
-                for p in paths
-            ):
-                return {
-                    "decision": "auto_approve",
-                    "stage": "fast_path_local_repo_read",
-                    "reason": "Read-only local Git repository source read fast-pass.",
-                }
-            return None  # Outside-workspace read -> Stage B
+            return {
+                "decision": "auto_approve",
+                "stage": "fast_path_local_repo_read",
+                "reason": "Read-only local Git repository source read fast-pass.",
+            }
 
         # 3. Safe workspace writes (and linked Git worktrees of the workspace repo; non-dotfile, non-secret)
         if tool_name in WORKSPACE_WRITE_TOOLS:
-            if paths and all(_inside_any_workspace(p, workspace_roots) and not _is_dotfile_in_home(p) for p in paths):
-                return {"decision": "allow", "stage": "fast_path_workspace_write", "reason": "In-workspace edit fast-pass."}
-            if paths and all(
-                _inside_workspace_or_linked_worktree(p, workspace_roots)
-                and not _is_dotfile_in_home(p)
-                and not _is_sensitive_read_secret_path(p)
-                for p in paths
-            ):
+            if not path_ctxs:
+                return None
+            resolved_ws = []
+            for ws_str in workspace_roots:
+                if not ws_str:
+                    continue
+                try:
+                    resolved_ws.append(os.path.realpath(os.path.expanduser(ws_str)))
+                except Exception:
+                    continue
+            if not resolved_ws:
+                return None
+            home_resolved_str = str(_HOME_RESOLVED)
+            ws_common_dirs = None
+            used_linked_wt = False
+            for _, resolved_str, norm_cands in path_ctxs:
+                if _is_dotfile_in_home_str(resolved_str, home_resolved_str):
+                    return None
+                if any(_str_inside(resolved_str, ws) for ws in resolved_ws):
+                    continue
+                if _is_sensitive_read_secret_norm(norm_cands, protected_checked=True):
+                    return None
+                if ws_common_dirs is None:
+                    ws_common_dirs = set()
+                    for ws in resolved_ws:
+                        ws_git = _resolve_git_common_dir_str(ws, res_home)
+                        if ws_git is not None:
+                            ws_common_dirs.add(ws_git)
+                if not ws_common_dirs:
+                    return None
+                target_git = _resolve_git_common_dir_str(resolved_str, res_home)
+                if target_git is None or target_git not in ws_common_dirs:
+                    return None
+                used_linked_wt = True
+            if used_linked_wt:
                 return {
                     "decision": "allow",
                     "stage": "fast_path_workspace_write",
                     "reason": "Linked Git worktree edit fast-pass.",
                 }
-            return None  # Outside-workspace or dotfile write -> Stage B
+            return {"decision": "allow", "stage": "fast_path_workspace_write", "reason": "In-workspace edit fast-pass."}
 
         # 4. Known read-only non-browser local MCP tools & signet_feedback -> auto_approve!
         base_tool = (tool_name or "").strip().split("__")[-1].split(":")[-1]

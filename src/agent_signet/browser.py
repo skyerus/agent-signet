@@ -549,57 +549,44 @@ CUA_MCP_PREFIXES = (
 )
 
 
+_BROWSER_MCP_SERVER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^mcp__(?:chrome[_-]devtools)(?:[_-][0-9a-f]{6,16})?__(.+)$", re.IGNORECASE), "chrome_devtools"),
+    (re.compile(r"^mcp_(?:chrome[_-]devtools)(?:[_-][0-9a-f]{8,16})?_(.+)$", re.IGNORECASE), "chrome_devtools"),
+    (re.compile(r"^mcp__(?:riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{6,16})?__(.+)$", re.IGNORECASE), "hermes_browser"),
+    (re.compile(r"^mcp_(?:riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{8,16})?_(.+)$", re.IGNORECASE), "hermes_browser"),
+    (re.compile(r"^mcp__(?:cua[_-]driver|cua)(?:[_-][0-9a-f]{6,16})?__(.+)$", re.IGNORECASE), "cua_driver"),
+    (re.compile(r"^mcp_(?:cua[_-]driver|cua)(?:[_-][0-9a-f]{8,16})?_(.+)$", re.IGNORECASE), "cua_driver"),
+)
+
+
 def is_browser_tool(tool_name: str) -> bool:
     """Return True if tool_name belongs to any supported browser / computer-use driver."""
-    low = (tool_name or "").strip().lower()
+    raw = (tool_name or "").strip()
+    low = raw.lower()
     if not low:
         return False
     if low in ("computer_use", "chrome_input", "request_purchase_approval", "execute_approved_purchase") or low in CUA_DIRECT_TOOLS:
         return True
-    if any(
-        low.startswith(prefix)
-        for prefix in (
-            "mcp_chrome_devtools_",
-            "mcp__chrome_devtools__",
-            "mcp_chrome-devtools_",
-            "mcp__chrome-devtools__",
-            "mcp_riptide_hermes_browser_",
-            "mcp__riptide_hermes_browser__",
-            *CUA_MCP_PREFIXES,
-            "browser_",
-        )
-    ):
+    if low.startswith("browser_"):
         return True
-    return False
+    return any(pat.match(raw) is not None for pat, _ in _BROWSER_MCP_SERVER_PATTERNS)
 
 
 def _strip_browser_prefix(tool_name: str) -> tuple[str, str]:
-    low = (tool_name or "").strip()
-    l = low.lower()
-    for prefix, driver in (
-        ("mcp_chrome_devtools_", "chrome_devtools"),
-        ("mcp__chrome_devtools__", "chrome_devtools"),
-        ("mcp_chrome-devtools_", "chrome_devtools"),
-        ("mcp__chrome-devtools__", "chrome_devtools"),
-        ("mcp_riptide_hermes_browser_", "hermes_browser"),
-        ("mcp__riptide_hermes_browser__", "hermes_browser"),
-        ("mcp_cua_driver_", "cua_driver"),
-        ("mcp__cua_driver__", "cua_driver"),
-        ("mcp_cua-driver_", "cua_driver"),
-        ("mcp__cua-driver__", "cua_driver"),
-        ("mcp_cua_", "cua_driver"),
-        ("mcp__cua__", "cua_driver"),
-    ):
-        if l.startswith(prefix):
-            base = low[len(prefix) :]
+    raw = (tool_name or "").strip()
+    l = raw.lower()
+    for pat, driver in _BROWSER_MCP_SERVER_PATTERNS:
+        m = pat.match(raw)
+        if m is not None:
+            base = m.group(1)
             if driver == "hermes_browser" and base.lower() in CUA_DIRECT_TOOLS:
                 return "cua_driver", base
             return driver, base
     if l in CUA_DIRECT_TOOLS:
-        return "cua_driver", l
+        return "cua_driver", raw
     if l in ("computer_use", "chrome_input", "request_purchase_approval", "execute_approved_purchase"):
-        return "hermes_browser", l
-    return "browser", low
+        return "hermes_browser", raw
+    return "browser", raw
 
 
 def _extract_coordinate(val: Any) -> list[float] | None:

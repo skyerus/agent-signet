@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import urllib.request
@@ -97,26 +98,27 @@ _READONLY_HERMES_BROWSER_TOOLS = frozenset(
 )
 
 
+_HERMES_BROWSER_MCP_RE = re.compile(
+    r"^(?:mcp__(?:riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{6,16})?__|mcp_(?:riptide[_-]hermes[_-]browser)(?:[_-][0-9a-f]{8,16})?_)(.+)$",
+    re.IGNORECASE,
+)
+_HERMES_CUA_MCP_RE = re.compile(
+    r"^(?:mcp__(?:cua[_-]driver|cua)(?:[_-][0-9a-f]{6,16})?__|mcp_(?:cua[_-]driver|cua)(?:[_-][0-9a-f]{8,16})?_)(.+)$",
+    re.IGNORECASE,
+)
+
+
 def _is_readonly_browser_tool(tool_name: str) -> bool:
-    low = (tool_name or "").strip().lower()
+    raw = (tool_name or "").strip()
+    low = raw.lower()
     if low in _READONLY_HERMES_BROWSER_TOOLS:
         return True
-    for prefix in (
-        "mcp_riptide_hermes_browser_",
-        "mcp__riptide_hermes_browser__",
-    ):
-        if low.startswith(prefix):
-            return low[len(prefix) :] in _READONLY_HERMES_BROWSER_TOOLS
-    for prefix in (
-        "mcp_cua_driver_",
-        "mcp__cua_driver__",
-        "mcp_cua-driver_",
-        "mcp__cua-driver__",
-        "mcp_cua_",
-        "mcp__cua__",
-    ):
-        if low.startswith(prefix):
-            return low[len(prefix) :] in _READONLY_CUA_TOOLS
+    m = _HERMES_BROWSER_MCP_RE.match(raw)
+    if m is not None:
+        return m.group(1).lower() in _READONLY_HERMES_BROWSER_TOOLS
+    m = _HERMES_CUA_MCP_RE.match(raw)
+    if m is not None:
+        return m.group(1).lower() in _READONLY_CUA_TOOLS
     return False
 
 
@@ -267,26 +269,21 @@ def _is_signet_tool(tool_name: str, server_prefix: str) -> bool:
 
 
 def _is_browser_tool(tool_name: str) -> bool:
-    low = (tool_name or "").strip().lower()
-    return low in (
-        "computer_use",
-        "chrome_input",
-        "cua_observe",
-        "cua_browser",
-        "cua_desktop",
-        "request_purchase_approval",
-        "execute_approved_purchase",
-    ) or low.startswith(
-        (
-            "mcp_riptide_hermes_browser_",
-            "mcp__riptide_hermes_browser__",
-            "mcp_cua_driver_",
-            "mcp__cua_driver__",
-            "mcp_cua-driver_",
-            "mcp__cua-driver__",
-            "mcp_cua_",
-            "mcp__cua__",
+    raw = (tool_name or "").strip()
+    low = raw.lower()
+    return (
+        low
+        in (
+            "computer_use",
+            "chrome_input",
+            "cua_observe",
+            "cua_browser",
+            "cua_desktop",
+            "request_purchase_approval",
+            "execute_approved_purchase",
         )
+        or _HERMES_BROWSER_MCP_RE.match(raw) is not None
+        or _HERMES_CUA_MCP_RE.match(raw) is not None
     )
 
 
