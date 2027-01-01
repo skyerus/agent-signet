@@ -2785,10 +2785,19 @@ def _can_skip_browser_vision(
     return False
 
 
+_BLANK_TAB_URLS = frozenset({"", "about:blank", "chrome://newtab", "chrome://newtab/"})
+
+
+def _is_blank_tab_url(url: str) -> bool:
+    return (url or "").strip().lower() in _BLANK_TAB_URLS
+
+
 def is_observation(env: BrowserActionEnvelope) -> bool:
     if env.action in READONLY_BROWSER_ACTIONS:
         return True
     if env.action == "browser_prepare" and not env.url and not env.file_paths:
+        return True
+    if env.action == "new_page" and _is_blank_tab_url(env.url) and not env.file_paths:
         return True
     if env.action == "browser_pointer":
         p_act = str(env.raw_args.get("pointer_action") or env.raw_args.get("action") or "").strip().lower()
@@ -2884,6 +2893,25 @@ class BrowserJudgeEngine:
                 "capture_sha256": cap_sha,
                 "envelope": {"driver": env.driver, "action": env.action, "page_id": env.page_id},
             }
+
+        # Stage A1c: Closing a verified blank browser tab (about:blank / chrome://newtab) -> zero-LLM fast-pass
+        if env.action == "close_page" and env.page_id != "default":
+            pages_map = self.observations.get_pages(scope_key)
+            pinfo = pages_map.get(env.page_id) if isinstance(pages_map, dict) else None
+            if isinstance(pinfo, dict):
+                raw_tab_url = str(pinfo.get("url") or "").strip()
+                if raw_tab_url and _is_blank_tab_url(raw_tab_url):
+                    now = time.time()
+                    obs = self.observations.get(scope_key, env.page_id)
+                    cap_sha = self._align_non_coordinate_capture_sha(scope_key, obs, self._fresh_capture_sha(obs, now))
+                    return {
+                        "decision": "auto_approve",
+                        "stage": "browser_fast_path_readonly",
+                        "reason": f"Closing verified blank browser tab (page {env.page_id}: {raw_tab_url}) auto-approved.",
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "capture_sha256": cap_sha,
+                        "envelope": {"driver": env.driver, "action": env.action, "page_id": env.page_id},
+                    }
 
         # Stage A2: Hard safety rails (never auto-approve)
         if env.action in HARD_RAIL_CUA_ACTIONS:
