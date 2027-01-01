@@ -1344,12 +1344,24 @@ _LOCAL_WEB_REPO_BLOCKED_SUFFIXES = (
 )
 
 
+def _is_git_info_agents_md(resolved_str: str, common_git_dir: str | None) -> bool:
+    """Return True ONLY for `<common_git_dir>/info/AGENTS.md` in a real Git repository."""
+    if not common_git_dir or not os.path.isfile(resolved_str):
+        return False
+    if not os.path.isfile(os.path.join(common_git_dir, "HEAD")):
+        return False
+    expected_parent = os.path.join(common_git_dir, "info")
+    return (
+        os.path.dirname(resolved_str) == expected_parent
+        and os.path.basename(resolved_str).lower() == "agents.md"
+    )
+
+
 def _is_safe_local_web_repo_resolved(resolved_str: str, res_home: str) -> bool:
     if not os.path.exists(resolved_str):
         return False
     norm = resolved_str.replace("\\", "/").lower()
-    if "/.git/" in norm or norm.endswith("/.git"):
-        return False
+    in_dot_git = "/.git/" in norm or norm.endswith("/.git")
     base = os.path.basename(resolved_str).lower()
     if base in _LOCAL_WEB_REPO_BLOCKED_BASENAMES:
         return False
@@ -1363,7 +1375,12 @@ def _is_safe_local_web_repo_resolved(resolved_str: str, res_home: str) -> bool:
             pass
     if resolved_str == web_root or not _str_inside(resolved_str, web_root):
         return False
-    return _resolve_git_common_dir_str(resolved_str, res_home) is not None
+    common_git_dir = _resolve_git_common_dir_str(resolved_str, res_home)
+    if common_git_dir is None:
+        return False
+    if in_dot_git:
+        return _is_git_info_agents_md(resolved_str, common_git_dir)
+    return True
 
 
 def _is_safe_local_web_repo_read(path_str: str) -> bool:
