@@ -428,8 +428,9 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "google_api_get",
             "description": (
-                "Generic read-only GET request to any Google REST API endpoint under https://*.googleapis.com/ "
-                "(e.g. Slides, Forms, Contacts/People, YouTube, Analytics, Search Console, Cloud, etc.) using the connected OAuth token."
+                "Generic read-only GET request to Google REST API endpoints under https://*.googleapis.com/ "
+                "covered by this account's granted Workspace OAuth scopes (Drive, Docs, Sheets, Slides, Calendar, Tasks — call get_account_info to inspect scopes). "
+                "Does not carry Gmail, YouTube, Analytics, Search Console, or Play scopes; use their dedicated Signet integrations (e.g. google-gmail) instead."
             ),
             "annotations": {"readOnlyHint": True},
             "inputSchema": {
@@ -447,8 +448,9 @@ TOOL_SPECS: list[tuple[str, dict[str, Any]]] = [
         {
             "name": "google_api_mutate",
             "description": (
-                "Generic Alignment-Judge-gated POST/PATCH/PUT/DELETE request to any Google REST API endpoint "
-                "under https://*.googleapis.com/ using the connected OAuth token."
+                "Generic Alignment-Judge-gated POST/PATCH/PUT/DELETE request to Google REST API endpoints "
+                "under https://*.googleapis.com/ covered by this account's granted Workspace OAuth scopes "
+                "(use dedicated Signet integrations such as google-gmail for Gmail)."
             ),
             "annotations": {"readOnlyHint": False, "destructiveHint": True},
             "inputSchema": {
@@ -1074,7 +1076,26 @@ def _handle_call(name: str, args: dict[str, Any], allowed_tools: set[str]) -> di
     except urllib.error.HTTPError as exc:
         tok = os.environ.get("access_token", "").strip()
         detail = scrub_secrets(exc.read().decode("utf-8", errors="replace")[:600], extra_secrets=[tok] if tok else ())
-        return {"isError": True, "content": [{"type": "text", "text": f"Google API HTTP {exc.code}: {detail}"}]}
+        msg = f"Google API HTTP {exc.code}: {detail}"
+        if exc.code == 403 and any(
+            marker in detail
+            for marker in ("ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions", "Insufficient Permission")
+        ):
+            target_url = str(getattr(exc, "url", "") or args.get("url") or "").lower()
+            detail_low = detail.lower()
+            if "gmail.googleapis.com" in target_url or "gmail.googleapis.com" in detail_low or "mailboxservice" in detail_low:
+                msg += (
+                    "\nHint: google-workspace tokens intentionally omit Gmail OAuth scopes for least-privilege isolation. "
+                    "Use the dedicated google-gmail/<instance> integration instead "
+                    "(read_message supports body_format='text'|'html_text'|'html', body_offset, and max_chars; get_attachment downloads attachments)."
+                )
+            else:
+                msg += (
+                    "\nHint: this google-workspace account lacks the OAuth scope for this endpoint. "
+                    "Call get_account_info() to inspect granted scopes, or use a dedicated Signet integration "
+                    "(e.g. google-gmail, youtube, google-analytics, google-search-console, google-play)."
+                )
+        return {"isError": True, "content": [{"type": "text", "text": msg}]}
     except Exception as exc:
         tok = os.environ.get("access_token", "").strip()
         return {"isError": True, "content": [{"type": "text", "text": f"Google Workspace error: {scrub_secrets(str(exc), extra_secrets=[tok] if tok else ())}"}]}

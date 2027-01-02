@@ -503,6 +503,8 @@ def _gm_upload_multipart(path: str, metadata: dict[str, Any], mime_bytes: bytes)
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 HARD_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+# Gmail REST API v1 attachmentId values are opaque base64url tokens that routinely exceed 256 chars.
+MAX_ATTACHMENT_ID_LENGTH = 2048
 TEXT_MIME_TYPES = frozenset(
     {
         "application/json",
@@ -512,6 +514,15 @@ TEXT_MIME_TYPES = frozenset(
         "application/x-yaml",
     }
 )
+
+
+def _validate_attachment_id(attachment_id: str) -> str:
+    return validate_id(
+        attachment_id,
+        "attachment_id",
+        allow_slash=True,
+        max_length=MAX_ATTACHMENT_ID_LENGTH,
+    )
 
 
 def _sniff_attachment_mime(raw_bytes: bytes, filename: str = "") -> str:
@@ -1095,7 +1106,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if not (attachment_id or filename or part_id):
                 return {"isError": True, "content": [{"type": "text", "text": "get_attachment requires at least one of 'attachment_id', 'filename', or 'part_id'."}]}
             if attachment_id:
-                attachment_id = validate_id(attachment_id, "attachment_id", allow_slash=True)
+                attachment_id = _validate_attachment_id(attachment_id)
             max_bytes = max(1, min(int(args.get("max_bytes") or DEFAULT_MAX_ATTACHMENT_BYTES), HARD_MAX_ATTACHMENT_BYTES))
             quoted_msg = urllib.parse.quote(raw_msg_id, safe="")
 
@@ -1112,7 +1123,7 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     return {"isError": True, "content": [{"type": "text", "text": f"Attachment not found on message {raw_msg_id}. Available attachments: {available}"}]}
                 attachment_id = str(matched.get("attachment_id") or "")
                 if attachment_id:
-                    attachment_id = validate_id(attachment_id, "attachment_id", allow_slash=True)
+                    attachment_id = _validate_attachment_id(attachment_id)
             else:
                 cached_atts = _get_cached_attachment_meta(token, raw_msg_id)
                 if cached_atts:
