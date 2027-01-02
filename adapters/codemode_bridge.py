@@ -312,6 +312,32 @@ RESTRICTED_IMPORT_ATTRS: dict[str, frozenset[str]] = {
 }
 SAFE_DUNDER_ATTRS = frozenset({"__name__"})
 SAFE_DUNDER_NAMES = frozenset({"__name__"})
+SAFE_HASATTR_DUNDERS = frozenset(
+    {
+        "__name__",
+        "__len__",
+        "__iter__",
+        "__next__",
+        "__getitem__",
+        "__contains__",
+        "__call__",
+        "__bool__",
+        "__int__",
+        "__float__",
+        "__index__",
+        "__hash__",
+        "__str__",
+        "__repr__",
+        "__bytes__",
+        "__eq__",
+        "__ne__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+        "__reversed__",
+    }
+)
 FORBIDDEN_ATTRS = frozenset(
     {
         "gi_frame",
@@ -704,6 +730,7 @@ _real_sleep = _raw_time.sleep
 _real_float = builtins.float
 _real_type = builtins.type
 _real_dir = builtins.dir
+_real_hasattr = builtins.hasattr
 _real_compile = builtins.compile
 _real_exec = builtins.exec
 _stdout_write = sys.__stdout__.write
@@ -777,10 +804,40 @@ def _safe_type(*args):
         raise TypeError("type() in Agent Signet Code Mode sandbox only supports the read-only 1-argument form type(obj).")
     return _real_type(args[0])
 
+_FORBIDDEN_ATTRS = frozenset({
+    "gi_frame", "gi_code", "gi_yieldfrom", "gi_running", "gi_suspended",
+    "cr_frame", "cr_code", "cr_await", "cr_origin", "cr_running", "cr_suspended",
+    "ag_frame", "ag_code", "ag_await", "ag_running", "ag_suspended",
+    "f_back", "f_globals", "f_locals", "f_builtins", "f_code", "f_trace", "f_lasti",
+    "tb_frame", "tb_next", "tb_lineno", "tb_lasti",
+    "co_consts", "co_names", "co_varnames", "co_freevars", "co_cellvars", "co_code", "co_filename",
+    "func_globals", "func_code", "func_closure", "func_defaults",
+    "im_func", "im_self", "im_class", "cell_contents",
+    "_sys", "sys", "os", "builtins", "subprocess", "importlib",
+})
+_SAFE_HASATTR_DUNDERS = frozenset({
+    "__name__", "__len__", "__iter__", "__next__", "__getitem__", "__contains__",
+    "__call__", "__bool__", "__int__", "__float__", "__index__", "__hash__",
+    "__str__", "__repr__", "__bytes__", "__eq__", "__ne__", "__lt__", "__le__",
+    "__gt__", "__ge__", "__reversed__",
+})
+
 def _safe_dir(*args):
     if len(args) != 1:
         raise TypeError("dir() in Agent Signet Code Mode sandbox only supports the 1-argument form dir(obj).")
     return [name for name in _real_dir(args[0]) if not name.startswith("_")]
+
+def _safe_hasattr(*args):
+    if len(args) != 2:
+        raise TypeError("hasattr() in Agent Signet Code Mode sandbox requires exactly 2 arguments: hasattr(obj, name).")
+    obj, name = args
+    if not isinstance(name, str):
+        raise TypeError(f"hasattr(): attribute name must be string, not '{_real_type(name).__name__}'.")
+    if name in _FORBIDDEN_ATTRS:
+        raise ValueError(f"Blocked hasattr() lookup for restricted attribute '{name}' in Agent Signet Code Mode sandbox.")
+    if name.startswith("_") and name not in _SAFE_HASATTR_DUNDERS:
+        raise ValueError(f"Blocked hasattr() lookup for private/dunder attribute '{name}' in Agent Signet Code Mode sandbox.")
+    return bool(_real_hasattr(obj, name))
 
 class SignetBlockedError(RuntimeError):
     pass
@@ -833,7 +890,7 @@ def _safe_print(*args, sep=" ", end="\n", **kwargs):
     _out.write(sep.join(str(a) for a in args) + end)
 
 _allowed_builtin_names = (
-    "abs", "all", "any", "bin", "bool", "bytearray", "bytes", "chr", "dict", "divmod",
+    "abs", "all", "any", "bin", "bool", "bytearray", "bytes", "callable", "chr", "dict", "divmod",
     "enumerate", "filter", "float", "frozenset", "hash", "hex", "int", "isinstance", "iter",
     "len", "list", "map", "max", "min", "next", "oct", "ord", "pow", "range", "repr",
     "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip",
@@ -843,6 +900,7 @@ _safe_builtins = {k: getattr(builtins, k) for k in _allowed_builtin_names}
 _safe_builtins["print"] = _safe_print
 _safe_builtins["type"] = _safe_type
 _safe_builtins["dir"] = _safe_dir
+_safe_builtins["hasattr"] = _safe_hasattr
 _safe_builtins["__import__"] = _safe_import
 
 _init = _json_loads(_stdin_readline())
@@ -1090,6 +1148,15 @@ def validate_code_ast(code: str) -> str | None:
                 return "Blocked call to 'type()' with != 1 argument in Code Mode sandbox (only read-only type(obj) is allowed)."
             if node.func.id == "dir" and (len(node.args) != 1 or node.keywords):
                 return "Blocked call to 'dir()' with != 1 argument in Code Mode sandbox (only read-only dir(obj) is allowed)."
+            if node.func.id == "hasattr":
+                if len(node.args) != 2 or node.keywords:
+                    return "Blocked call to 'hasattr()' with != 2 positional arguments in Code Mode sandbox (only hasattr(obj, name) is allowed)."
+                if isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    attr_name = node.args[1].value
+                    if attr_name in FORBIDDEN_ATTRS:
+                        return f"Blocked hasattr() for restricted attribute '{attr_name}' in Code Mode sandbox."
+                    if attr_name.startswith("_") and attr_name not in SAFE_HASATTR_DUNDERS:
+                        return f"Blocked hasattr() for private/dunder attribute '{attr_name}' in Code Mode sandbox."
         elif isinstance(node, ast.Attribute):
             if node.attr in FORBIDDEN_ATTRS:
                 return f"Blocked restricted attribute access '{node.attr}' in Code Mode sandbox."
@@ -1660,7 +1727,7 @@ class CodeModeBridge:
                     f"Sandbox allowlist: pure-data stdlib imports ({', '.join(sorted(SAFE_IMPORTS))}; "
                     "`io` exposes `StringIO`/`BytesIO` only; `time.sleep` is capped at "
                     f"{MAX_SANDBOX_SLEEP_SECONDS:g}s/call and {MAX_SANDBOX_TOTAL_SLEEP_SECONDS:g}s total), "
-                    "read-only introspection (`type(obj)`, `dir(obj)`, `.__name__`), and standard data builtins (`next`, `iter`, `bytes`; `json`, `base64`, `hashlib`, `re`, `datetime`, `math`, `time` pre-imported). "
+                    "read-only introspection (`type(obj)`, `dir(obj)`, `hasattr(obj, name)`, `callable(obj)`, `.__name__`), and standard data builtins (`next`, `iter`, `bytes`; `json`, `base64`, `hashlib`, `re`, `datetime`, `math`, `time` pre-imported). "
                     "Blocked: `os`, `sys`, `subprocess`, `pathlib`, file I/O (`open`), network modules, `eval`/`exec`/`getattr`, and dunder escapes. "
                     "Tool results: single text blocks unwrap to parsed JSON or `str`; multi-block, `resource` (e.g. `resource['text']`/`resource['blob']`), or `structuredContent` results return the full MCP result dict (`{'content': [...]}`)."
                 ),
