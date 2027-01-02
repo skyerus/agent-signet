@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from typing import Any
 
 from agent_signet.http_pool import HTTPConnectionPool
@@ -241,7 +242,42 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
-    {"name": "read_message", "description": "Read or get a specific Gmail message body, headers, and attachment metadata by ID (accepts 'id' or 'message_id'; alias: get_message).", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string", "description": "Gmail message ID."}, "message_id": {"type": "string", "description": "Optional alias for 'id'."}}, "required": ["id"]}},
+    {
+        "name": "read_message",
+        "description": (
+            "Read or get a specific Gmail message body, headers, and attachment metadata by ID "
+            "(accepts 'id' or 'message_id'; alias: get_message). Defaults to clean text "
+            "(converts HTML-only emails to readable text without CSS/tag bloat) up to 32,000 chars; "
+            "supports body_format ('text'|'html_text'|'html'), body_offset, and max_chars (up to 200,000) "
+            "for long emails."
+        ),
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Gmail message ID."},
+                "message_id": {"type": "string", "description": "Optional alias for 'id'."},
+                "body_format": {
+                    "type": "string",
+                    "enum": ["text", "html_text", "html"],
+                    "description": (
+                        "Body extraction mode: 'text' (default; prefers text/plain, converts HTML-only emails "
+                        "to clean readable text), 'html_text' (clean readable text extracted from HTML part), "
+                        "or 'html' (raw HTML)."
+                    ),
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Max body characters to return (default 32000, max 200000).",
+                },
+                "body_offset": {
+                    "type": "integer",
+                    "description": "Character offset into the extracted body for reading long messages (default 0).",
+                },
+            },
+            "required": ["id"],
+        },
+    },
     {"name": "list_attachments", "description": "List attachments on a Gmail message with attachment_id, filename, mime_type, size, and part_id.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}}, "required": ["message_id"]}},
     {"name": "get_attachment", "description": "Download a Gmail message attachment by message_id and attachment_id (or filename/part_id). Returns metadata, sha256, standard base64 data (data_base64), and UTF-8 text for text MIME types.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "Gmail message ID."}, "attachment_id": {"type": "string", "description": "Gmail attachment ID from read_message or list_attachments."}, "filename": {"type": "string", "description": "Attachment filename to match if attachment_id is omitted."}, "part_id": {"type": "string", "description": "MIME part ID to match if attachment_id is omitted."}, "max_bytes": {"type": "integer", "description": "Optional safety cap on decoded attachment bytes (default 10485760 = 10 MiB, max 26214400 = 25 MiB)."}}, "required": ["message_id"]}},
     {"name": "list_labels", "description": "List Gmail labels.", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
@@ -523,8 +559,9 @@ def _sniff_attachment_mime(raw_bytes: bytes, filename: str = "") -> str:
 
 
 def _b64url_decode(data: str) -> bytes:
-    pad = (-len(data)) % 4
-    return base64.urlsafe_b64decode(data + ("=" * pad))
+    clean = re.sub(r"\s+", "", data)
+    pad = (-len(clean)) % 4
+    return base64.urlsafe_b64decode(clean + ("=" * pad))
 
 
 def _attachment_names(part: dict[str, Any]) -> list[str]:
@@ -583,18 +620,163 @@ def _match_attachment(attachments: list[dict[str, Any]], *, attachment_id: str, 
     return None
 
 
+DEFAULT_MAX_BODY_CHARS = 32_000
+HARD_MAX_BODY_CHARS = 200_000
+_VALID_BODY_FORMATS = frozenset({"text", "html_text", "html"})
+_HTML_SKIP_TAGS = frozenset({"style", "script", "title", "noscript", "template", "svg"})
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+        "br", "hr", "section", "article", "header", "footer",
+        "blockquote", "pre", "table", "thead", "tbody", "tfoot", "dl", "dt", "dd",
+    }
+)
+_HTML_CELL_TAGS = frozenset({"td", "th"})
+_INVISIBLE_EMAIL_CHARS_RE = re.compile(r"[\u034f\u200b\u200c\u200d\ufeff\u00ad]+")
+_MULTI_SPACE_RE = re.compile(r"[ \t\r\f\v]+")
+_MULTI_BLANK_LINE_RE = re.compile(r"\n{3,}")
+
+
+class _HTMLTextExtractor(HTMLParser):
+    """Lightweight stdlib HTML-to-text converter that strips style/script/head bloat."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._chunks: list[str] = []
+        self._skip_depth = 0
+        self._line_has_text = False
+        self._need_cell_sep = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "body":
+            self._skip_depth = 0
+            self._chunks.append("\n")
+            self._line_has_text = False
+            self._need_cell_sep = False
+            return
+        if t in _HTML_SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in _HTML_BLOCK_TAGS:
+            self._chunks.append("\n")
+            self._line_has_text = False
+            self._need_cell_sep = False
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self._skip_depth > 0:
+            return
+        if t in _HTML_BLOCK_TAGS:
+            self._chunks.append("\n")
+            self._line_has_text = False
+            self._need_cell_sep = False
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _HTML_SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in _HTML_BLOCK_TAGS:
+            self._chunks.append("\n")
+            self._line_has_text = False
+            self._need_cell_sep = False
+        elif t in _HTML_CELL_TAGS and self._line_has_text:
+            self._need_cell_sep = True
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+        cleaned = _INVISIBLE_EMAIL_CHARS_RE.sub("", data)
+        cleaned = _MULTI_SPACE_RE.sub(" ", cleaned.replace("\n", " "))
+        if not cleaned.strip():
+            if self._line_has_text and not self._need_cell_sep and cleaned:
+                self._chunks.append(" ")
+            return
+        if self._need_cell_sep:
+            self._chunks.append(" | ")
+            self._need_cell_sep = False
+        self._chunks.append(cleaned)
+        self._line_has_text = True
+
+    def text(self) -> str:
+        raw = "".join(self._chunks)
+        lines = [_MULTI_SPACE_RE.sub(" ", ln).strip() for ln in raw.split("\n")]
+        joined = "\n".join(lines)
+        return _MULTI_BLANK_LINE_RE.sub("\n\n", joined).strip()
+
+
+def _html_to_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    parser = _HTMLTextExtractor()
+    try:
+        parser.feed(raw_html)
+        parser.close()
+    except Exception:
+        pass
+    out = parser.text()
+    if out:
+        return out
+    # Fallback strip if HTML was severely malformed
+    stripped = re.sub(r"<(style|script|head)[^>]*>.*?</\1>", " ", raw_html, flags=re.I | re.S)
+    stripped = re.sub(r"<[^>]+>", " ", stripped)
+    stripped = _INVISIBLE_EMAIL_CHARS_RE.sub("", stripped)
+    return _MULTI_SPACE_RE.sub(" ", stripped).strip()
+
+
+def _is_attachment_part(part: dict[str, Any]) -> bool:
+    if str(part.get("filename") or "").strip():
+        return True
+    body = part.get("body") or {}
+    if str(body.get("attachmentId") or "").strip():
+        return True
+    for h in part.get("headers") or []:
+        if isinstance(h, dict) and str(h.get("name") or "").lower() == "content-disposition":
+            if str(h.get("value") or "").strip().lower().startswith("attachment"):
+                return True
+    return False
+
+
+def _extract_body_parts(payload: dict[str, Any]) -> tuple[str, str, str]:
+    """Walk the full MIME tree skipping attachments; return (plain_text, html_text, other_text)."""
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    other_parts: list[str] = []
+
+    def _walk(node: dict[str, Any]) -> None:
+        if _is_attachment_part(node):
+            return
+        mime = str(node.get("mimeType") or "").strip().lower()
+        body_data = (node.get("body") or {}).get("data")
+        if body_data and isinstance(body_data, str):
+            decoded = _b64url_decode(body_data).decode("utf-8", errors="replace")
+            if mime == "text/plain":
+                plain_parts.append(decoded)
+            elif mime == "text/html":
+                html_parts.append(decoded)
+            elif not mime.startswith("multipart/"):
+                other_parts.append(decoded)
+        for ch in node.get("parts") or []:
+            if isinstance(ch, dict):
+                _walk(ch)
+
+    _walk(payload)
+    return ("\n\n".join(plain_parts), "\n\n".join(html_parts), "\n\n".join(other_parts))
+
+
 def _extract_body_text(payload: dict[str, Any]) -> str:
-    body_data = (payload.get("body") or {}).get("data")
-    if body_data and payload.get("mimeType") == "text/plain":
-        return base64.urlsafe_b64decode(body_data + "===").decode("utf-8", errors="replace")
-    for part in payload.get("parts") or []:
-        if isinstance(part, dict):
-            txt = _extract_body_text(part)
-            if txt:
-                return txt
-    if body_data:
-        return base64.urlsafe_b64decode(body_data + "===").decode("utf-8", errors="replace")
-    return ""
+    plain_text, html_text, other_text = _extract_body_parts(payload)
+    if plain_text.strip():
+        return plain_text
+    if html_text.strip():
+        return _html_to_text(html_text)
+    return other_text
 
 
 def _sanitize_header(value: Any, field_name: str) -> str:
@@ -796,6 +978,43 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if not raw_msg_id:
                 return {"isError": True, "content": [{"type": "text", "text": f"{name} requires a non-empty 'id' (or 'message_id') argument."}]}
             raw_msg_id = validate_id(raw_msg_id, "message_id")
+            body_format = str(args.get("body_format") or "text").strip().lower()
+            if body_format not in _VALID_BODY_FORMATS:
+                return {
+                    "isError": True,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Invalid body_format {body_format!r}; expected one of: text, html_text, html.",
+                        }
+                    ],
+                }
+            raw_max = args.get("max_chars")
+            if raw_max is None:
+                max_chars = DEFAULT_MAX_BODY_CHARS
+            else:
+                if isinstance(raw_max, bool):
+                    return {"isError": True, "content": [{"type": "text", "text": "'max_chars' must be a positive integer."}]}
+                try:
+                    max_chars = int(raw_max)
+                except (TypeError, ValueError):
+                    return {"isError": True, "content": [{"type": "text", "text": "'max_chars' must be a positive integer."}]}
+                if max_chars < 1:
+                    return {"isError": True, "content": [{"type": "text", "text": "'max_chars' must be >= 1."}]}
+                max_chars = min(max_chars, HARD_MAX_BODY_CHARS)
+            raw_offset = args.get("body_offset")
+            if raw_offset is None:
+                body_offset = 0
+            else:
+                if isinstance(raw_offset, bool):
+                    return {"isError": True, "content": [{"type": "text", "text": "'body_offset' must be a non-negative integer."}]}
+                try:
+                    body_offset = int(raw_offset)
+                except (TypeError, ValueError):
+                    return {"isError": True, "content": [{"type": "text", "text": "'body_offset' must be a non-negative integer."}]}
+                if body_offset < 0:
+                    return {"isError": True, "content": [{"type": "text", "text": "'body_offset' must be >= 0."}]}
+
             msg_id = urllib.parse.quote(raw_msg_id, safe="")
             full = _gm_request("GET", f"/messages/{msg_id}", {"format": "full"})
             payload = full.get("payload") or {}
@@ -803,6 +1022,34 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             att_details = _extract_attachments(payload)
             token = os.environ.get("access_token", "").strip()
             _put_cached_attachment_meta(token, str(full.get("id") or raw_msg_id), att_details)
+
+            plain_text, html_text, other_text = _extract_body_parts(payload)
+            has_plain = bool(plain_text.strip())
+            has_html = bool(html_text.strip())
+            if body_format == "html":
+                if html_text:
+                    full_body, body_mime = html_text, "text/html"
+                elif plain_text:
+                    full_body, body_mime = plain_text, "text/plain"
+                else:
+                    full_body, body_mime = other_text, ("text/plain" if other_text else "")
+            elif body_format == "html_text":
+                if html_text:
+                    full_body, body_mime = _html_to_text(html_text), "text/html->text"
+                elif plain_text:
+                    full_body, body_mime = plain_text, "text/plain"
+                else:
+                    full_body, body_mime = other_text, ("text/plain" if other_text else "")
+            else:
+                if has_plain:
+                    full_body, body_mime = plain_text, "text/plain"
+                elif has_html:
+                    full_body, body_mime = _html_to_text(html_text), "text/html->text"
+                else:
+                    full_body, body_mime = other_text, ("text/plain" if other_text else "")
+
+            total_chars = len(full_body)
+            body_slice = full_body[body_offset : body_offset + max_chars]
             data = {
                 "id": full.get("id"),
                 "thread_id": full.get("threadId"),
@@ -812,7 +1059,14 @@ def _handle_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "subject": hdrs.get("subject"),
                 "attachments": _attachment_names(payload),
                 "attachment_details": att_details,
-                "body": _extract_body_text(payload)[:16000],
+                "body": body_slice,
+                "body_format": body_format,
+                "body_mime_type": body_mime,
+                "body_total_chars": total_chars,
+                "body_offset": body_offset,
+                "body_truncated": (body_offset + max_chars) < total_chars,
+                "has_plain": has_plain,
+                "has_html": has_html,
             }
         elif name == "list_attachments":
             raw_msg_id = str(args.get("message_id") or args.get("id") or "").strip()

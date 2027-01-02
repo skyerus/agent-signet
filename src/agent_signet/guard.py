@@ -34,6 +34,7 @@ import time
 import urllib.request
 from collections import deque
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1454,12 +1455,235 @@ def _extract_mcp_bare_tool_name(lower_name: str) -> str:
     return lower_name
 
 
+_T3_CODE_TOOL_CALL_RE = re.compile(
+    r"^(?:mcp__t3[-_]code(?:[_-][0-9a-f]{6,16})?__tool_call|mcp_t3[-_]code(?:[_-][0-9a-f]{6,16})?_tool_call)$",
+    re.IGNORECASE,
+)
+_T3_CODE_HTML_TOOL_RE = re.compile(
+    r"^(?:mcp__t3[-_]code(?:[_-][0-9a-f]{6,16})?__(html_preview|html_render)|mcp_t3[-_]code(?:[_-][0-9a-f]{6,16})?_(html_preview|html_render))$",
+    re.IGNORECASE,
+)
+_STATIC_HTML_MAX_CHARS = 512_000
+_STATIC_HTML_SAFE_FRAGMENT_RE = re.compile(r"^#[A-Za-z0-9_-]+$")
+_STATIC_HTML_SAFE_META_NAMES = frozenset(
+    {"viewport", "color-scheme", "theme-color", "description", "author", "generator"}
+)
+_STATIC_HTML_SAFE_XMLNS = frozenset(
+    {
+        "http://www.w3.org/2000/svg",
+        "http://www.w3.org/1999/xhtml",
+        "http://www.w3.org/1999/xlink",
+    }
+)
+_STATIC_HTML_FORBIDDEN_TAGS = frozenset(
+    {
+        "script", "iframe", "frame", "frameset", "object", "embed", "applet",
+        "base", "link", "form", "input", "textarea", "select", "option", "optgroup",
+        "portal", "fencedframe", "foreignobject", "noscript",
+        "animate", "set", "animatemotion", "animatetransform", "handler", "listener",
+        "audio", "video", "source", "track", "img", "image", "feimage",
+    }
+)
+_STATIC_HTML_FORBIDDEN_ATTRS = frozenset(
+    {
+        "srcdoc", "ping", "action", "formaction", "background", "dynsrc", "lowsrc",
+        "manifest", "archive", "codebase", "http-equiv", "form", "formmethod", "formtarget",
+    }
+)
+_STATIC_HTML_URL_ATTRS = frozenset(
+    {
+        "src", "href", "xlink:href", "srcset", "poster", "data",
+        "cite", "longdesc", "usemap", "imagesrcset",
+    }
+)
+_STATIC_HTML_CSS_ATTRS = frozenset(
+    {
+        "style", "fill", "stroke", "filter", "clip-path", "mask",
+        "marker-start", "marker-mid", "marker-end", "shape-inside",
+    }
+)
+_STATIC_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_STATIC_CSS_URL_RE = re.compile(r"url\s*\(([^)]*)\)", re.I)
+_STATIC_CSS_FORBIDDEN_RE = re.compile(
+    r"@import\b|@namespace\b|@font-face\b|expression\s*\(|behavior\s*:|-moz-binding|"
+    r"(?:-webkit-)?image-set\s*\(|cross-fade\s*\(|element\s*\(|"
+    r"https?:|file:|ftp:|wss?:|javascript:|vbscript:|data:|//",
+    re.I,
+)
+_STATIC_HTML_ATTR_NAME_RE = re.compile(r"^[a-z][a-z0-9:_-]{0,63}$")
+_STATIC_STYLE_TAG_SMUGGLE_RE = re.compile(r"<[A-Za-z!?/]")
+_STATIC_HTML_RAW_FORBIDDEN_RE = re.compile(
+    r"<\s*/?\s*(?:script|iframe|frame|frameset|object|embed|applet|foreignobject|portal|fencedframe|noscript)\b|"
+    r"<!doctype[^>]*\[|<!entity\b|<\?|<!--\s*\[if\b",
+    re.I,
+)
+_STATIC_META_FORBIDDEN_RE = re.compile(
+    r"url\s*=|https?:|file:|ftp:|wss?:|javascript:|vbscript:|data:|//",
+    re.I,
+)
+
+
+def _is_safe_static_css(css: str, *, is_style_block: bool = False) -> bool:
+    if not css:
+        return True
+    if "\\" in css:
+        return False
+    if is_style_block and _STATIC_STYLE_TAG_SMUGGLE_RE.search(css):
+        return False
+    cleaned = _STATIC_CSS_COMMENT_RE.sub(" ", css)
+    if "/*" in cleaned or "*/" in cleaned:
+        return False
+    if _STATIC_CSS_FORBIDDEN_RE.search(cleaned):
+        return False
+    for m in _STATIC_CSS_URL_RE.finditer(cleaned):
+        target = m.group(1).strip().strip("'\"").strip()
+        if not _STATIC_HTML_SAFE_FRAGMENT_RE.match(target):
+            return False
+    return True
+
+
+class _StaticHTMLSafetyParser(HTMLParser):
+    """Fail-closed HTML/SVG/CSS safety verifier for inline T3 html_preview / html_render."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.safe = True
+        self._in_style = False
+        self._style_chunks: list[str] = []
+
+    def _reject(self) -> None:
+        self.safe = False
+
+    def _flush_style(self) -> None:
+        if not self._in_style:
+            return
+        self._in_style = False
+        css = "".join(self._style_chunks)
+        self._style_chunks = []
+        if not _is_safe_static_css(css, is_style_block=True):
+            self._reject()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not self.safe:
+            return
+        t = (tag or "").strip().lower()
+        if not t or t in _STATIC_HTML_FORBIDDEN_TAGS:
+            self._reject()
+            return
+        if t == "meta":
+            ad: dict[str, str] = {}
+            for k, v in attrs:
+                ak = (k or "").strip().lower()
+                if not ak or ak in ad:
+                    self._reject()
+                    return
+                ad[ak] = "" if v is None else str(v)
+            if set(ad.keys()) == {"charset"}:
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", ad["charset"].strip()):
+                    self._reject()
+                return
+            nm = ad.get("name", "").strip().lower()
+            if (
+                nm in _STATIC_HTML_SAFE_META_NAMES
+                and set(ad.keys()) <= {"name", "content"}
+                and not _STATIC_META_FORBIDDEN_RE.search(ad.get("content", ""))
+            ):
+                return
+            self._reject()
+            return
+        if t == "style":
+            self._in_style = True
+            self._style_chunks = []
+        for k, v in attrs:
+            ak = (k or "").strip().lower()
+            av = "" if v is None else str(v)
+            if not ak or not _STATIC_HTML_ATTR_NAME_RE.match(ak) or ak.startswith("on") or ak in _STATIC_HTML_FORBIDDEN_ATTRS:
+                self._reject()
+                return
+            if ak == "xmlns" or ak.startswith("xmlns:"):
+                if av.strip() not in _STATIC_HTML_SAFE_XMLNS:
+                    self._reject()
+                    return
+                continue
+            if ak in _STATIC_HTML_URL_ATTRS:
+                if not _STATIC_HTML_SAFE_FRAGMENT_RE.match(av.strip()):
+                    self._reject()
+                    return
+                continue
+            if ak in _STATIC_HTML_CSS_ATTRS:
+                if not _is_safe_static_css(av, is_style_block=False):
+                    self._reject()
+                    return
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if (tag or "").strip().lower() == "style":
+            self._flush_style()
+
+    def handle_endtag(self, tag: str) -> None:
+        if (tag or "").strip().lower() == "style":
+            self._flush_style()
+
+    def handle_data(self, data: str) -> None:
+        if self.safe and self._in_style:
+            self._style_chunks.append(data)
+
+    def handle_comment(self, data: str) -> None:
+        if "[if" in (data or "").lower():
+            self._reject()
+
+    def handle_pi(self, data: str) -> None:
+        self._reject()
+
+    def close(self) -> None:
+        super().close()
+        self._flush_style()
+
+
+def _is_safe_static_t3_html_call(tool_name: str, tool_args: dict[str, Any]) -> str | None:
+    """Return 'html_preview' or 'html_render' iff this T3 call renders strictly static self-contained inline HTML."""
+    if not (tool_name.startswith("mcp_") or tool_name.startswith("mcp__")):
+        return None
+    lower = tool_name.lower()
+    if _T3_CODE_TOOL_CALL_RE.match(lower):
+        inner = str(tool_args.get("name") or "").strip().lower()
+        if inner not in ("html_preview", "html_render"):
+            return None
+        inner_args = tool_args.get("arguments")
+    else:
+        m = _T3_CODE_HTML_TOOL_RE.match(lower)
+        if not m:
+            return None
+        inner = (m.group(1) or m.group(2) or "").lower()
+        inner_args = tool_args
+
+    if not isinstance(inner_args, dict):
+        return None
+    # Never fast-pass local file reads (`path=...`); only inline `html` strings.
+    raw_path = inner_args.get("path")
+    if raw_path is not None and str(raw_path).strip() != "":
+        return None
+    html = inner_args.get("html")
+    if not isinstance(html, str) or not html.strip() or len(html) > _STATIC_HTML_MAX_CHARS:
+        return None
+    if "\x00" in html or _STATIC_HTML_RAW_FORBIDDEN_RE.search(html):
+        return None
+
+    parser = _StaticHTMLSafetyParser()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:
+        return None
+    return inner if parser.safe else None
+
+
 def _is_safe_readonly_mcp_call(tool_name: str, tool_args: dict[str, Any]) -> bool:
     if not (tool_name.startswith("mcp_") or tool_name.startswith("mcp__")):
         return False
     lower = tool_name.lower()
-    # Unwrap T3 Code deferred `tool_call(name=...)` to check the actual inner tool name!
-    if lower in ("mcp_t3-code_tool_call", "mcp__t3-code__tool_call", "mcp_t3_code_tool_call", "mcp__t3_code__tool_call"):
+    # Unwrap T3 Code deferred `tool_call(name=...)` (both unhashed and hashed server names) to check the actual inner tool name!
+    if _T3_CODE_TOOL_CALL_RE.match(lower):
         inner = str(tool_args.get("name") or "").strip().lower()
         if not inner:
             return False
@@ -2179,6 +2403,13 @@ class LocalGuardEngine:
                 "decision": "auto_approve",
                 "stage": "fast_path_readonly_mcp",
                 "reason": f"Read-only local MCP tool ({tool_name}) auto-approved.",
+            }
+        static_html_tool = None if is_browser_tool(tool_name) else _is_safe_static_t3_html_call(tool_name, tool_args)
+        if static_html_tool:
+            return {
+                "decision": "auto_approve",
+                "stage": "fast_path_static_html_render",
+                "reason": f"Self-contained static local T3 HTML render ({static_html_tool}) auto-approved.",
             }
 
         # 5. Explicitly user-whitelisted local MCP servers from protected guard.json (hard rails above still enforced)
